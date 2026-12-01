@@ -30,7 +30,7 @@ async def test_a_profile_has_a_name_and_no_role(cloud) -> None:
     assert profile["display_name"] == "Bà"
     assert profile["current"] is False
     assert "role" not in profile
-    assert profile["etag"] == response.headers["etag"] == 'W/"1"'
+    assert profile["etag"] == 'W/"1"'
     assert (await cloud.members(tokens, home))[1] == profile
 
 
@@ -220,7 +220,6 @@ async def test_who_may_rename_whom(cloud, actor: str, target: str, allowed: bool
         member = conforms(response, "member")
         assert member["display_name"] == "Tên mới"
         assert member["current"] is (actor == target)
-        assert member["etag"] == response.headers["etag"]
     else:
         problem(response, 403, "role_required")
 

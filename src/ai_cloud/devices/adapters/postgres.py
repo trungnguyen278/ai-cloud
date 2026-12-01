@@ -20,8 +20,8 @@ from sqlalchemy import (
     insert,
     select,
     tuple_,
-    update,
 )
+from sqlalchemy import update as _update
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.exc import IntegrityError
@@ -36,6 +36,7 @@ from ai_cloud.devices.domain.model import (
     DeviceKey,
     FirstAnswer,
     HeldKey,
+    UpdateReport,
 )
 from ai_cloud.shared.app_api import IdempotencyKey
 
@@ -107,7 +108,7 @@ class PostgresTransaction:
 
     async def save_name(self, device: Device) -> None:
         await self._db.execute(
-            update(devices)
+            _update(devices)
             .where(devices.c.id == device.id)
             .values(name=device.name, version=device.version)
         )
@@ -140,14 +141,34 @@ class PostgresTransaction:
         return found.scalar_one()
 
     async def describe(
-        self, device_id: UUID, registered: datetime, description: Description
+        self,
+        device_id: UUID,
+        registered: datetime,
+        description: Description,
+        link: tuple[int, int],
+        update: UpdateReport | None,
     ) -> bool:
         described = await self._db.execute(
-            update(devices)
+            _update(devices)
             .where(devices.c.id == device_id, devices.c.create_time == registered)
-            .values(kind=description.kind, model=description.model, software=description.software)
+            .values(
+                kind=description.kind,
+                model=description.model,
+                software=description.software,
+                link_major=link[0],
+                link_minor=link[1],
+                update_report=None if update is None else update.fields(),
+            )
         )
         return described.rowcount == 1
+
+    async def report(self, device_id: UUID, registered: datetime, update: UpdateReport) -> bool:
+        reported = await self._db.execute(
+            _update(devices)
+            .where(devices.c.id == device_id, devices.c.create_time == registered)
+            .values(update_report=update.fields())
+        )
+        return reported.rowcount == 1
 
     async def registrations(self, device_ids: Collection[UUID]) -> dict[UUID, datetime]:
         # One array, however many devices a replica holds: IN would take a parameter for each,
@@ -311,6 +332,7 @@ def _lock(name: bytes, value: bytes) -> int:
 
 def _device(row: Row[Any]) -> Device:
     described = row.kind is not None and row.model is not None and row.software is not None
+    spoken = row.link_major is not None and row.link_minor is not None
     return Device(
         id=row.id,
         home_id=row.home_id,
@@ -318,6 +340,8 @@ def _device(row: Row[Any]) -> Device:
         description=Description(row.kind, row.model, row.software) if described else None,
         name=row.name,
         version=row.version,
+        link=(row.link_major, row.link_minor) if spoken else None,
+        update=None if row.update_report is None else UpdateReport.read(row.update_report),
     )
 
 

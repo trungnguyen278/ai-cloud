@@ -1,16 +1,20 @@
 # SPDX-License-Identifier: MIT
 """ai-platform's test vectors (``platform/vectors/``, its README says how to run them): texts
-that every side's JSON reader takes or refuses alike, and messages that every side's schema
-checks find valid or invalid alike, each within the file's ``seconds``."""
+that every side's JSON reader takes or refuses alike, messages that every side's schema
+checks find valid or invalid alike, and versions that every side orders alike, each within
+the file's ``seconds``."""
 
 import json
 import time
 from collections import defaultdict
+from itertools import pairwise
 from typing import Any
 
 import pytest
 
 from ai_cloud.shared.protocols import Unreadable, platform_dir, protocol_schema, read_json
+from ai_cloud.updates.domain.lowests import Lowests
+from ai_cloud.updates.domain.versions import Version, read_version
 
 
 def _file(name: str) -> dict[str, Any]:
@@ -22,6 +26,7 @@ def _file(name: str) -> dict[str, Any]:
 
 READING = _file("reading")
 VALIDATING = _file("validating")
+VERSIONS = _file("versions")
 
 
 def _bytes(vector: dict[str, Any]) -> bytes:
@@ -95,3 +100,51 @@ def test_each_message_is_checked_as_every_side_checks_it(vector: dict[str, Any])
         # names the only one that the vector breaks (its README, Running them).
         assert problem is not None
         assert vector["keyword"] in problem, problem
+
+
+@pytest.mark.parametrize("vector", _ids(VERSIONS))
+def test_each_group_of_versions_is_ordered_as_every_side_orders_it(
+    vector: dict[str, Any],
+) -> None:
+    """As the cloud orders a device's software against its lowests (the cloud link 3.8,
+    Update required)."""
+    started = time.perf_counter()
+    read = [read_version(version) for version in vector["versions"]]
+    match vector["result"]:
+        case "ascending":
+            assert len(read) > 1
+            for lower, higher in pairwise(read):
+                assert lower is not None and higher is not None
+                assert lower < higher and not higher < lower
+        case "equal":
+            assert len(read) > 1
+            for one, other in pairwise(read):
+                assert one is not None and other is not None
+                assert not one < other and not other < one
+        case "unreadable":
+            [version] = vector["versions"]
+            assert read == [None]
+            # Below every lowest, the lowest of all included.
+            lowest = Lowests(link={}, software={("robot", "m"): Version(0, 0, 0, (0,))})
+            assert not lowest.allows_software("robot", "m", version)
+        case result:
+            raise AssertionError(result)
+    assert time.perf_counter() - started <= VERSIONS["seconds"]
+
+
+@pytest.mark.parametrize("protocol", VERSIONS["protocols"])
+def test_a_protocol_s_semver_takes_the_versions_that_semver_reads(protocol: str) -> None:
+    semver = protocol_schema(protocol, "semver")
+    for vector in VERSIONS["vectors"]:
+        for version in vector["versions"]:
+            reads = read_version(version) is not None
+            assert (semver.problem(version) is None) == reads, (vector["id"], version)
+
+
+def test_the_versions_name_every_protocol_that_orders_them() -> None:
+    ordering = {
+        schema.parent.name
+        for schema in platform_dir().glob("*/schema.json")
+        if "semver" in json.loads(schema.read_text(encoding="utf-8")).get("$defs", {})
+    }
+    assert ordering == set(VERSIONS["protocols"])

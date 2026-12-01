@@ -11,6 +11,7 @@ import logging
 import socket
 import time
 import uuid
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from random import Random
 from string import ascii_letters
@@ -42,11 +43,12 @@ from websockets.exceptions import ConnectionClosed
 from ai_cloud.accounts.api import HomeDeleted
 from ai_cloud.devices.adapters.postgres import PostgresStore, PostgresTransaction
 from ai_cloud.devices.adapters.redis import PRESENCE_PREFIX, SESSION_PREFIX, RedisPresence
-from ai_cloud.devices.api import CONNECTION_RATE_PREFIX, MAX_MESSAGE, consumers
+from ai_cloud.devices.api import CONNECTION_RATE_PREFIX, LINK_VERSION, MAX_MESSAGE, consumers
 from ai_cloud.entry import websocket
 from ai_cloud.entry.api import ApiServer, server_config
 from ai_cloud.shared.database import create_engine
 from ai_cloud.shared.events import Event
+from ai_cloud.updates.api import Updates
 
 pytestmark = pytest.mark.anyio
 
@@ -160,8 +162,8 @@ async def test_the_hellos_open_a_session(cloud) -> None:
     assert "kind" not in await shown(cloud, tokens, home, device)
     async with served(cloud) as url:
         async with linked(url, await token(cloud, device)) as link:
-            answer = await link.open(protocol="3.8")
-            assert answer["protocol"] == "3.7"  # the lower of the two minors
+            answer = await link.open(protocol="3.9")
+            assert answer["protocol"] == "3.8"  # the lower of the two minors
             assert answer["resumed"] is False
             assert uuid.UUID(answer["session"]).version == 7
             assert answer["ping_interval"] == cloud.settings.devices.link.ping_interval
@@ -541,7 +543,7 @@ async def test_a_device_that_leaves_its_home_is_removed_then_told(cloud) -> None
     access_token = await token(cloud, device)
     async with served(cloud) as url:
         async with linked(url, access_token) as link:
-            assert (await link.open())["protocol"] == "3.7"
+            assert (await link.open())["protocol"] == "3.8"
             await link.say({"type": "leave", "seq": 1})
             assert await link.hear() == {"type": "bye", "reason": "left"}
             assert await link.ended() == 1000
@@ -1262,6 +1264,10 @@ async def test_handshakes_are_logged_as_requests_are(
         caplog.clear()
         for refused_token in (None, "not-a-token", forged(cloud, device)):
             await refused(at, refused_token)
+        # Nor does a major that the cloud no longer speaks, or does not speak yet.
+        base = f"ws://127.0.0.1:{port(server)}/device"
+        assert (await refused(f"{base}/v1/link", None)).status == 410
+        assert (await refused(f"{base}/v{LINK_VERSION[0] + 1}/link", None)).status == 403
         # Nor does a request that uvicorn cannot parse, or upgrade, a URL whose port httptools
         # refuses as uvicorn's callback parses it among them.
         for request in (b"NOT HTTP\r\n\r\n", INVALID_URL, UNSUPPORTED_UPGRADE):
@@ -1270,6 +1276,8 @@ async def test_handshakes_are_logged_as_requests_are(
         refusals = [each.getMessage() for each in caplog.records]
         if access_log:
             assert sum('"WebSocket /device/v3/link" 401' in line for line in refusals) == 3
+            assert sum('"WebSocket /device/v1/link" 410' in line for line in refusals) == 1
+            assert sum('"WebSocket /device/v4/link" 403' in line for line in refusals) == 1
             assert "Invalid HTTP request received." in refusals
             assert "Unsupported upgrade request." in refusals
         else:
@@ -1279,7 +1287,7 @@ async def test_handshakes_are_logged_as_requests_are(
     handshakes = [
         each.getMessage() for each in caplog.records if '"WebSocket ' in each.getMessage()
     ]
-    assert len(handshakes) == (4 if access_log else 0), handshakes
+    assert len(handshakes) == (6 if access_log else 0), handshakes
     warnings = [each for each in caplog.records if each.levelno >= logging.WARNING]
     invalid = "Invalid HTTP request received."
     unserved = [invalid, invalid, "Unsupported upgrade request."]
@@ -1316,3 +1324,166 @@ async def test_a_request_that_the_server_fails_to_parse_is_logged_with_its_error
     assert logged.exc_info is not None
     assert isinstance(logged.exc_info[1], httptools.HttpParserCallbackError)
     assert isinstance(logged.exc_info[1].__context__, Failed)
+
+
+# Updates (the cloud link 3.8: Updates, Update required; the app API 1.10).
+
+
+@contextlib.asynccontextmanager
+async def kept(cloud: Cloud) -> AsyncIterator[Updates]:
+    """The lowests that ``cloud`` allows, as an operator's ``ai-cloud lowest`` changes them."""
+    engine = create_engine(cloud.database, cloud.settings.database, "ai-cloud tests")
+    try:
+        yield Updates(engine, link=LINK_VERSION)
+    finally:
+        await engine.dispose()
+
+
+async def handled(link: Link, seq: int) -> None:
+    """Wait for the cloud to have handled the device's messages up to ``seq``: a ping is
+    answered as it comes, with the last number handled."""
+    async with asyncio.timeout(WAIT):
+        while True:
+            await link.say({"type": "ping", "received": 0})
+            if (await link.hear())["received"] >= seq:
+                return
+            await asyncio.sleep(0.01)
+
+
+REPORTED = {
+    "channel": "beta",
+    "automatic": True,
+    "available": "0.5.0",
+    "install": {"version": "0.5.0", "state": "failed", "progress": 30, "error": "rolled_back"},
+}
+
+
+async def test_a_device_s_updates_are_kept_and_the_app_reads_them(cloud) -> None:
+    tokens, home, device = await registered(cloud)
+    before = await shown(cloud, tokens, home, device)
+    assert "update" not in before  # until its first hello
+    async with served(cloud) as url:
+        async with linked(url, await token(cloud, device)) as link:
+            # Fields that the cloud does not know are neither kept nor served (SEC-14).
+            await link.open(
+                update={
+                    **REPORTED,
+                    "install": {**REPORTED["install"], "stage": "verifying"},
+                    "rollout": 7,
+                }
+            )
+            seen = await shown(cloud, tokens, home, device)
+            assert seen["update"] == {"required": False, **REPORTED}
+            # Whole: a device.changed's replaces it.
+            await link.say({"type": "device.changed", "seq": 1, "update": {"channel": "stable"}})
+            await handled(link, 1)
+            seen = await shown(cloud, tokens, home, device)
+            assert seen["update"] == {"required": False, "channel": "stable"}
+            listed = await cloud.http.get(
+                f"/app/v1/homes/{home['id']}/devices", headers=bearer(tokens)
+            )
+            [item] = conforms(listed, "device_list")["devices"]
+            assert item["update"] == seen["update"]
+            # The etag does not change with it.
+            assert seen["etag"] == before["etag"]
+        # A hello that reports none keeps none.
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open()
+            assert (await shown(cloud, tokens, home, device))["update"] == {"required": False}
+    # Kept as SQL's NULL, which a query for the devices that reported finds absent.
+    statement = "SELECT update_report IS NULL FROM devices.devices WHERE id = :id"
+    assert await cloud.sql(statement, id=device.id) == [(True,)]
+
+
+async def test_a_session_before_3_8_keeps_no_updates_from_device_changed(cloud) -> None:
+    tokens, home, device = await registered(cloud)
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        assert (await link.open(protocol="3.7"))["protocol"] == "3.7"
+        await link.say({"type": "device.changed", "seq": 1, "update": REPORTED})
+        await handled(link, 1)
+        assert (await shown(cloud, tokens, home, device))["update"] == {"required": False}
+
+
+@pytest.mark.parametrize(
+    ("lowest", "said"),
+    [
+        pytest.param(("set_software", "robot", "concept-v0", "0.5.0"), {}, id="software"),
+        pytest.param(("set_link", "3.8"), {"protocol": "3.7"}, id="link"),
+        pytest.param(
+            ("set_software", "robot", "concept-v0", "0.0.1"),
+            {"device": {"kind": "robot", "model": "concept-v0", "software": "v0.4.0"}},
+            id="software that SemVer cannot read",
+        ),
+    ],
+)
+async def test_a_device_below_the_lowest_is_told_to_update_and_the_app_sees_it(
+    cloud, lowest: tuple[str, ...], said: dict[str, Any]
+) -> None:
+    tokens, home, device = await registered(cloud)
+    method, *arguments = lowest
+    async with kept(cloud) as updates:
+        await getattr(updates, method)(*arguments)
+    async with served(cloud) as url:
+        async with linked(url, await token(cloud, device)) as link:
+            await link.say(hello(update={"channel": "stable"}, **said))
+            assert await link.hear() == {"type": "bye", "reason": "update_required"}
+            assert await link.ended() == 1000
+        # What its hello said is kept, as any other's.
+        seen = await shown(cloud, tokens, home, device)
+        assert seen["connected"] is False
+        assert seen["update"] == {"required": True, "channel": "stable"}
+        assert seen["model"] == "concept-v0"
+        # Lowered, it is no longer required, and the device connects.
+        async with kept(cloud) as updates:
+            if method == "set_software":
+                await updates.clear_software("robot", "concept-v0")
+            else:
+                await updates.clear_link("3")
+        assert (await shown(cloud, tokens, home, device))["update"]["required"] is False
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open(**said)
+
+
+async def test_a_raised_lowest_ends_the_sessions_it_refuses(make_cloud) -> None:
+    cloud = await make_cloud(**QUICK)
+    tokens, home, device = await registered(cloud)
+    other = Device()
+    await cloud.add_device(tokens, home, other)
+    async with (
+        served(cloud) as url,
+        linked(url, await token(cloud, device)) as link,
+        linked(url, await token(cloud, other)) as spared,
+    ):
+        await link.open()
+        await spared.open(device={"kind": "robot", "model": "concept-v1", "software": "0.4.0"})
+        async with kept(cloud) as updates:
+            await updates.set_software("robot", "concept-v0", "0.4.1")
+        assert await link.hear() == {"type": "bye", "reason": "update_required"}
+        assert await link.ended() == 1000
+        assert (await shown(cloud, tokens, home, device))["update"]["required"] is True
+        # Another model's goes on.
+        await spared.say({"type": "ping", "received": 0})
+        assert await spared.hear() == {"type": "pong", "received": 0}
+        assert (await shown(cloud, tokens, home, other))["update"]["required"] is False
+
+
+@pytest.mark.parametrize("major", range(1, LINK_VERSION[0]))
+async def test_a_major_that_the_cloud_no_longer_speaks_is_gone(cloud, major: int) -> None:
+    async with running(cloud) as server:
+        base = f"ws://127.0.0.1:{port(server)}"
+        # Before any token: a device that old updates first.
+        refusal = await refused(f"{base}/device/v{major}/link", None)
+        assert refusal.status == 410
+        assert refusal.headers["content-type"] == "application/problem+json"
+        assert refusal.body == {
+            "type": "about:blank",
+            "title": "Gone",
+            "status": 410,
+            "detail": "This version of the cloud link is no longer spoken: update the device.",
+        }
+
+
+async def test_a_major_that_the_cloud_does_not_speak_yet_is_not_gone(cloud) -> None:
+    async with running(cloud) as server:
+        newer = f"ws://127.0.0.1:{port(server)}/device/v{LINK_VERSION[0] + 1}/link"
+        assert (await refused(newer, None)).status == 403

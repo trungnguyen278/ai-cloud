@@ -16,6 +16,8 @@ from ai_cloud.devices.domain import link
 from ai_cloud.devices.domain.errors import RegistrationInvalid
 from ai_cloud.devices.domain.model import (
     Binding,
+    Description,
+    UpdateReport,
     binding,
     challenge_hash,
     named_again,
@@ -26,6 +28,8 @@ from ai_cloud.devices.domain.model import Device as Registered
 from ai_cloud.devices.domain.registration import challenge_of, verify
 from ai_cloud.shared.jose import b64url
 from ai_cloud.shared.protocols import platform_dir, protocol_schema
+from ai_cloud.updates.domain.lowests import Lowests
+from ai_cloud.updates.domain.versions import Version
 
 SERVER = "https://cloud.example"
 HOME = uuid.uuid7()
@@ -239,3 +243,63 @@ def test_a_bye_s_message_is_as_long_as_the_cloud_link_allows() -> None:
     assert bye == {"type": "bye", "reason": "invalid_message", "message": "x" * 256}
     assert protocol_schema("cloud", "bye").problem(bye) is None
     assert link.bye(link.Bye.NO_HELLO) == {"type": "bye", "reason": "no_hello"}
+
+
+ROBOT = Description("robot", "concept-v0", "0.4.0")
+
+
+@pytest.mark.parametrize(
+    ("spoken", "lowests", "required"),
+    [
+        pytest.param((link.MAJOR, link.MINOR), Lowests({}, {}), False, id="no lowest"),
+        pytest.param((link.MAJOR - 1, 99), Lowests({}, {}), True, id="an older major"),
+        pytest.param((link.MAJOR, 7), Lowests({link.MAJOR: 8}, {}), True, id="an older minor"),
+        pytest.param((link.MAJOR, 8), Lowests({link.MAJOR: 8}, {}), False, id="the lowest minor"),
+        pytest.param(
+            (link.MAJOR, link.MINOR),
+            Lowests({}, {("robot", "concept-v0"): Version(0, 4, 1)}),
+            True,
+            id="an older software",
+        ),
+        pytest.param(
+            None,
+            Lowests({link.MAJOR: link.MINOR + 1}, {("robot", "concept-v0"): Version(0, 4, 0)}),
+            False,
+            id="a hello before 3.8, by its software alone",
+        ),
+        pytest.param(
+            None,
+            Lowests({}, {("robot", "concept-v0"): Version(0, 5, 0)}),
+            True,
+            id="a hello before 3.8, below the lowest software",
+        ),
+    ],
+)
+def test_a_device_must_update_when_the_cloud_would_refuse_its_latest_hello(
+    spoken: tuple[int, int] | None, lowests: Lowests, required: bool
+) -> None:
+    assert link.required(lowests, spoken, ROBOT) is required
+
+
+def test_an_update_report_is_written_with_every_field_that_it_was_given() -> None:
+    # False and 0 are given, as None is not.
+    given = {
+        "channel": "beta",
+        "automatic": False,
+        "available": "0.5.0",
+        "install": {"version": "0.5.0", "state": "downloading", "progress": 0},
+    }
+    assert UpdateReport.read(given).fields() == given
+    failed = {"install": {"version": "0.5.0", "state": "failed", "error": "no_space"}}
+    assert UpdateReport.read(failed).fields() == failed
+    assert UpdateReport.read({}).fields() == {}
+
+
+def test_an_install_s_progress_is_kept_in_whole_percent() -> None:
+    # $defs/install's integer, which JSON Schema also reads in 42.0.
+    report = UpdateReport.read(
+        {"install": {"version": "0.5.0", "state": "downloading", "progress": 42.0}}
+    )
+    assert json.dumps(report.fields()["install"]) == (
+        '{"version": "0.5.0", "state": "downloading", "progress": 42}'
+    )

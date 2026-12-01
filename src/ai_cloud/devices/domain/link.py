@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
-"""The control channel's session, as the cloud link 3.7 has it, without I/O
+"""The control channel's session, as the cloud link 3.8 has it, without I/O
 (platform/protocols/cloud/README.md: The control channel, Staying connected, Resuming a
-session, Messages, The session, Errors).
+session, Messages, The session, Errors, Updates, Update required).
 
 A device opens a WebSocket with its access token and says its ``hello`` first; the cloud
 answers with its own. Each side numbers what it sends in the session, but for the messages
@@ -13,6 +13,10 @@ A frame that has no number for an error to answer ends the session (Messages, Va
 A session outlives its connection: a hello that names it resumes it, under the terms that
 its first hello set, with what each side sent after the other's ``received`` sent again
 (Resuming a session; docs/decisions/0013-resuming-sessions.md).
+
+The cloud refuses a hello below the lowest version that it allows, of the link or of the
+device's software, with ``bye`` ``update_required``, and keeps what the device said it is and
+how its updates go all the same (Update required; docs/decisions/0014-updates.md).
 """
 
 import hashlib
@@ -24,14 +28,24 @@ from enum import Enum, IntEnum, StrEnum
 from typing import Any
 from uuid import UUID
 
-from ai_cloud.devices.domain.model import Description
+from ai_cloud.devices.domain.model import Allowed, Description, UpdateReport
 from ai_cloud.shared.protocols import Schema, Unreadable, read_json
 
 # Fixed by the cloud link (platform/protocols/cloud/README.md).
 PROTOCOL = "cloud"  # its schema, platform/protocols/cloud/schema.json
-PATH = "/device/v3/link"  # The cloud's address: the path carries the major version
-MAJOR, MINOR = 3, 7  # the version the cloud speaks
+MAJOR, MINOR = 3, 8  # the version the cloud speaks
+# Update required: the handshake of a major that the cloud no longer speaks gets 410 Gone.
+GONE = "This version of the cloud link is no longer spoken: update the device."
+
+
+def path(major: int) -> str:
+    """The cloud's address for ``major``: the path carries the major version."""
+    return f"/device/v{major}/link"
+
+
+PATH = path(MAJOR)
 LEAVE_MINOR = 2  # leave: "in a session of 3.2 or later only"
+UPDATE_MINOR = 8  # device.changed's update: "only in a session of 3.8 or later"
 MAX_MESSAGE = 1 << 20  # Messages, Sizes: "A message holds up to 1 MiB of UTF-8"
 UNNUMBERED = frozenset({"hello", "ping", "pong", "reconnect", "bye"})  # Resuming, Numbers
 LARGEST_SEQ = 2**53 - 1  # $defs/seq: what a JSON number holds exactly
@@ -67,6 +81,9 @@ class Bye(StrEnum):
     ERROR = "error"
     # The device left its home, as its leave asked (leave). Since 3.2.
     LEFT = "left"
+    # The device needs an update: its version of the link, or its software, is below the
+    # lowest that the cloud allows (Update required).
+    UPDATE_REQUIRED = "update_required"
 
 
 class Code(StrEnum):
@@ -168,6 +185,8 @@ class DeviceHello:
     time_zone: str
     languages: tuple[str, ...]
     allowed_classes: tuple[str, ...]
+    # Its updates, if it updates itself: since 3.8.
+    update: UpdateReport | None
     # The conversation it is in, if it is in one.
     conversation: UUID | None
     # The session it resumes, if it resumes one.
@@ -321,6 +340,7 @@ def read_hello(first: Message, schema: Schema) -> DeviceHello | Bye | Unanswerab
         # A hello that fails has no number for an error to answer (The session, hello).
         return Unanswerable(f"hello: {problem}")
     device = message["device"]
+    update = message.get("update")
     conversation = message.get("conversation")
     resume = message.get("resume")
     return DeviceHello(
@@ -330,6 +350,7 @@ def read_hello(first: Message, schema: Schema) -> DeviceHello | Bye | Unanswerab
         time_zone=message["time_zone"],
         languages=tuple(message["languages"]),
         allowed_classes=tuple(message["allowed_classes"]),
+        update=None if update is None else UpdateReport.read(update),
         conversation=None if conversation is None else UUID(conversation),
         resume=None
         if resume is None
@@ -343,6 +364,19 @@ def read_hello(first: Message, schema: Schema) -> DeviceHello | Bye | Unanswerab
             ).encode()
         ).hexdigest(),
     )
+
+
+def required(allowed: Allowed, link: tuple[int, int] | None, description: Description) -> bool:
+    """Whether the cloud would refuse a hello of the cloud link ``link``, major and minor, from
+    a device that ``description`` describes, under ``allowed``: one of a major that it no
+    longer speaks, or whose version or software is below the lowest that it allows (Update
+    required). A hello kept before the cloud link 3.8, whose version is unknown, is judged by
+    its software alone."""
+    if link is not None:
+        major, minor = link
+        if major != MAJOR or not allowed.allows_link(major, minor):
+            return True
+    return not allowed.allows_software(description.kind, description.model, description.software)
 
 
 def cloud_hello(

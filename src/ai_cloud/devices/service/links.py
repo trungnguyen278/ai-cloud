@@ -1,21 +1,26 @@
 # SPDX-License-Identifier: MIT
 """The devices' control channels: each connection's session, from the device's hello to its
-end, and what a replica of the api does for the sessions it holds (the cloud link 3.7,
-platform/protocols/cloud/README.md; docs/decisions/0011-control-channels.md and
-docs/decisions/0013-resuming-sessions.md).
+end, and what a replica of the api does for the sessions it holds (the cloud link 3.8,
+platform/protocols/cloud/README.md; docs/decisions/0011-control-channels.md,
+docs/decisions/0013-resuming-sessions.md and docs/decisions/0014-updates.md).
 
 A connection opens once the device's access token verifies and the registry holds the
 device, within what a replica takes from all devices and what it takes from each
 (docs/decisions/0012-what-one-device-can-exhaust.md): an attempt without a valid token
 spends none of it. Its session starts with the two
-hellos: the device's says what it is, which the registry keeps, and the connection becomes
-the device's newest in the presence, which every replica reads. A session then ends with a
-``bye``, from either side, or when its connection is lost or falls silent.
+hellos: the device's says what it is and how its updates go, which the registry keeps, and
+the connection becomes the device's newest in the presence, which every replica reads. A
+session then ends with a ``bye``, from either side, or when its connection is lost or falls
+silent. A hello below the lowest version that the cloud allows, of the link or of the
+device's software, gets ``bye`` ``update_required`` instead, once the registry kept it.
 
 Whatever may end a session elsewhere, the device's removal, its home's deletion or a newer
 connection, sends a hint that reaches every replica, at most once. A replica checks the
 connections it holds of that device against the registry and the presence, and does so for
 all of them every ``check_interval``: so a lost hint delays a ``bye``, and never loses one.
+That check also ends with ``bye`` ``update_required`` the sessions that a raised lowest
+refuses, and a hello reads the lowests again once its session is held, which the check sees
+from then on: a lowest applies to every session within ``check_interval`` of its change.
 
 A device leaves its home before its factory reset, in a session of 3.2: the cloud removes it
 as removing it in the app does, then ends the session with ``bye`` ``left`` (leave; ai-platform
@@ -57,8 +62,8 @@ from ai_cloud.devices.domain.link import (
     Record,
     Unanswerable,
 )
-from ai_cloud.devices.domain.model import Opening
-from ai_cloud.devices.ports import Channel, Hints, Presence, Sessions, Store
+from ai_cloud.devices.domain.model import Opening, UpdateReport
+from ai_cloud.devices.ports import Channel, Hints, Lowests, Presence, Sessions, Store
 from ai_cloud.devices.service.devices import DeviceTokens, forget_sessions, hint
 from ai_cloud.devices.settings import LinkSettings
 from ai_cloud.shared.protocols import Schema, protocol_schema
@@ -98,6 +103,7 @@ class Links:
         sessions: Sessions,
         hints: Hints,
         connection_rate: RateLimiter,
+        lowests: Lowests,
     ) -> None:
         self.settings = settings
         self.schema: Schema = protocol_schema(link.PROTOCOL, "from_device")
@@ -108,6 +114,7 @@ class Links:
         self.records = sessions
         self._hints = hints
         self._connection_rate = connection_rate
+        self._lowests = lowests
         # Connections this replica takes, from all devices together.
         self._connections = TokenBucket(settings.connect_rate, settings.connect_burst)
         # The sessions held here, by device: one, or two while a newer one replaces another.
@@ -190,20 +197,32 @@ class Links:
                     extra={"device": str(session.device_id), "ended": ended, **session.about()},
                 )
 
-    async def establish(self, session: Session, hello: DeviceHello) -> bool:
-        """Keep what ``hello`` says the device is, if the registry still holds it under the
-        registration its connection opened with; then give the connection its session, the
-        one that ``hello`` resumes if the cloud can resume it, or a new one, and note the
-        connection as the device's newest. Whether the registry still holds the device. A
+    async def establish(self, session: Session, hello: DeviceHello) -> Bye | None:
+        """Keep what ``hello`` says of the device, if the registry still holds it under the
+        registration its connection opened with; then, if the cloud allows its versions, give
+        the connection its session, the one that ``hello`` resumes if the cloud can resume it,
+        or a new one, and note the connection as the device's newest. Why the cloud refuses
+        the hello otherwise: ``revoked`` for a device that the registry no longer holds, and
+        ``update_required`` for one that it keeps, but whose versions are below the lowest. A
         connection that this one replaces hears of it."""
+        described = hello.description
         async with self._store.transaction() as store:
-            if not await store.describe(session.device_id, session.registered, hello.description):
-                return False
+            if not await store.describe(
+                session.device_id,
+                session.registered,
+                described,
+                (link.MAJOR, hello.minor),
+                hello.update,
+            ):
+                return Bye.REVOKED
+        allowed = await self._lowests.allowed([(described.kind, described.model)])
+        if link.required(allowed, (link.MAJOR, hello.minor), described):
+            return Bye.UPDATE_REQUIRED
         resumed = None if hello.resume is None else await self._resume(session, hello)
         if resumed is Claim.SUPERSEDED:
             # A newer connection of the device claimed the session meanwhile: it goes on there.
             session.end(TAKEN_OVER)
-            return True
+            return None
         record = resumed or Record(
             uuid.uuid7(), session.device_id, session.registered, hello.terms, hello.session_minor
         )
@@ -219,12 +238,22 @@ class Links:
             case Keeping.REPLACED:
                 # A newer session of the device began meanwhile: the presence is its own.
                 session.end(Bye.REPLACED)
-                return True
+                return None
         replaced = await self._presence.arrive(session.device_id, session.connection)
         session.established = True
         if replaced is not None:
             await hint(self._hints, [session.device_id])
-        return True
+        # A lowest raised since this hello's was read reached no check that ran meanwhile,
+        # for the session was not held yet: what such a check would have ended, this ends.
+        await self._check_versions([session])
+        return None
+
+    async def report(self, session: Session, update: UpdateReport) -> None:
+        """Keep the device's updates, as its ``device.changed`` in ``session`` reports them, if
+        the registry still holds it under the registration its connection opened with: if it
+        does not, the next check ends the session."""
+        async with self._store.transaction() as store:
+            await store.report(session.device_id, session.registered, update)
 
     async def _resume(self, session: Session, hello: DeviceHello) -> Record | Claim | None:
         """The session that ``hello`` resumes, if the cloud can resume it, once the connection
@@ -419,8 +448,10 @@ class Links:
         """End those of ``sessions`` whose device the registry no longer holds under the
         registration their connection opened with, with ``bye`` ``revoked``; those whose
         session a newer connection of the device resumes, which hand it over and close with
-        4000; and those whose connection a newer one of the device replaced, with ``bye``
-        ``replaced``. The sessions that their connections hold last another lease."""
+        4000; those whose connection a newer one of the device replaced, with ``bye``
+        ``replaced``; and those whose versions are below the lowest that the cloud allows,
+        with ``bye`` ``update_required``. The sessions that their connections hold last
+        another lease."""
         if not sessions:
             return
         async with self._store.transaction() as store:
@@ -452,6 +483,25 @@ class Links:
             elif session.finished:
                 # It closed while its presence was kept, which may have noted it again.
                 await self._forget(session)
+        await self._check_versions(standing)
+
+    async def _check_versions(self, sessions: Collection[Session]) -> None:
+        """End with ``bye`` ``update_required`` those of ``sessions`` whose hello the cloud
+        would refuse now, under a lowest raised since (Update required). One whose leave is
+        in hand ends as the leave says: a leave that fails leaves it to the next check."""
+        hellos = [
+            (session, session.hello)
+            for session in sessions
+            if session.hello is not None and not session.leaving
+        ]
+        if not hellos:
+            return
+        allowed = await self._lowests.allowed(
+            {(hello.description.kind, hello.description.model) for _, hello in hellos}
+        )
+        for session, hello in hellos:
+            if link.required(allowed, (link.MAJOR, hello.minor), hello.description):
+                session.end(Bye.UPDATE_REQUIRED)
 
     async def _forget(self, session: Session, by: float | None = None) -> None:
         """Leave the presence of ``session``, which closed, by the loop's time ``by`` if
@@ -676,12 +726,12 @@ class Session:
         if isinstance(hello, Unanswerable):
             return await self._refuse(Bye.INVALID_MESSAGE, hello.why)
         try:
-            registered = await self._links.establish(self, hello)
+            refused = await self._links.establish(self, hello)
         except Exception:
             log.warning("a device's session could not start", exc_info=True)
             return await self._refuse(Bye.ERROR)
-        if not registered:
-            return await self._refuse(Bye.REVOKED)
+        if refused is not None:
+            return await self._refuse(refused)
         if self.ending == RECONNECT:
             await self._close(Close.RESTART)
             return RECONNECT
@@ -948,6 +998,8 @@ class Session:
         kind = message["type"]
         if kind == "device.changed" and self.hello is not None:
             self.hello = self.hello.changed(message)
+            if "update" in message and self.minor >= link.UPDATE_MINOR:
+                await self._report(seq, UpdateReport.read(message["update"]))
         elif kind == "conversation.request":
             self._error(seq, Code.UNAVAILABLE, "the cloud holds no conversations")
         elif kind == "leave" and self.minor >= link.LEAVE_MINOR:
@@ -961,6 +1013,19 @@ class Session:
             self._note(
                 "type", "a device sent messages of a type the cloud does not take", type=kind
             )
+
+    async def _report(self, seq: int, update: UpdateReport) -> None:
+        """Keep the device's updates, as its device.changed ``seq`` reports them. A report
+        that cannot be kept is answered with ``error`` ``internal``, and the session goes on:
+        the device's next report, or its next hello, brings them again."""
+        try:
+            await self._links.report(self, update)
+        except Exception:
+            log.exception(
+                "a device's updates could not be kept",
+                extra={"device": str(self.device_id), **self.about()},
+            )
+            self._error(seq, Code.INTERNAL, "the updates could not be kept")
 
     async def _leave(self, seq: int) -> None:
         """Remove the device from its home, as its leave ``seq`` asks, then end the session

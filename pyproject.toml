@@ -60,14 +60,22 @@ extend-exclude = ["platform"]  # ai-platform's code, checked in its own reposito
 select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
 
 # The architecture's layers (docs/architecture.md, Modules): the process roles' entry
-# points above everything, the modules in between, and shared beneath.
+# points above everything, the modules in between, and shared beneath. The updates sit above
+# the devices, whose control channel they announce on; what the devices ask of them goes
+# through the devices' own port, which the entry points fill (docs/decisions/0014-updates.md).
 [tool.importlinter]
 root_package = "ai_cloud"
 
 [[tool.importlinter.contracts]]
 name = "Layers: the entry points, then the modules, then shared"
 type = "layers"
-layers = ["ai_cloud.entry", "ai_cloud.devices", "ai_cloud.accounts", "ai_cloud.shared"]
+layers = [
+  "ai_cloud.entry",
+  "ai_cloud.updates",
+  "ai_cloud.devices",
+  "ai_cloud.accounts",
+  "ai_cloud.shared",
+]
 
 # Outside a module, only its api.py.
 [[tool.importlinter.contracts]]
@@ -98,12 +106,24 @@ protected_modules = [
 ]
 allowed_importers = ["ai_cloud.devices"]
 
+[[tool.importlinter.contracts]]
+name = "The updates' insides are their own"
+type = "protected"
+protected_modules = [
+  "ai_cloud.updates.adapters",
+  "ai_cloud.updates.db",
+  "ai_cloud.updates.domain",
+  "ai_cloud.updates.ports",
+  "ai_cloud.updates.service",
+]
+allowed_importers = ["ai_cloud.updates"]
+
 # A module writes its events and declares its consumers; only the worker relays and delivers
 # them, so that the queue can change beneath the modules (docs/decisions/0009-domain-events.md).
 [[tool.importlinter.contracts]]
 name = "The modules know nothing of the events' queue"
 type = "forbidden"
-source_modules = ["ai_cloud.accounts", "ai_cloud.devices"]
+source_modules = ["ai_cloud.accounts", "ai_cloud.devices", "ai_cloud.updates"]
 forbidden_modules = [
   "ai_cloud.shared.events.consumers",
   "ai_cloud.shared.events.queue",
@@ -116,5 +136,6 @@ forbidden_modules = [
 [[tool.importlinter.contracts]]
 name = "A module's own layers"
 type = "layers"
-containers = ["ai_cloud.accounts", "ai_cloud.devices"]
-layers = ["api", "routes", "service | adapters", "ports | db", "domain | settings"]
+containers = ["ai_cloud.accounts", "ai_cloud.devices", "ai_cloud.updates"]
+# A module without HTTP endpoints, or without settings, has no routes or settings.
+layers = ["api", "(routes)", "service | adapters", "ports | db", "domain | (settings)"]

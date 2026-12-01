@@ -24,7 +24,7 @@ async def test_changing_the_account(cloud) -> None:
     account = conforms(response, "account")
     assert account["display_name"] == "Linh Nguyễn"
     assert account["languages"] == ["vi", "en"]
-    assert account["etag"] == response.headers["etag"] == 'W/"2"'
+    assert account["etag"] == 'W/"2"'
     assert await cloud.account(tokens) == account
     # One field leaves the other as it is.
     response = await cloud.http.patch(

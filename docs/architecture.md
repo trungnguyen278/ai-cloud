@@ -1,6 +1,6 @@
 # Architecture
 
-> **Status:** accepted in [ADR-0001](decisions/0001-architecture.md) (the shape) and [ADR-0002](decisions/0002-stack.md) (the stack). Built so far: the `api` process; the `accounts` module, which serves the app API's sign-in and homes, but for Apple and the page that an invitation's link opens; the `devices` module, which registers a home's devices at set-up, keeps their keys and their names, gives them their access tokens, and holds their sessions on the control channel, with the presence that every replica reads, resumes a session on whichever replica its device reaches again, and removes a device that leaves its home before its factory reset (the app API 1.9, [ADR-0010](decisions/0010-device-registrations.md), the cloud link 3.7, [ADR-0011](decisions/0011-control-channels.md) and [ADR-0013](decisions/0013-resuming-sessions.md), proposed); and the `worker` process, which relays the modules' domain events and hands them to their consumers ([ADR-0009](decisions/0009-domain-events.md)).
+> **Status:** accepted in [ADR-0001](decisions/0001-architecture.md) (the shape) and [ADR-0002](decisions/0002-stack.md) (the stack). Built so far: the `api` process; the `accounts` module, which serves the app API's sign-in and homes, but for Apple and the page that an invitation's link opens; the `devices` module, which registers a home's devices at set-up, keeps their keys and their names, gives them their access tokens, and holds their sessions on the control channel, with the presence that every replica reads, resumes a session on whichever replica its device reaches again, and removes a device that leaves its home before its factory reset, and keeps the updates that each device reports (the app API 1.10, [ADR-0010](decisions/0010-device-registrations.md), the cloud link 3.8, [ADR-0011](decisions/0011-control-channels.md) and [ADR-0013](decisions/0013-resuming-sessions.md)); the `updates` module, which keeps the lowest versions that devices and the cloud link must be, refuses those below, and tells the app which devices must update ([ADR-0014](decisions/0014-updates.md)); and the `worker` process, which relays the modules' domain events and hands them to their consumers ([ADR-0009](decisions/0009-domain-events.md)).
 
 The cloud is the AI of every device in the project, and runs what a fleet of devices needs: their identity, their owners, set-up, updates, operations. The robot is the first device; more kinds will come, and more owners, devices and languages. The cloud must grow with them without being rebuilt, while one person runs it on little money. Its first owner is its maker ([Phases](#phases)).
 
@@ -26,7 +26,7 @@ The cloud is the AI of every device in the project, and runs what a fleet of dev
                  └──────────────────────────────────────────────────────────────────────────┘
 ```
 
-Devices keep a control channel to `api` at all times, a WebSocket, and join a LiveKit room only to talk, one for each conversation (the cloud link 3.7, [ai-platform ADR-0006](https://github.com/trungnguyen278/ai-platform/blob/main/docs/decisions/0006-two-channels.md)):
+Devices keep a control channel to `api` at all times, a WebSocket, and join a LiveKit room only to talk, one for each conversation (the cloud link 3.8, [ai-platform ADR-0006](https://github.com/trungnguyen278/ai-platform/blob/main/docs/decisions/0006-two-channels.md)):
 - every call to a device goes through `devices`, on its control channel, whoever makes it: the agent, a reminder, the app;
 - a conversation's turns and answers go between the agent and the device, in the room, with the audio.
 
@@ -49,11 +49,11 @@ The same package runs as three processes, each started by its own entry point:
 | Module | Owns |
 |---|---|
 | `accounts` | Homes and their members: people with roles, and profiles for those who never sign in; sign-in ([ai-platform ADR-0008](https://github.com/trungnguyen278/ai-platform/blob/main/docs/decisions/0008-sign-in.md)); invitations ([ai-platform ADR-0005](https://github.com/trungnguyen278/ai-platform/blob/main/docs/decisions/0005-homes.md)) |
-| `devices` | The registry: each device's key, kind, model and software, its home and its name there, set-up's registrations, its tokens, its health. Each device's session on its control channel, the one way to call its tools. The control channel is a port: a WebSocket today, other kinds for devices that cannot keep one |
+| `devices` | The registry: each device's key, kind, model and software, its home and its name there, set-up's registrations, its tokens, its health, the updates it reports. Each device's session on its control channel, the one way to call its tools. The control channel is a port: a WebSocket today, other kinds for devices that cannot keep one |
 | `conversation` | Conversations, the speech pipeline, turns, the persona for each kind of device and language, the tools of a turn, barge-in, fillers, confirmations |
 | `memory` | What a conversation remembers, summaries across conversations, long-term facts with their embeddings; retention and deletion |
 | `skills` | The cloud's own tools: time and the lunar calendar, weather, timers and reminders, knowledge, and more as they come. Each is an MCP server, run in the process or apart |
-| `updates` | Release channels, rollouts in stages, announcements to devices, each device's update state |
+| `updates` | The lowest versions that devices and the cloud link must be, which an operator changes with `ai-cloud lowest`; release channels, rollouts in stages, announcements to devices, and the owner's requests to update ([ADR-0014](decisions/0014-updates.md)) |
 | `operations` | Health and metrics from devices, usage and cost metering, quotas, administration |
 | `notifications` | Push to the app, and email |
 | `shared` | Configuration, identifiers, errors, JOSE, the protocols' schemas read from `platform/`, the app API's conventions, domain events' outboxes and their delivery, observability |
@@ -76,8 +76,8 @@ Each module has the same shape:
 
 ## How modules talk
 
-- **Within a process**, through each other's `api.py`.
-- **Across processes, and for what follows a change**, through domain events. A module writes its event in the same transaction as the change (a transactional outbox), and `worker` delivers it through a queue. When `devices` records a binding, for example, `notifications` tells the app and `updates` starts checking the device's version.
+- **Within a process**, through each other's `api.py`, each module calling only those below it: `updates`, then `devices`, then `accounts`, and `shared` beneath them all, which an import contract keeps. A module that needs one above it declares a port, which the process fills: `devices` asks `updates` for the lowest versions through its port `Lowests` ([ADR-0014](decisions/0014-updates.md)).
+- **Across processes, and for what follows a change**, through domain events. A module writes its event in the same transaction as the change (a transactional outbox), and `worker` delivers it through a queue. When `accounts` deletes a home, for example, `devices` revokes its devices.
 - **In a conversation**, the agent gives the model one list of tools, all of them MCP: the device's, which `devices` calls on the device's control channel, and the skills', in the process or over the network. A third party's skill would be one more MCP server.
 - **Events** carry a version, and arrive at least once and in any order, so every consumer is idempotent and does not count on an order ([ADR-0009](decisions/0009-domain-events.md)):
   - each module has its outbox in its own schema, and writes an event through its transaction's port;
@@ -206,7 +206,7 @@ ai-cloud/
 │   ├── shared/          and migrations/: the Alembic environment of every module
 │   ├── accounts/  devices/  conversation/  memory/
 │   ├── skills/  updates/  operations/  notifications/
-│   └── entry/           api.py · websocket.py · migrate.py · agent.py · worker.py
+│   └── entry/           api.py · websocket.py · migrate.py · lowests.py · agent.py · worker.py
 ├── config/              base.toml, and one file per environment
 ├── tests/               per module, and end to end against a simulated device
 ├── deploy/              Compose files and container images
@@ -243,3 +243,4 @@ Luni Cloud was the preview. What it taught, and what changes:
 | [0011](decisions/0011-control-channels.md) | The devices' control channels: sessions in the replica that holds them, presence and hints in Redis |
 | [0012](decisions/0012-what-one-device-can-exhaust.md) | What one device can exhaust: its frames, connections, handshakes and reading, bounded |
 | [0013](decisions/0013-resuming-sessions.md) | Resuming a session: one record a device in Redis, written only by the connection that holds it |
+| [0014](decisions/0014-updates.md) | Updates: the lowests in PostgreSQL, which an operator's command changes; the device's report kept with the device |

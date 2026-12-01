@@ -19,7 +19,7 @@ from ai_cloud.devices.domain.link import Claim, Handing, Keeping, Record
 pytestmark = pytest.mark.anyio
 
 REGISTERED = datetime(2026, 11, 11, tzinfo=UTC)
-TERMS = '{"protocol":"3.7"}'
+TERMS = '{"protocol":"3.8"}'
 LEASE, WINDOW = 60, 120
 
 
@@ -115,7 +115,7 @@ async def test_a_claim_not_handed_over_in_time_is_withdrawn(records: Any) -> Non
     [
         ({"session": uuid.uuid7()}, Claim.GONE),
         ({"registered": REGISTERED + timedelta(seconds=1)}, Claim.REGISTRATION),
-        ({"terms": '{"protocol":"3.8"}'}, Claim.TERMS),
+        ({"terms": '{"protocol":"3.7"}'}, Claim.TERMS),
         ({"minor": 6}, Claim.VERSION),
         # The first that fails says why.
         ({"registered": REGISTERED + timedelta(seconds=1), "terms": "{}"}, Claim.REGISTRATION),

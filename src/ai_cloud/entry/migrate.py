@@ -26,11 +26,12 @@ from ai_cloud.shared.database import (
     Migrations,
     create_engine,
 )
+from ai_cloud.updates.api import MIGRATIONS as UPDATES
 
 APPLICATION_NAME = "ai-cloud migrate"  # how its connection appears in PostgreSQL
 
 # Every module with tables, in the order they migrate.
-MODULES: tuple[Migrations, ...] = (ACCOUNTS, DEVICES)
+MODULES: tuple[Migrations, ...] = (ACCOUNTS, DEVICES, UPDATES)
 
 log = logging.getLogger(__name__)
 

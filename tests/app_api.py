@@ -31,6 +31,8 @@ def conforms(response: httpx2.Response, definition: str) -> dict[str, Any]:
     body = response.json()
     for name in (definition, "from_cloud"):
         assert protocol_schema("app", name).problem(body) is None, (name, body)
+    # An etag is in the body only: it validates no stored answer (the app API 1.10, Requests).
+    assert "etag" not in response.headers
     return body
 
 

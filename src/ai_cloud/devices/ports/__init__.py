@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 """What the devices need from outside: their store, the assertions they have seen, what the
-accounts know of people, and, for the control channel, its connections, the presence of the
-devices whose channel is open, the sessions that they may resume, and the hints that reach
-the replica that holds one."""
+accounts know of people, the lowest versions that the updates allow, and, for the control
+channel, its connections, the presence of the devices whose channel is open, the sessions
+that they may resume, and the hints that reach the replica that holds one."""
 
 from collections.abc import AsyncIterator, Collection, Sequence
 from contextlib import AbstractAsyncContextManager
@@ -13,6 +13,7 @@ from uuid import UUID
 from ai_cloud.devices.domain.link import Claim, Closed, Handing, Keeping, Record
 from ai_cloud.devices.domain.model import (
     Access,
+    Allowed,
     Answer,
     Challenge,
     Description,
@@ -20,6 +21,7 @@ from ai_cloud.devices.domain.model import (
     DeviceKey,
     FirstAnswer,
     HeldKey,
+    UpdateReport,
 )
 from ai_cloud.shared.app_api import IdempotencyKey
 
@@ -94,10 +96,21 @@ class Transaction(Protocol):
     async def count_devices(self, home_id: UUID) -> int: ...
 
     async def describe(
-        self, device_id: UUID, registered: datetime, description: Description
+        self,
+        device_id: UUID,
+        registered: datetime,
+        description: Description,
+        link: tuple[int, int],
+        update: UpdateReport | None,
     ) -> bool:
-        """Keep what the device's hello says it is, if it is still under the registration of
-        ``registered``; whether it is."""
+        """Keep what the device's hello says: what it is, the version of the cloud link that
+        it speaks, and its updates, if it is still under the registration of ``registered``;
+        whether it is."""
+        ...
+
+    async def report(self, device_id: UUID, registered: datetime, update: UpdateReport) -> bool:
+        """Keep the device's updates, as its device.changed reports them, if it is still under
+        the registration of ``registered``; whether it is."""
         ...
 
     async def registrations(self, device_ids: Collection[UUID]) -> dict[UUID, datetime]:
@@ -173,6 +186,15 @@ class Assertions(Protocol):
         """Note that the device used the assertion with this ``jti``, until ``until``;
         whether it had not before. Of two requests with one assertion, one only gets
         ``True``."""
+        ...
+
+
+class Lowests(Protocol):
+    """The lowest versions that the cloud allows, which the updates module keeps: the entry
+    points give its api (docs/decisions/0014-updates.md)."""
+
+    async def allowed(self, models: Collection[tuple[str, str]]) -> Allowed:
+        """The lowests that apply to devices of ``models``, a kind and a model each."""
         ...
 
 

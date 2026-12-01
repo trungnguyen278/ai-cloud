@@ -68,11 +68,11 @@ def home_routes(service: HomesService, Authenticated: Any) -> APIRouter:
         body = await json_body(request, schemas["home_create"])
         new = NewHome(body["name"], body["time_zone"], tuple(body["languages"]))
         key = await idempotency_key(request)
-        return _tagged(await call(service.create_home(principal, new, key, _home)), 201)
+        return _one(await call(service.create_home(principal, new, key, _home)), 201)
 
     @routes.get(API + "/homes/{home_id}")
     async def read_home(home_id: str, principal: Authenticated) -> Response:
-        return _tagged(_home(await call(service.home(principal, item_id(home_id)))))
+        return _one(_home(await call(service.home(principal, item_id(home_id)))))
 
     @routes.patch(API + "/homes/{home_id}")
     async def change_home(home_id: str, request: Request, principal: Authenticated) -> Response:
@@ -86,7 +86,7 @@ def home_routes(service: HomesService, Authenticated: Any) -> APIRouter:
         view = await call(
             service.update_home(principal, item_id(home_id), changes, condition(request, body))
         )
-        return _tagged(_home(view))
+        return _one(_home(view))
 
     @routes.post(API + "/homes/{home_id}:transfer")
     async def transfer_home(home_id: str, request: Request, principal: Authenticated) -> Response:
@@ -96,7 +96,7 @@ def home_routes(service: HomesService, Authenticated: Any) -> APIRouter:
                 principal, item_id(home_id), item_id(body["to_member_id"]), body["id_token"]
             )
         )
-        return _tagged(_home(view))
+        return _one(_home(view))
 
     @routes.post(API + "/homes/{home_id}:delete")
     async def delete_home(home_id: str, request: Request, principal: Authenticated) -> Response:
@@ -132,7 +132,7 @@ def home_routes(service: HomesService, Authenticated: Any) -> APIRouter:
                 lambda profile: _member(profile, False),
             )
         )
-        return _tagged(answer, 201)
+        return _one(answer, 201)
 
     @routes.patch(API + "/homes/{home_id}/members/{member_id}")
     async def change_member(
@@ -146,7 +146,7 @@ def home_routes(service: HomesService, Authenticated: Any) -> APIRouter:
                 principal, item_id(home_id), item_id(member_id), changes, condition(request, body)
             )
         )
-        return _tagged(_member(member, current=member.account_id == principal.account_id))
+        return _one(_member(member, current=member.account_id == principal.account_id))
 
     @routes.delete(API + "/homes/{home_id}/members/{member_id}")
     async def remove_member(home_id: str, member_id: str, principal: Authenticated) -> Response:
@@ -194,13 +194,15 @@ def home_routes(service: HomesService, Authenticated: Any) -> APIRouter:
     async def accept_invitation(request: Request, principal: Authenticated) -> Response:
         body = await json_body(request, schemas["invitation_code_request"])
         view, joined = await call(service.accept_invitation(principal, body["code"]))
-        return _tagged(_home(view), 201 if joined else 200)
+        return _one(_home(view), 201 if joined else 200)
 
     return routes
 
 
-def _tagged(body: dict[str, Any], status: int = 200) -> Response:
-    return JSONResponse(body, status, headers={**NO_STORE, "ETag": body["etag"]})
+def _one(body: dict[str, Any], status: int = 200) -> Response:
+    """An answer with one item, whose etag is in the body only, which validates no stored
+    answer (the app API 1.10, Requests)."""
+    return JSONResponse(body, status, headers=NO_STORE)
 
 
 def _home(view: HomeView) -> dict[str, Any]:

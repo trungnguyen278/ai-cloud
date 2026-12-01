@@ -18,11 +18,18 @@ from uuid import UUID
 
 import pytest
 from link import DEEP, hello
+from lowests import Lowests
 from records import Held, Records
 
 from ai_cloud.devices.domain.errors import RateLimited, Unauthenticated, Unavailable
 from ai_cloud.devices.domain.link import MINOR, NOT_FIRST, Claim, Closed, Record
-from ai_cloud.devices.domain.model import Description, Device, Opening, TokenHolder
+from ai_cloud.devices.domain.model import (
+    Description,
+    Device,
+    Opening,
+    TokenHolder,
+    UpdateReport,
+)
 from ai_cloud.devices.service.links import RECONNECT, TAKEN_OVER, Links
 from ai_cloud.devices.settings import LinkSettings
 from ai_cloud.shared import rates
@@ -90,22 +97,36 @@ async def nothing() -> None:
 class Store:
     """The registry: the devices it holds, under their registration, in ``HOME``. As a change
     elsewhere would, ``describing`` runs while a hello is kept, ``holding`` while a home's
-    lock is waited for, and ``removing`` as a device is removed, before the registry holds it
-    no more."""
+    lock is waited for, ``removing`` as a device is removed, before the registry holds it no
+    more, and ``reporting`` as a device's updates are kept, which ``reports`` has."""
 
     def __init__(self) -> None:
         self.held: dict[UUID, datetime] = {}
         self.describing: Callable[[], None] = lambda: None
         self.holding: Callable[[], Awaitable[None]] = nothing
         self.removing: Callable[[], Awaitable[None]] = nothing
+        self.reporting: Callable[[], Awaitable[None]] = nothing
         self.homes_held: list[UUID] = []
+        self.reports: list[UpdateReport] = []
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[Store]:
         yield self
 
-    async def describe(self, device_id: UUID, registered: datetime, _: Description) -> bool:
+    async def describe(
+        self,
+        device_id: UUID,
+        registered: datetime,
+        _: Description,
+        __: tuple[int, int],
+        ___: UpdateReport | None,
+    ) -> bool:
         self.describing()
+        return self.held.get(device_id) == registered
+
+    async def report(self, device_id: UUID, registered: datetime, update: UpdateReport) -> bool:
+        await self.reporting()
+        self.reports.append(update)
         return self.held.get(device_id) == registered
 
     async def registrations(self, device_ids: Collection[UUID]) -> dict[UUID, datetime]:
@@ -202,6 +223,7 @@ def links(
     hints: Hints | Bus | None = None,
     *,
     records: Records | None = None,
+    lowests: Lowests | None = None,
     **changes: Any,
 ) -> Links:
     settings = SETTINGS.model_copy(update=changes)
@@ -214,6 +236,7 @@ def links(
         sessions=records or Records(),
         hints=hints or Hints(),  # type: ignore[arg-type]
         connection_rate=Rate(),
+        lowests=lowests or Lowests(),
     )
 
 
@@ -1123,6 +1146,7 @@ async def test_a_handshake_that_the_replica_goes_away_during_is_refused() -> Non
         sessions=Records(),
         hints=Hints(),  # type: ignore[arg-type]
         connection_rate=Rate(),
+        lowests=Lowests(),
     )
     opening = asyncio.create_task(replica.open(str(uuid.uuid7())))
     await store.reading.wait()
@@ -1156,6 +1180,7 @@ def handshakes(store: Any, **changes: Any) -> tuple[Links, Counted, Rate]:
         sessions=Records(),
         hints=Hints(),  # type: ignore[arg-type]
         connection_rate=rate,
+        lowests=Lowests(),
     )
     return replica, tokens, rate
 
@@ -2004,7 +2029,7 @@ def newer_version(records: Records, opening: Opening) -> None:
         ({"session": str(uuid.uuid7())}, None, "gone"),
         ({}, unregistered, "registration"),
         ({}, newer_version, "version"),
-        ({"protocol": "3.8"}, None, "terms"),
+        ({"protocol": "3.7"}, None, "terms"),
         ({"device": {"kind": "robot", "model": "concept-v0", "software": "0.5.0"}}, None, "terms"),
         ({"conversations": False}, None, "terms"),
         ({"media": []}, None, "terms"),
@@ -2270,3 +2295,250 @@ async def test_a_session_taken_over_as_it_begins_ends_within_one_close_timeout()
         await serving
     assert channel.closed is not None
     assert asyncio.get_running_loop().time() - started_at < 0.3
+
+
+# Updates (the cloud link 3.8: Updates, Update required).
+
+
+async def test_a_hello_below_the_lowest_is_kept_then_told_to_update() -> None:
+    store, lowests = Store(), Lowests()
+    lowests.software[("robot", "concept-v0")] = "0.5.0"
+    described: list[int] = []
+    store.describing = lambda: described.append(1)
+    replica = links(store, lowests=lowests)
+    channel = Channel()
+    opening = held(store)
+    serving = asyncio.create_task(replica.serve(channel, opening))  # type: ignore[arg-type]
+    channel.say(hello())
+    assert await channel.hear() == {"type": "bye", "reason": "update_required"}
+    async with asyncio.timeout(2):
+        await serving
+    assert channel.closed == 1000
+    # Kept first, so that the app sees what it runs; and only its own model was asked.
+    assert described == [1]
+    assert lowests.asked == [{("robot", "concept-v0")}]
+    assert replica._held() == []
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        pytest.param({"protocol": "3.7"}, id="a minor below the lowest"),
+        pytest.param(
+            {"device": {"kind": "robot", "model": "concept-v0", "software": "v0.6.0"}},
+            id="software that SemVer cannot read",
+        ),
+    ],
+)
+async def test_a_hello_that_the_lowests_refuse_is_told_to_update(said: dict[str, Any]) -> None:
+    store, lowests = Store(), Lowests()
+    lowests.link[3] = 8
+    lowests.software[("robot", "concept-v0")] = "0.1.0"
+    replica = links(store, lowests=lowests)
+    channel = Channel()
+    serving = asyncio.create_task(replica.serve(channel, held(store)))  # type: ignore[arg-type]
+    channel.say(hello(**said))
+    assert await channel.hear() == {"type": "bye", "reason": "update_required"}
+    await serving
+
+
+async def test_a_hello_at_the_lowest_opens_a_session() -> None:
+    store, lowests = Store(), Lowests()
+    lowests.link[3] = 8
+    lowests.software[("robot", "concept-v0")] = "0.4.0"
+    # Another model's lowest holds this one to nothing.
+    lowests.software[("robot", "concept-v1")] = "9.0.0"
+    replica = links(store, lowests=lowests)
+    channel = Channel()
+    serving = await started(replica, held(store), channel)
+    channel.gone()
+    await serving
+
+
+async def test_a_check_ends_the_sessions_that_a_raised_lowest_refuses() -> None:
+    store, lowests = Store(), Lowests()
+    replica = links(store, lowests=lowests)
+    older, newer = Channel(), Channel()
+    first = await started(replica, held(store), older)
+    second = asyncio.create_task(replica.serve(newer, held(store)))  # type: ignore[arg-type]
+    newer.say(hello(device={"kind": "robot", "model": "concept-v1", "software": "0.4.0"}))
+    assert (await newer.hear())["type"] == "hello"
+    lowests.asked.clear()
+    await replica._check(replica._held())
+    # Nothing raised yet: both go on.
+    assert older.sent.empty() and newer.sent.empty()
+    lowests.software[("robot", "concept-v0")] = "0.4.1"
+    await replica._check(replica._held())
+    assert await older.hear() == {"type": "bye", "reason": "update_required"}
+    await first
+    assert older.closed == 1000
+    # One ask for every model that the replica's sessions have.
+    assert lowests.asked == [{("robot", "concept-v0"), ("robot", "concept-v1")}] * 2
+    newer.say({"type": "ping", "received": 0})
+    assert await newer.hear() == {"type": "pong", "received": 0}
+    newer.gone()
+    await second
+
+
+async def test_a_check_asks_no_lowests_for_sessions_without_a_hello() -> None:
+    store, lowests = Store(), Lowests()
+    replica = links(store, lowests=lowests)
+    channel = Channel()
+    serving = asyncio.create_task(replica.serve(channel, held(store)))  # type: ignore[arg-type]
+    await asyncio.sleep(0)
+    assert len(replica._held()) == 1
+    await replica._check(replica._held())
+    assert lowests.asked == []
+    channel.gone()
+    await serving
+
+
+async def test_a_check_ends_the_sessions_that_a_raised_lowest_of_the_link_refuses() -> None:
+    store, lowests = Store(), Lowests()
+    replica = links(store, lowests=lowests)
+    older, newer = Channel(), Channel()
+    first = asyncio.create_task(replica.serve(older, held(store)))  # type: ignore[arg-type]
+    older.say(hello(protocol="3.7"))
+    assert (await older.hear())["protocol"] == "3.7"
+    second = await started(replica, held(store), newer)
+    lowests.link[3] = 8
+    await replica._check(replica._held())
+    assert await older.hear() == {"type": "bye", "reason": "update_required"}
+    await first
+    newer.say({"type": "ping", "received": 0})
+    assert await newer.hear() == {"type": "pong", "received": 0}
+    newer.gone()
+    await second
+
+
+async def test_a_check_leaves_a_session_whose_leave_is_in_hand_to_its_leave() -> None:
+    """A device below a lowest raised as it leaves is still removed, and told so."""
+    store, lowests = Store(), Lowests()
+    removing, removed = asyncio.Event(), asyncio.Event()
+
+    async def held_up() -> None:
+        removing.set()
+        await removed.wait()
+
+    store.removing = held_up
+    replica = links(store, lowests=lowests)
+    opening = held(store)
+    channel = Channel()
+    serving = await started(replica, opening, channel)
+    channel.say({"type": "leave", "seq": 1})
+    async with asyncio.timeout(5):
+        await removing.wait()
+    lowests.software[("robot", "concept-v0")] = "0.4.1"
+    await replica._check(replica._held())
+    # As a database's round trip outlasts the check.
+    await asyncio.sleep(0.05)
+    removed.set()
+    assert await channel.hear() == {"type": "bye", "reason": "left"}
+    async with asyncio.timeout(5):
+        await serving
+    assert opening.device_id not in store.held
+
+
+class Arrival(Presence):
+    """The presence, which holds a connection that becomes its device's newest until ``go``
+    is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.arriving, self.go = asyncio.Event(), asyncio.Event()
+
+    async def arrive(self, device_id: UUID, connection: UUID) -> UUID | None:
+        self.arriving.set()
+        await self.go.wait()
+        return await super().arrive(device_id, connection)
+
+
+async def test_a_lowest_raised_as_a_hello_is_taken_ends_its_session_at_once() -> None:
+    """A check that runs before the session is held does not see it: the hello reads the
+    lowests again once it is, so that a raised lowest applies within one check."""
+    store, lowests, presence = Store(), Lowests(), Arrival()
+    replica = links(store, presence, lowests=lowests)
+    channel = Channel()
+    serving = asyncio.create_task(replica.serve(channel, held(store)))  # type: ignore[arg-type]
+    channel.say(hello())
+    async with asyncio.timeout(5):
+        await presence.arriving.wait()
+    lowests.software[("robot", "concept-v0")] = "0.4.1"
+    await replica._check(replica._held())
+    presence.go.set()
+    assert await channel.hear() == {"type": "bye", "reason": "update_required"}
+    async with asyncio.timeout(5):
+        await serving
+    assert channel.closed == 1000
+
+
+async def handled(channel: Channel, seq: int) -> None:
+    """Wait for the cloud to have handled the device's messages up to ``seq``: a ping is
+    answered as it comes, with the last number handled."""
+    async with asyncio.timeout(5):
+        while True:
+            channel.say({"type": "ping", "received": 0})
+            if (await channel.hear())["received"] >= seq:
+                return
+            await asyncio.sleep(0.01)
+
+
+UPDATE = {
+    "channel": "beta",
+    "automatic": False,
+    "available": "0.5.0",
+    "install": {"version": "0.5.0", "state": "downloading", "progress": 5},
+}
+
+
+async def test_device_changed_s_updates_are_kept_in_a_session_of_3_8() -> None:
+    store = Store()
+    replica = links(store)
+    channel = Channel()
+    serving = await started(replica, held(store), channel)
+    channel.say({"type": "device.changed", "seq": 1, "update": UPDATE})
+    channel.say({"type": "device.changed", "seq": 2, "languages": ["en"]})
+    await handled(channel, 2)
+    # Whole, and only when it comes.
+    assert store.reports == [UpdateReport.read(UPDATE)]
+    channel.gone()
+    await serving
+
+
+async def test_a_session_before_3_8_keeps_no_updates_from_device_changed() -> None:
+    store = Store()
+    replica = links(store)
+    channel = Channel()
+    serving = asyncio.create_task(replica.serve(channel, held(store)))  # type: ignore[arg-type]
+    channel.say(hello(protocol="3.7"))
+    assert (await channel.hear())["protocol"] == "3.7"
+    channel.say({"type": "device.changed", "seq": 1, "update": UPDATE})
+    await handled(channel, 1)
+    assert store.reports == []
+    channel.gone()
+    await serving
+
+
+async def test_updates_that_cannot_be_kept_are_answered_and_the_session_goes_on(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = Store()
+
+    async def failing() -> None:
+        raise RuntimeError("the database is gone")
+
+    store.reporting = failing
+    replica = links(store)
+    channel = Channel()
+    serving = await started(replica, held(store), channel)
+    channel.say({"type": "device.changed", "seq": 1, "update": UPDATE})
+    answer = await channel.hear()
+    assert (answer["type"], answer["reply_to"], answer["code"]) == ("error", 1, "internal")
+    [record] = [
+        each for each in caplog.records if each.msg == "a device's updates could not be kept"
+    ]
+    assert record.exc_info is not None
+    channel.say({"type": "ping", "received": 0})
+    assert await channel.hear() == {"type": "pong", "received": 1}
+    channel.gone()
+    await serving

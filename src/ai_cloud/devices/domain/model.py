@@ -13,10 +13,11 @@ which the device keeps in the home until the owner or an admin renames it.
 import hashlib
 import re
 import secrets
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
-from typing import Any
+from typing import Any, Protocol
 from uuid import UUID
 
 from ai_cloud.shared.etags import weak_etag
@@ -60,6 +61,90 @@ class Description:
 
 
 @dataclass(frozen=True)
+class Install:
+    """An install under way, or the last one, if it failed (the cloud link 3.8, Updates)."""
+
+    # The version it installs, which SemVer reads.
+    version: str
+    # waiting, downloading, installing, restarting or failed; one the cloud does not know is
+    # under way.
+    state: str
+    # How far it is, in whole percent, when the device knows it.
+    progress: int | None
+    # Why it failed, with failed.
+    error: str | None
+
+
+@dataclass(frozen=True)
+class UpdateReport:
+    """A device's updates, as it reports them on the cloud link from 3.8 (Updates): only the
+    fields that the cloud knows, so that what it keeps and serves of a device stays bounded
+    (SEC-14). Each is None while the device gives none."""
+
+    # The update channel that it follows.
+    channel: str | None
+    # Whether it installs updates by itself.
+    automatic: bool | None
+    # The newest version that its channel offers, when newer than its software.
+    available: str | None
+    install: Install | None
+
+    @classmethod
+    def read(cls, update: Mapping[str, Any]) -> UpdateReport:
+        """What the cloud keeps of a valid ``update``: the fields that it knows, and none
+        other."""
+        install = update.get("install")
+        return cls(
+            channel=update.get("channel"),
+            automatic=update.get("automatic"),
+            available=update.get("available"),
+            install=None
+            if install is None
+            else Install(
+                version=install["version"],
+                state=install["state"],
+                # $defs/install: an integer, which JSON Schema also reads in a number such as
+                # 42.0.
+                progress=None if install.get("progress") is None else int(install["progress"]),
+                error=install.get("error"),
+            ),
+        )
+
+    def fields(self) -> dict[str, Any]:
+        """The report as JSON, as the cloud link and the app API write it: the fields given."""
+        said: dict[str, Any] = {
+            name: value
+            for name, value in (
+                ("channel", self.channel),
+                ("automatic", self.automatic),
+                ("available", self.available),
+            )
+            if value is not None
+        }
+        if self.install is not None:
+            install = self.install
+            said["install"] = {"version": install.version, "state": install.state} | {
+                name: value
+                for name, value in (("progress", install.progress), ("error", install.error))
+                if value is not None
+            }
+        return said
+
+
+class Allowed(Protocol):
+    """The lowest versions that the cloud allows, which the updates module keeps (the cloud
+    link 3.8, Update required)."""
+
+    def allows_link(self, major: int, minor: int) -> bool:
+        """Whether a hello of the cloud link ``major.minor`` is at or above the lowest."""
+        ...
+
+    def allows_software(self, kind: str, model: str, software: str) -> bool:
+        """Whether ``software`` is at or above the lowest of its kind and model."""
+        ...
+
+
+@dataclass(frozen=True)
 class Device:
     """A device in a home."""
 
@@ -74,9 +159,15 @@ class Device:
     # Its name in the home, which people see: None for one that an app of the app API 1.4
     # registered, until someone names it.
     name: str | None
-    # Its version, which its name alone changes: its connections and its hello do not, so
-    # that a rename does not race the device.
+    # Its version, which its name alone changes: its connections, its hello and its updates
+    # do not, so that a rename does not race the device.
     version: int
+    # The version of the cloud link that its latest hello spoke, as major and minor: None
+    # until its first, and for one kept before the cloud link 3.8, until its next.
+    link: tuple[int, int] | None = None
+    # Its updates, as its latest hello or device.changed reported them: None while it
+    # reports none.
+    update: UpdateReport | None = None
 
     @property
     def etag(self) -> str:
@@ -85,11 +176,14 @@ class Device:
 
 @dataclass(frozen=True)
 class Shown:
-    """A device as the app sees it: the registry's record, and whether its control channel is
-    open now."""
+    """A device as the app sees it: the registry's record, whether its control channel is
+    open now, and whether it must update."""
 
     device: Device
     connected: bool
+    # Whether the cloud would refuse the device's latest hello now: it must update before it
+    # works with the cloud again. False until its first hello.
+    required: bool
 
 
 @dataclass(frozen=True)
