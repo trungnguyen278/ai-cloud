@@ -108,7 +108,7 @@ def router(service: DevicesService, tokens: DeviceTokens, links: Links) -> APIRo
     @routes.get(API + "/homes/{home_id}/devices/{device_id}")
     async def read_device(home_id: str, device_id: str, account: Account) -> Response:
         device = await call(service.device(account, item_id(home_id), item_id(device_id)))
-        return _tagged(_device(device))
+        return JSONResponse(_device(device), headers=NO_STORE)
 
     @routes.patch(API + "/homes/{home_id}/devices/{device_id}")
     async def rename_device(
@@ -124,7 +124,7 @@ def router(service: DevicesService, tokens: DeviceTokens, links: Links) -> APIRo
                 condition(request, body),
             )
         )
-        return _tagged(_device(device))
+        return JSONResponse(_device(device), headers=NO_STORE)
 
     @routes.delete(API + "/homes/{home_id}/devices/{device_id}")
     async def remove_device(home_id: str, device_id: str, account: Account) -> Response:
@@ -166,6 +166,13 @@ def router(service: DevicesService, tokens: DeviceTokens, links: Links) -> APIRo
         return JSONResponse(body, headers=NO_STORE)
 
     # The cloud link's control channel, whose path carries its major version.
+
+    async def gone(websocket: WebSocket) -> None:
+        """A major that the cloud no longer speaks: the device updates (Update required)."""
+        await websocket.send_denial_response(Problem(410, link.GONE).response())
+
+    for major in range(1, link.MAJOR):
+        routes.add_api_websocket_route(link.path(major), gone)
 
     @routes.websocket(link.PATH)
     async def control_channel(websocket: WebSocket) -> None:
@@ -256,16 +263,9 @@ def _answer(outcome: Outcome) -> Answer:
 def _response(answer: Answer) -> Response:
     if answer.status >= 400:
         return JSONResponse(answer.body, answer.status, media_type=MEDIA_TYPE)
-    if "etag" not in answer.body:
-        # A first answer that the app API 1.4 gave, kept for idempotency_retention: a retry
-        # gets it as it was.
-        return JSONResponse(answer.body, answer.status, headers=NO_STORE)
-    return _tagged(answer.body, answer.status)
-
-
-def _tagged(device: dict[str, Any], status: int = 200) -> Response:
-    """An answer with one device, and its ETag."""
-    return JSONResponse(device, status, headers={**NO_STORE, "ETag": device["etag"]})
+    # A first answer kept for idempotency_retention, which a retry gets as it was: its etag,
+    # if it has one, stays in the body (the app API 1.10, Requests).
+    return JSONResponse(answer.body, answer.status, headers=NO_STORE)
 
 
 def _device(shown: Shown) -> dict[str, Any]:
@@ -279,6 +279,10 @@ def _device(shown: Shown) -> dict[str, Any]:
         body["kind"] = device.description.kind
         body["model"] = device.description.model
         body["software"] = device.description.software
+        # The app API 1.10: what the device reports of its updates, from the cloud link 3.8,
+        # and whether it must update, which the cloud says.
+        reported = {} if device.update is None else device.update.fields()
+        body["update"] = {"required": shown.required, **reported}
     body["connected"] = shown.connected
     body["create_time"] = instant(device.create_time)
     body["etag"] = device.etag

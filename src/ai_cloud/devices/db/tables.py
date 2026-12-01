@@ -41,6 +41,13 @@ devices = Table(
     Column("kind", Text),
     Column("model", Text),
     Column("software", Text),
+    # The version of the cloud link that it spoke, major and minor: none until its first hello,
+    # and for one kept before the cloud link 3.8, until its next.
+    Column("link_major", SmallInteger),
+    Column("link_minor", SmallInteger),
+    # Its updates, as its latest hello or device.changed reported them, with the fields that
+    # the cloud knows only (the cloud link 3.8, Updates): none while it reports none.
+    Column("update_report", JSON(none_as_null=True)),  # SQL NULL, not JSON null
     # Its name in the home: none for a device that an app of the app API 1.4 registered,
     # until someone names it.
     Column("name", Text),

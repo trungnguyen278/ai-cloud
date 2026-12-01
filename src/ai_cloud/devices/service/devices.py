@@ -17,12 +17,12 @@ a device's name, and an event's data holds no personal data
 
 import logging
 import uuid
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Sequence
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from ai_cloud.accounts.api import AccountDeleted, HomeDeleted, MemberRemoved
-from ai_cloud.devices.domain import assertion, registration
+from ai_cloud.devices.domain import assertion, link, registration
 from ai_cloud.devices.domain.errors import (
     AssertionInvalid,
     DeviceLimitReached,
@@ -60,6 +60,7 @@ from ai_cloud.devices.domain.model import (
 from ai_cloud.devices.ports import (
     Assertions,
     Hints,
+    Lowests,
     People,
     Presence,
     Sessions,
@@ -129,6 +130,7 @@ class DevicesService:
         sessions: Sessions,
         hints: Hints,
         challenge_rate: RateLimiter,
+        lowests: Lowests,
     ) -> None:
         self._settings = settings
         self._store = store
@@ -137,6 +139,7 @@ class DevicesService:
         self._sessions = sessions
         self._hints = hints
         self._challenge_rate = challenge_rate
+        self._lowests = lowests
         self._challenge_lifetime = timedelta(seconds=settings.challenge_lifetime)
         self._retention = timedelta(seconds=app_api.idempotency_retention)
 
@@ -225,9 +228,7 @@ class DevicesService:
         async with self._store.transaction() as store:
             found = await store.devices(home_id, after=after, limit=page_size + 1)
         page = page_of(found, page_size, lambda device: device.id)
-        connected = await self._presence.connected([device.id for device in page.items])
-        shown = tuple(Shown(device, device.id in connected) for device in page.items)
-        return Page(shown, page.next_page_token)
+        return Page(await self._shown(page.items), page.next_page_token)
 
     async def device(self, account_id: UUID, home_id: UUID, device_id: UUID) -> Shown:
         """One of the home's devices, for anyone in it."""
@@ -237,7 +238,7 @@ class DevicesService:
             device = await store.device(device_id)
         if device is None or device.home_id != home_id:
             raise NotFound("no such device in the home")
-        return await self._shown(device)
+        return (await self._shown([device]))[0]
 
     async def rename(
         self,
@@ -262,7 +263,7 @@ class DevicesService:
             device = renamed(device, name)
             await store.save_name(device)
         log.info("device renamed", extra={"home": str(home_id), "device": str(device_id)})
-        return await self._shown(device)
+        return (await self._shown([device]))[0]
 
     async def remove(self, account_id: UUID, home_id: UUID, device_id: UUID) -> None:
         """Remove a device from the home, which revokes it, for the owner or an admin: the
@@ -296,7 +297,7 @@ class DevicesService:
             if (named := named_again(held, name)) is not None:
                 held = named
                 await store.save_name(held)
-            return Registered(await self._shown(held), new=False)
+            return Registered((await self._shown([held]))[0], new=False)
         # The limit counts new devices only: a full home takes back one that lost its state.
         if await store.count_devices(home_id) >= self._settings.devices_per_home:
             raise DeviceLimitReached(f"a home has {self._settings.devices_per_home} at most")
@@ -310,11 +311,29 @@ class DevicesService:
         )
         if not await store.add_device(device, verified.key):
             raise DeviceTaken("another registration took its identifier or its key meanwhile")
-        # Its key was nobody's: no connection of it can be open.
-        return Registered(Shown(device, connected=False), new=True)
+        # Its key was nobody's: no connection of it can be open, nor can a hello have come.
+        return Registered(Shown(device, connected=False, required=False), new=True)
 
-    async def _shown(self, device: Device) -> Shown:
-        return Shown(device, device.id in await self._presence.connected([device.id]))
+    async def _shown(self, devices: Sequence[Device]) -> tuple[Shown, ...]:
+        """``devices`` as the app sees them: whether the control channel of each is open now,
+        and whether the cloud would refuse its latest hello now, under the lowests it allows."""
+        connected = await self._presence.connected([device.id for device in devices])
+        described = [
+            (device, device.description) for device in devices if device.description is not None
+        ]
+        required: set[UUID] = set()
+        if described:
+            allowed = await self._lowests.allowed(
+                {(description.kind, description.model) for _, description in described}
+            )
+            required = {
+                device.id
+                for device, description in described
+                if link.required(allowed, device.link, description)
+            }
+        return tuple(
+            Shown(device, device.id in connected, device.id in required) for device in devices
+        )
 
     async def _first_answer(
         self, store: Transaction, account_id: UUID, key: IdempotencyKey, moment: datetime

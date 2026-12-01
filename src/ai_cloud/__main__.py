@@ -4,7 +4,8 @@
 Each process role runs from the same package (docs/decisions/0001-architecture.md):
 ``api`` serves, ``worker`` relays the modules' events and hands them to their consumers,
 and ``migrate`` brings the database's tables up to date before a deployment's processes
-start. ``signing-key`` makes a key for the cloud's tokens.
+start. ``lowest`` shows or changes the lowest versions that the cloud allows, while it runs;
+``signing-key`` makes a key for the cloud's tokens.
 """
 
 import argparse
@@ -17,13 +18,14 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from ai_cloud import software_version
-from ai_cloud.entry import api, migrate, worker
+from ai_cloud.entry import api, lowests, migrate, worker
 from ai_cloud.entry.settings import CloudSettings
 from ai_cloud.shared.config import CONFIG_DIR_ENV, ConfigError, load_config
 from ai_cloud.shared.database import DATABASE_URL_ENV, database_url
 from ai_cloud.shared.jose import SIGNING_KEYS_ENV, new_signing_key
 from ai_cloud.shared.logs import configure_logging
 from ai_cloud.shared.secrets import read_secret
+from ai_cloud.updates.api import Refused
 
 ENVIRONMENT_ENV = "AI_CLOUD_ENVIRONMENT"
 
@@ -31,8 +33,9 @@ log = logging.getLogger("ai_cloud")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run a command; return the exit status (0: done, or stopped normally; 2: bad
-    configuration). uvicorn exits with 3 itself when the api cannot start serving."""
+    """Run a command; return the exit status (0: done, or stopped normally; 1: no such lowest
+    to clear; 2: bad configuration, or a lowest that the cloud cannot hold devices to).
+    uvicorn exits with 3 itself when the api cannot start serving."""
     args = _parse_args(argv)
     if args.command == "signing-key":
         print(json.dumps({"keys": [new_signing_key()]}, indent=2))
@@ -50,6 +53,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: {error}", file=sys.stderr)
         return 2
     configure_logging(settings.logging)
+    if args.command == "lowest":
+        return _lowest(url, settings, args)
     log.info(
         "starting the %s process",
         args.command,
@@ -68,6 +73,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
+def _lowest(url: str, settings: CloudSettings, args: argparse.Namespace) -> int:
+    try:
+        shown = asyncio.run(lowests.run(url, settings.database, args))
+    except Refused as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    except lowests.NoLowest as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps(shown, indent=2))
+    return 0
+
+
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="ai-cloud", description="Run a process role.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {software_version()}")
@@ -79,6 +97,9 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         ),
         "migrate": commands.add_parser(
             "migrate", help="bring every module's tables to its newest migration"
+        ),
+        "lowest": commands.add_parser(
+            "lowest", help="show or change the lowest versions that the cloud allows"
         ),
     }
     for role in roles.values():
@@ -102,6 +123,7 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     roles["migrate"].add_argument(
         "--module", choices=[each.schema for each in migrate.MODULES], help="with --revision"
     )
+    lowests.add_commands(roles["lowest"])
     commands.add_parser(
         "signing-key",
         help=f"print a new key for the cloud's tokens, as a JWK set ({SIGNING_KEYS_ENV})",

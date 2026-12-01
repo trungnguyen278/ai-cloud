@@ -39,7 +39,7 @@ async def test_creating_a_home(cloud) -> None:
     home = conforms(response, "home")
     assert {key: home[key] for key in HOME} == HOME
     assert home["role"] == "owner"
-    assert home["etag"] == response.headers["etag"] == 'W/"1"'
+    assert home["etag"] == 'W/"1"'
     assert await cloud.home(tokens, home) == home
     listed = await cloud.http.get("/app/v1/homes", headers=bearer(tokens))
     assert listed.json()["homes"] == [home]
@@ -213,7 +213,7 @@ async def test_a_retry_gets_the_first_answer(cloud) -> None:
     assert changed.status_code == 200
     retry = await cloud.http.post("/app/v1/homes", json=HOME, headers=headers)
     assert retry.status_code == 201
-    assert retry.headers["etag"] == 'W/"1"'
+    assert "etag" not in retry.headers
     assert retry.content == first.content
     listed = await cloud.http.get("/app/v1/homes", headers=bearer(tokens))
     assert [each["name"] for each in listed.json()["homes"]] == ["Nhà"]
@@ -341,7 +341,6 @@ async def test_changing_a_home(cloud) -> None:
         response = await cloud.http.patch(family.path, json={"name": name}, headers=bearer(tokens))
         home = conforms(response, "home")
         assert home["name"] == name
-        assert home["etag"] == response.headers["etag"]
         assert home["languages"] == HOME["languages"]
         assert home["member_id"] == (await cloud.home(tokens, family.home))["member_id"]
     response = await cloud.http.patch(

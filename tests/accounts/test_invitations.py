@@ -198,7 +198,6 @@ async def test_joining(cloud) -> None:
     home = conforms(response, "home")
     assert home["id"] == family.home["id"]
     assert home["role"] == "member"
-    assert home["etag"] == response.headers["etag"]
     assert await cloud.home(family.outsider, family.home) == home
     people = await cloud.members(family.outsider, family.home)
     [person] = [each for each in people if each["current"]]

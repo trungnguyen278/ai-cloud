@@ -207,7 +207,9 @@ def _account(account: Account) -> Response:
     }
     if account.email is not None:
         body["email"] = account.email
-    return JSONResponse(body, headers={**NO_STORE, "ETag": account.etag})
+    # The etag is in the body only, which validates no stored answer (the app API 1.10,
+    # Requests).
+    return JSONResponse(body, headers=NO_STORE)
 
 
 def _identity(identity: Identity) -> dict[str, Any]:

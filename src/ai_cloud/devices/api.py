@@ -23,7 +23,8 @@ from ai_cloud.devices.adapters.redis import (
     RedisSessions,
 )
 from ai_cloud.devices.db.tables import MIGRATIONS
-from ai_cloud.devices.domain.link import MAX_MESSAGE
+from ai_cloud.devices.domain.link import MAJOR, MAX_MESSAGE, MINOR
+from ai_cloud.devices.ports import Lowests
 from ai_cloud.devices.routes import router
 from ai_cloud.devices.service import DevicesService, DeviceTokens, Forgetting, Links
 from ai_cloud.devices.settings import DevicesSettings
@@ -32,7 +33,17 @@ from ai_cloud.shared.events import Consumer
 from ai_cloud.shared.jose import SigningKeys, TokenSettings
 from ai_cloud.shared.rates import RedisRateLimiter
 
-__all__ = ["MAX_MESSAGE", "MIGRATIONS", "Devices", "DevicesSettings", "consumers"]
+__all__ = [
+    "LINK_VERSION",
+    "MAX_MESSAGE",
+    "MIGRATIONS",
+    "Devices",
+    "DevicesSettings",
+    "consumers",
+]
+
+# The version of the cloud link that the devices speak: its major, and its newest minor.
+LINK_VERSION = (MAJOR, MINOR)
 
 CHALLENGE_RATE_PREFIX = "devices:challenge-rate:"
 TOKEN_RATE_PREFIX = "devices:token-rate:"
@@ -52,7 +63,10 @@ class Devices:
         accounts: Accounts,
         engine: AsyncEngine,
         redis: Redis,
+        lowests: Lowests,
     ) -> None:
+        """``lowests`` are the lowest versions that the cloud allows, which the updates module
+        keeps."""
         store = PostgresStore(engine)
         presence = RedisPresence(redis, settings.link.presence_ttl)
         sessions = sessions_in(redis, settings)
@@ -66,6 +80,7 @@ class Devices:
             sessions=sessions,
             hints=hints,
             challenge_rate=RedisRateLimiter(redis, CHALLENGE_RATE_PREFIX, settings.challenge_rate),
+            lowests=lowests,
         )
         device_tokens = DeviceTokens(
             settings=settings,
@@ -86,6 +101,7 @@ class Devices:
             connection_rate=RedisRateLimiter(
                 redis, CONNECTION_RATE_PREFIX, settings.connection_rate
             ),
+            lowests=lowests,
         )
         self.router = router(service, device_tokens, self._links)
 

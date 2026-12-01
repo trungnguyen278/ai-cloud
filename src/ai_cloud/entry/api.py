@@ -22,7 +22,7 @@ import uvicorn
 from fastapi import FastAPI
 
 from ai_cloud.accounts.api import Accounts
-from ai_cloud.devices.api import MAX_MESSAGE, Devices
+from ai_cloud.devices.api import LINK_VERSION, MAX_MESSAGE, Devices
 from ai_cloud.entry.settings import CloudSettings
 from ai_cloud.entry.websocket import WebSocketProtocol
 from ai_cloud.shared import problems
@@ -32,6 +32,7 @@ from ai_cloud.shared.jose import SIGNING_KEYS_ENV, SigningKeys
 from ai_cloud.shared.limits import BodyLimit
 from ai_cloud.shared.redis import REDIS_URL_ENV, create_redis
 from ai_cloud.shared.secrets import read_secret
+from ai_cloud.updates.api import Updates
 
 APPLICATION_NAME = "ai-cloud api"  # how its connections appear in PostgreSQL
 
@@ -82,6 +83,8 @@ def create_app(settings: CloudSettings, secrets: ApiSecrets) -> FastAPI:
         accounts=accounts,
         engine=engine,
         redis=redis,
+        # The devices ask the updates which versions the cloud allows, through their port.
+        lowests=Updates(engine, link=LINK_VERSION),
     )
     if accounts.development:
         log.warning("the development provider is on: whoever reaches the api signs in as anyone")

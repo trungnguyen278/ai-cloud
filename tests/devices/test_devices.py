@@ -118,7 +118,7 @@ async def test_registering_a_device(cloud) -> None:
     # The name the device gives itself, which the app relays with its registration.
     assert body["name"] == DEVICE_NAME
     assert body["connected"] is False
-    assert body["etag"] == response.headers["etag"] == 'W/"1"'
+    assert body["etag"] == 'W/"1"'
     assert set(body) == {"id", "name", "connected", "create_time", "etag"}
     [row] = await registered(cloud)
     assert (str(row.id), str(row.home_id)) == (str(device.id), family.home["id"])
@@ -130,7 +130,6 @@ async def test_registering_a_device(cloud) -> None:
         assert await cloud.devices(person, family.home) == [body]
         read = await cloud.http.get(f"{family.path}/devices/{device.id}", headers=bearer(person))
         assert conforms(read, "device") == body
-        assert read.headers["etag"] == 'W/"1"'
 
 
 async def test_a_device_registered_by_an_app_of_1_4_has_no_name(cloud) -> None:
@@ -158,7 +157,7 @@ async def test_a_retry_gets_the_first_answer(cloud) -> None:
     assert first.status_code == 201
     retry = await cloud.register(family.owner, family.home, registration, key)
     assert (retry.status_code, retry.content) == (201, first.content)
-    assert retry.headers["etag"] == 'W/"1"'
+    assert "etag" not in retry.headers
     # With another name, it is another request.
     other = await cloud.register(family.owner, family.home, registration, key, name="Bi")
     problem(other, 422)
@@ -460,7 +459,6 @@ async def test_the_same_device_registers_again_in_its_home(cloud) -> None:
     )
     assert again.status_code == 200, again.text
     assert conforms(again, "device") == named
-    assert again.headers["etag"] == 'W/"2"'
 
 
 async def test_a_device_without_a_name_takes_the_one_it_registers_again_with(cloud) -> None:
@@ -668,7 +666,6 @@ async def test_renaming_a_device(cloud) -> None:
     assert renamed.headers["cache-control"] == "no-store"
     body = conforms(renamed, "device")
     assert body == {**added, "name": "Bi", "etag": 'W/"2"'}
-    assert renamed.headers["etag"] == 'W/"2"'
     # Everyone in the home sees it.
     assert await cloud.devices(family.member, family.home) == [body]
     # An admin renames it too; without If-Match, whatever it is now.

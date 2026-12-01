@@ -25,6 +25,7 @@ from ai_cloud.shared.database import (
     database_url,
     metadata,
 )
+from ai_cloud.updates.db.tables import MIGRATIONS as UPDATES
 
 NAME = "migrations_test"
 
@@ -110,8 +111,9 @@ NEWEST = {
     ),
     DEVICES.schema: (
         ["alembic_version", "challenges", "devices", "idempotency_keys", "keys"],
-        "devices_0003",
+        "devices_0004",
     ),
+    UPDATES.schema: (["alembic_version", "link_lowests", "software_lowests"], "updates_0001"),
 }
 
 

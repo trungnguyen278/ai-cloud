@@ -18,6 +18,7 @@ import redis.asyncio
 from app_api import Cloud, bearer
 from device import Device
 from events_module import EVENTS, until
+from lowests import Lowests
 from records import Records
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
@@ -400,6 +401,7 @@ async def test_a_registration_after_its_home_or_account_went_adds_nothing(
         sessions=Records(),
         hints=Unheard(),
         challenge_rate=Unlimited(),
+        lowests=Lowests(),
     )
     challenge = await service.issue_challenge(account_id, home_id)
     await forget(Forgetting(PostgresStore(engine), Unheard(), Records()), gone, home_id, account_id)
@@ -432,6 +434,7 @@ async def test_a_removal_waits_for_a_registration_in_its_home(cloud, engine) -> 
         sessions=Records(),
         hints=Unheard(),
         challenge_rate=Unlimited(),
+        lowests=Lowests(),
     )
     try:
         async with PostgresStore(engine).transaction() as store:
@@ -491,6 +494,7 @@ async def test_a_challenge_issued_as_its_home_or_person_goes_is_not_kept(
         sessions=Records(),
         hints=Unheard(),
         challenge_rate=Unlimited(),
+        lowests=Lowests(),
     )
     with pytest.raises(NotFound):
         await service.issue_challenge(account_id, home_id)
@@ -513,6 +517,7 @@ async def test_a_removal_takes_a_device_s_answers_before_the_device(cloud, engin
         sessions=Records(),
         hints=Unheard(),
         challenge_rate=Unlimited(),
+        lowests=Lowests(),
     )
     rows = {"device": device.id}
     try:
@@ -559,6 +564,7 @@ async def test_a_leave_takes_a_device_s_answers_before_the_device(cloud, engine)
         sessions=None,  # type: ignore[arg-type]  # no session here
         hints=Unheard(),  # type: ignore[arg-type]
         connection_rate=None,  # type: ignore[arg-type]  # no handshake here
+        lowests=Lowests(),
     )
     # What a session knows of its device's registration.
     session = SimpleNamespace(
