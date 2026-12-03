@@ -42,7 +42,11 @@ def new(minor: int = 7) -> Record:
 def written(record: Record) -> Record:
     """``record`` as its holder writes it as it gives it up."""
     return dataclasses.replace(
-        record, received=4, sent=3, kept=('{"type":"error","seq":2}', '{"type":"error","seq":3}')
+        record,
+        received=4,
+        sent=3,
+        kept=('{"type":"error","seq":2}', '{"type":"error","seq":3}'),
+        noticed=("0.8.0", "0.9.0-beta.2"),
     )
 
 
@@ -155,6 +159,16 @@ async def test_a_new_session_replaces_the_device_s_older(records: Any) -> None:
     assert await claim(records, replacing, older) is Claim.WAITING
 
 
+async def test_a_new_session_keeps_nothing_of_what_the_older_kept(records: Any) -> None:
+    record, older, newer = new(), uuid.uuid7(), uuid.uuid7()
+    await records.start(record, older)
+    assert await records.hand(written(record), older) is Handing.PARKED
+    replacing = Record(uuid.uuid7(), record.device_id, REGISTERED, TERMS, 7)
+    await records.start(replacing, newer)
+    # Its own connection's claim reads it as it started: nothing handled, sent, kept or told.
+    assert await claim(records, replacing, newer) == replacing
+
+
 async def test_a_session_ended_is_forgotten_by_its_holder_only(records: Any) -> None:
     record, older, newer = new(), uuid.uuid7(), uuid.uuid7()
     await records.start(record, older)
@@ -205,5 +219,20 @@ async def test_a_session_lasts_a_lease_while_held_and_its_window_once_given_up(
         await client.pexpire(key, 100)
         assert await claim(records, record, older) is Claim.WAITING
         assert await client.pttl(key) <= 100
+    finally:
+        await client.aclose()
+
+
+async def test_a_session_written_before_3_9_told_of_no_release(redis_url: str) -> None:
+    client = redis.asyncio.Redis.from_url(redis_url)
+    try:
+        records = RedisSessions(client, LEASE, WINDOW)
+        record, older, newer = new(), uuid.uuid7(), uuid.uuid7()
+        await records.start(record, older)
+        await records.hand(written(record), older)
+        await client.hdel(f"{SESSION_PREFIX}{record.device_id}", "noticed")
+        assert await claim(records, record, newer) == dataclasses.replace(
+            written(record), noticed=()
+        )
     finally:
         await client.aclose()

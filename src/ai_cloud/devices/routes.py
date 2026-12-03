@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 """The devices' endpoints: the app API's devices (platform/protocols/app/README.md,
-Devices), and the cloud link's token endpoint and control channel
+Devices), their updates included, and the cloud link's token endpoint and control channel
 (platform/protocols/cloud/README.md, Connecting).
 
 Each body is read and checked here (SEC-14); the services do the rest. A registration's
@@ -20,7 +20,8 @@ from fastapi.responses import JSONResponse
 from ai_cloud.devices.adapters.websocket import WebSocketChannel
 from ai_cloud.devices.domain import errors, link
 from ai_cloud.devices.domain.assertion import ASSERTION_TYPE, GRANT_TYPE, TOKEN_PATH
-from ai_cloud.devices.domain.model import Answer, Registered, Shown
+from ai_cloud.devices.domain.model import ACTIONS, Answer, Registered, Shown
+from ai_cloud.devices.domain.requests import CANCEL, CONFIGURE, INSTALL, UpdateRequest
 from ai_cloud.devices.service import DevicesService, DeviceTokens, Links, Outcome
 from ai_cloud.shared.app_api import (
     API,
@@ -52,6 +53,11 @@ _TYPED: TypedProblems = {
     errors.DeviceTaken: ("device_taken", 409, "Device taken"),
     errors.DeviceLimitReached: ("device_limit_reached", 409, "Device limit reached"),
     errors.EtagMismatch: ("etag_mismatch", 409, "Etag mismatch"),
+    errors.DeviceNotConnected: ("device_not_connected", 409, "Device not connected"),
+    errors.DeviceUnsupported: ("device_unsupported", 409, "Device unsupported"),
+    errors.UpdateUnavailable: ("update_unavailable", 409, "Update unavailable"),
+    errors.UpdateInProgress: ("update_in_progress", 409, "Update in progress"),
+    errors.UnknownChannel: ("unknown_channel", 409, "Unknown channel"),
 }
 # Any other problem is about:blank.
 _STATUSES: StatusProblems = {
@@ -60,6 +66,10 @@ _STATUSES: StatusProblems = {
     errors.IdempotencyKeyBusy: 409,
     errors.PreconditionFailed: 412,
     errors.IdempotencyKeyReused: 422,
+    # A device's answer that the app API does not name: a bad answer from upstream (RFC 9110,
+    # 15.6.3); and none in time (the app API 1.11, Updating a device).
+    errors.DeviceFailed: 502,
+    errors.DeviceTimedOut: 504,
 }
 
 
@@ -67,6 +77,8 @@ def router(service: DevicesService, tokens: DeviceTokens, links: Links) -> APIRo
     """The devices' routes."""
     registration_schema = protocol_schema(PROTOCOL, "device_registration")
     update_schema = protocol_schema(PROTOCOL, "device_update")
+    version_schema = protocol_schema(PROTOCOL, "update_version_request")
+    configure_schema = protocol_schema(PROTOCOL, "update_configure_request")
 
     async def account(request: Request) -> UUID:
         return await call(service.authenticate(bearer_token(request)))
@@ -130,6 +142,39 @@ def router(service: DevicesService, tokens: DeviceTokens, links: Links) -> APIRo
     async def remove_device(home_id: str, device_id: str, account: Account) -> Response:
         await call(service.remove(account, item_id(home_id), item_id(device_id)))
         return Response(status_code=204)
+
+    # Updating a device (the app API 1.11), which the device answers through its control
+    # channel: no Idempotency-Key, for each request is idempotent.
+
+    async def ask(home_id: str, device_id: str, account: UUID, request: UpdateRequest) -> Response:
+        device = await call(
+            service.ask_update(account, item_id(home_id), item_id(device_id), request)
+        )
+        return JSONResponse(_device(device), headers=NO_STORE)
+
+    @routes.post(API + "/homes/{home_id}/devices/{device_id}:installUpdate")
+    async def install_update(
+        home_id: str, device_id: str, request: Request, account: Account
+    ) -> Response:
+        body = await json_body(request, version_schema)
+        return await ask(home_id, device_id, account, UpdateRequest(INSTALL, body["version"]))
+
+    @routes.post(API + "/homes/{home_id}/devices/{device_id}:cancelUpdate")
+    async def cancel_update(
+        home_id: str, device_id: str, request: Request, account: Account
+    ) -> Response:
+        body = await json_body(request, version_schema)
+        return await ask(home_id, device_id, account, UpdateRequest(CANCEL, body["version"]))
+
+    @routes.post(API + "/homes/{home_id}/devices/{device_id}:configureUpdates")
+    async def configure_updates(
+        home_id: str, device_id: str, request: Request, account: Account
+    ) -> Response:
+        body = await json_body(request, configure_schema)
+        asked = UpdateRequest(
+            CONFIGURE, automatic=body.get("automatic"), channel=body.get("channel")
+        )
+        return await ask(home_id, device_id, account, asked)
 
     # The cloud link's token endpoint, which devices reach without the app API's version.
 
@@ -280,9 +325,14 @@ def _device(shown: Shown) -> dict[str, Any]:
         body["model"] = device.description.model
         body["software"] = device.description.software
         # The app API 1.10: what the device reports of its updates, from the cloud link 3.8,
-        # and whether it must update, which the cloud says.
+        # and whether it must update, which the cloud says; from 1.11, the cloud's notes of
+        # the version available, and the requests that the device takes.
         reported = {} if device.update is None else device.update.fields()
         body["update"] = {"required": shown.required, **reported}
+        if shown.notes is not None:
+            body["update"]["notes"] = shown.notes
+        if link.takes_requests(device):
+            body["update"]["actions"] = list(ACTIONS)
     body["connected"] = shown.connected
     body["create_time"] = instant(device.create_time)
     body["etag"] = device.etag

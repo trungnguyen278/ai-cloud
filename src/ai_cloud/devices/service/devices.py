@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: MIT
 """The devices' use cases: challenges, registrations, a home's devices and their names, the
-devices' access tokens, and what goes when a home or an account does (ai-platform ADR-0012 and
-ADR-0013, its app API 1.9, and the cloud link 3.7). A device removed, or gone with its home,
-is hinted at, so that its control channel ends (docs/decisions/0011-control-channels.md); one
-that leaves its home is removed as here by its own control channel (links.py).
+devices' access tokens, what goes when a home or an account does, and the owner's update
+requests (ai-platform ADR-0012, ADR-0013 and ADR-0017, its app API 1.11, and the cloud link
+3.9). A device removed, or gone with its home, is hinted at, so that its control channel ends
+(docs/decisions/0011-control-channels.md); one that leaves its home is removed as here by its
+own control channel (links.py), which also carries the update requests to the device
+(docs/decisions/0015-update-notices-and-requests.md).
 
 A registration and a removal hold their home, as the ports say. A registration uses its
 challenge first of all, and keeps its answer in the same transaction, whatever it is: so a
@@ -25,9 +27,12 @@ from ai_cloud.accounts.api import AccountDeleted, HomeDeleted, MemberRemoved
 from ai_cloud.devices.domain import assertion, link, registration
 from ai_cloud.devices.domain.errors import (
     AssertionInvalid,
+    DeviceFailed,
     DeviceLimitReached,
+    DeviceNotConnected,
     DevicesError,
     DeviceTaken,
+    DeviceUnsupported,
     EtagMismatch,
     IdempotencyKeyBusy,
     IdempotencyKeyReused,
@@ -37,7 +42,10 @@ from ai_cloud.devices.domain.errors import (
     RegistrationInvalid,
     RoleRequired,
     Unauthenticated,
+    UnknownChannel,
     UnknownDevice,
+    UpdateInProgress,
+    UpdateUnavailable,
 )
 from ai_cloud.devices.domain.model import (
     Access,
@@ -57,12 +65,15 @@ from ai_cloud.devices.domain.model import (
     new_challenge,
     renamed,
 )
+from ai_cloud.devices.domain.requests import Reply, UpdateRequest
 from ai_cloud.devices.ports import (
     Assertions,
     Hints,
     Lowests,
     People,
     Presence,
+    Releases,
+    Requests,
     Sessions,
     Store,
     Transaction,
@@ -131,7 +142,11 @@ class DevicesService:
         hints: Hints,
         challenge_rate: RateLimiter,
         lowests: Lowests,
+        releases: Releases,
+        requests: Requests,
     ) -> None:
+        """``releases`` are those that the channels offer, whose notes the app reads;
+        ``requests`` carries the owner's update requests to the devices."""
         self._settings = settings
         self._store = store
         self._people = people
@@ -140,6 +155,8 @@ class DevicesService:
         self._hints = hints
         self._challenge_rate = challenge_rate
         self._lowests = lowests
+        self._releases = releases
+        self._requests = requests
         self._challenge_lifetime = timedelta(seconds=settings.challenge_lifetime)
         self._retention = timedelta(seconds=app_api.idempotency_retention)
 
@@ -234,11 +251,7 @@ class DevicesService:
         """One of the home's devices, for anyone in it."""
         if await self._people.access(account_id, home_id) is None:
             raise NotFound("no such home among the account's")
-        async with self._store.transaction() as store:
-            device = await store.device(device_id)
-        if device is None or device.home_id != home_id:
-            raise NotFound("no such device in the home")
-        return (await self._shown([device]))[0]
+        return (await self._shown([await self._device_in(home_id, device_id)]))[0]
 
     async def rename(
         self,
@@ -278,7 +291,56 @@ class DevicesService:
         await forget_sessions(self._sessions, [device_id])
         await hint(self._hints, [device_id])
 
+    async def ask_update(
+        self, account_id: UUID, home_id: UUID, device_id: UUID, request: UpdateRequest
+    ) -> Shown:
+        """Relay ``request`` to one of the home's devices, for the owner or an admin; the
+        device, as its answer leaves it (the app API 1.11, Updating a device). The cloud
+        answers itself for a device that takes no such request, and for one whose control
+        channel is not open."""
+        await self._check_manages(account_id, home_id, "asks devices to update")
+        device = await self._device_in(home_id, device_id)
+        if not link.takes_requests(device):
+            raise DeviceUnsupported("the device takes no update request")
+        connection = await self._presence.connection(device_id)
+        if connection is None:
+            raise DeviceNotConnected("the device's control channel is not open")
+        reply = await self._requests.ask(device_id, connection, request)
+        log.info(
+            "a device was asked to update",
+            extra={
+                "home": str(home_id),
+                "device": str(device_id),
+                "request": request.type,
+                "reply": str(reply),
+            },
+        )
+        match reply:
+            case Reply.CHANGED:
+                pass
+            case Reply.UPDATE_UNAVAILABLE:
+                raise UpdateUnavailable("the device's channel does not offer that version")
+            case Reply.UPDATE_IN_PROGRESS:
+                raise UpdateInProgress("the device has started an install")
+            case Reply.UNKNOWN_CHANNEL:
+                raise UnknownChannel("the device cannot follow that channel")
+            case Reply.UNSUPPORTED:
+                raise DeviceUnsupported("the device takes no update request")
+            case Reply.NOT_CONNECTED:
+                raise DeviceNotConnected("the device's control channel is not open")
+            case Reply.FAILED:
+                raise DeviceFailed("the device's answer could not be taken")
+        # As its answer left it, which the registry now keeps.
+        return (await self._shown([await self._device_in(home_id, device_id)]))[0]
+
     # Helpers.
+
+    async def _device_in(self, home_id: UUID, device_id: UUID) -> Device:
+        async with self._store.transaction() as store:
+            device = await store.device(device_id)
+        if device is None or device.home_id != home_id:
+            raise NotFound("no such device in the home")
+        return device
 
     async def _bind(
         self, store: Transaction, home_id: UUID, signed: str, name: str | None, moment: datetime
@@ -316,7 +378,8 @@ class DevicesService:
 
     async def _shown(self, devices: Sequence[Device]) -> tuple[Shown, ...]:
         """``devices`` as the app sees them: whether the control channel of each is open now,
-        and whether the cloud would refuse its latest hello now, under the lowests it allows."""
+        whether the cloud would refuse its latest hello now, under the lowests it allows, and
+        the notes of the release that it reports as available."""
         connected = await self._presence.connected([device.id for device in devices])
         described = [
             (device, device.description) for device in devices if device.description is not None
@@ -332,7 +395,20 @@ class DevicesService:
                 if link.required(allowed, device.link, description)
             }
         return tuple(
-            Shown(device, device.id in connected, device.id in required) for device in devices
+            Shown(device, device.id in connected, device.id in required, self._notes(device))
+            for device in devices
+        )
+
+    def _notes(self, device: Device) -> str | None:
+        """The address of the notes of the version that ``device`` reports as available, as
+        its channel's file gives it (the app API 1.11, Reading a home's devices: notes)."""
+        update, described = device.update, device.description
+        if update is None or described is None or update.channel is None:
+            return None
+        if update.available is None:
+            return None
+        return self._releases.notes(
+            update.channel, described.kind, described.model, update.available
         )
 
     async def _first_answer(

@@ -20,9 +20,15 @@ import pytest
 from link import DEEP, hello
 from lowests import Lowests
 from records import Held, Records
+from releases import Releases, example
 
-from ai_cloud.devices.domain.errors import RateLimited, Unauthenticated, Unavailable
-from ai_cloud.devices.domain.link import MINOR, NOT_FIRST, Claim, Closed, Record
+from ai_cloud.devices.domain.errors import (
+    DeviceTimedOut,
+    RateLimited,
+    Unauthenticated,
+    Unavailable,
+)
+from ai_cloud.devices.domain.link import MINOR, NOT_FIRST, NOTICED, Claim, Closed, Record
 from ai_cloud.devices.domain.model import (
     Description,
     Device,
@@ -30,6 +36,7 @@ from ai_cloud.devices.domain.model import (
     TokenHolder,
     UpdateReport,
 )
+from ai_cloud.devices.domain.requests import INSTALL, Answered, Relayed, Reply, UpdateRequest
 from ai_cloud.devices.service.links import RECONNECT, TAKEN_OVER, Links
 from ai_cloud.devices.settings import LinkSettings
 from ai_cloud.shared import rates
@@ -224,6 +231,9 @@ def links(
     *,
     records: Records | None = None,
     lowests: Lowests | None = None,
+    releases: Any = None,
+    relay: Relay | None = None,
+    answer_timeout: float = 5,
     **changes: Any,
 ) -> Links:
     settings = SETTINGS.model_copy(update=changes)
@@ -237,6 +247,9 @@ def links(
         hints=hints or Hints(),  # type: ignore[arg-type]
         connection_rate=Rate(),
         lowests=lowests or Lowests(),
+        releases=releases or Releases(),
+        relay=relay or Relay(),
+        answer_timeout=answer_timeout,
     )
 
 
@@ -1147,6 +1160,9 @@ async def test_a_handshake_that_the_replica_goes_away_during_is_refused() -> Non
         hints=Hints(),  # type: ignore[arg-type]
         connection_rate=Rate(),
         lowests=Lowests(),
+        releases=Releases(),
+        relay=Relay(),
+        answer_timeout=5,
     )
     opening = asyncio.create_task(replica.open(str(uuid.uuid7())))
     await store.reading.wait()
@@ -1181,6 +1197,9 @@ def handshakes(store: Any, **changes: Any) -> tuple[Links, Counted, Rate]:
         hints=Hints(),  # type: ignore[arg-type]
         connection_rate=rate,
         lowests=Lowests(),
+        releases=Releases(),
+        relay=Relay(),
+        answer_timeout=5,
     )
     return replica, tokens, rate
 
@@ -2542,3 +2561,574 @@ async def test_updates_that_cannot_be_kept_are_answered_and_the_session_goes_on(
     assert await channel.hear() == {"type": "pong", "received": 1}
     channel.gone()
     await serving
+
+
+class Snapshot(Lowests):
+    """The lowests, whose second read, a hello's once its session is held, takes them as
+    they are, then waits for ``go``: a lowest raised meanwhile is not in it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reading, self.go = asyncio.Event(), asyncio.Event()
+
+    async def allowed(self, models: Collection[tuple[str, str]]) -> Any:
+        kept = await super().allowed(models)
+        if len(self.asked) == 2:
+            self.reading.set()
+            await self.go.wait()
+        return kept
+
+
+async def test_a_lowest_raised_during_the_second_read_ends_its_session_at_the_check() -> None:
+    """The second read may miss a lowest raised as it reads: the session is held by then, so
+    a check that runs meanwhile ends it."""
+    store, lowests = Store(), Snapshot()
+    replica = links(store, lowests=lowests)
+    channel = Channel()
+    serving = asyncio.create_task(replica.serve(channel, held(store)))  # type: ignore[arg-type]
+    channel.say(hello())
+    async with asyncio.timeout(5):
+        await lowests.reading.wait()
+    lowests.software[("robot", "concept-v0")] = "0.4.1"
+    await replica._check(replica._held())
+    lowests.go.set()
+    assert await channel.hear() == {"type": "bye", "reason": "update_required"}
+    async with asyncio.timeout(5):
+        await serving
+    assert channel.closed == 1000
+
+
+# Update notices and requests (since 3.9).
+
+ROBOT = {"kind": "robot", "model": "concept-v0", "software": "0.6.3"}
+STABLE = {"channel": "stable", "channels": ["stable", "beta"], "automatic": False}
+
+
+def hello_3_9(**changes: Any) -> dict[str, Any]:
+    """A robot's hello of 3.9, on 0.6.3, that follows stable, whose example file offers it
+    0.8.0 (the update channels' examples/stable.json)."""
+    return hello(**({"protocol": "3.9", "device": ROBOT, "update": STABLE} | changes))
+
+
+NOTICE = {"type": "update.notice", "seq": 1, "channel": "stable", "version": "0.8.0"}
+
+
+async def test_a_session_of_3_9_is_told_once_of_the_release_that_its_channel_offers() -> None:
+    store = Store()
+    replica = links(store, releases=Releases(example("stable")))
+    channel = Channel()
+    serving, _ = await opened(replica, held(store), channel, hello_3_9())
+    assert await channel.hear() == NOTICE
+    # As a check would, once a session.
+    session_of(replica, channel).notice()
+    channel.say({"type": "ping", "received": 0})
+    assert await channel.hear() == {"type": "pong", "received": 0}
+    channel.gone()
+    await serving
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        hello_3_9(protocol="3.8"),
+        hello(protocol="3.9", device=ROBOT),
+        hello_3_9(update={"automatic": False}),
+        hello_3_9(update=STABLE | {"available": "0.8.0"}),
+        hello_3_9(update=STABLE | {"available": "0.9.0"}),
+        hello_3_9(device=ROBOT | {"software": "0.8.0"}),
+        hello_3_9(update=STABLE | {"channel": "beta"}),
+    ],
+    ids=[
+        "3.8",
+        "no update",
+        "no channel",
+        "reported available",
+        "a newer available",
+        "on the release",
+        "a channel the cloud does not read",
+    ],
+)
+async def test_a_session_is_told_of_a_release_only_above_what_it_has(first: dict[str, Any]) -> None:
+    store = Store()
+    replica = links(store, releases=Releases(example("stable")))
+    channel = Channel()
+    serving, _ = await opened(replica, held(store), channel, first)
+    session_of(replica, channel).notice()
+    channel.say({"type": "ping", "received": 0})
+    assert await channel.hear() == {"type": "pong", "received": 0}
+    channel.gone()
+    await serving
+
+
+async def test_a_check_tells_the_sessions_of_the_releases_learned_since() -> None:
+    store, bus, releases = Store(), Bus(), Releases()
+    replica = links(store, hints=bus, releases=releases, check_interval=0.02)
+    channel = Channel()
+    async with running(replica, heard=bus):
+        serving, _ = await opened(replica, held(store), channel, hello_3_9())
+        releases.files = Releases(example("stable")).files
+        assert await channel.hear() == NOTICE
+        channel.gone()
+        await serving
+
+
+async def test_a_session_is_told_of_what_the_channel_it_moved_to_offers() -> None:
+    """A device that reports another channel in ``device.changed`` is told, at the next
+    check, of what that channel offers it (Update notices)."""
+    store = Store()
+    replica = links(store, releases=Releases(example("stable"), example("beta")))
+    channel = Channel()
+    serving, _ = await opened(replica, held(store), channel, hello_3_9())
+    assert await channel.hear() == NOTICE
+    channel.say({"type": "device.changed", "seq": 1, "update": STABLE | {"channel": "beta"}})
+    await handled(channel, 1)
+    session_of(replica, channel).notice()
+    beta = {"type": "update.notice", "seq": 2, "channel": "beta", "version": "0.9.0-beta.2"}
+    assert await channel.hear() == beta
+    channel.gone()
+    await serving
+
+
+class Newer:
+    """Releases that offer a newer version each time they are asked."""
+
+    def __init__(self) -> None:
+        self.offered = 0
+
+    def announced(self, *_: Any) -> str:
+        self.offered += 1
+        return f"0.{self.offered}.0"
+
+    def notes(self, *_: Any) -> None:
+        return None
+
+
+async def test_a_session_keeps_the_versions_it_told_of_as_it_pauses_up_to_a_bound() -> None:
+    store, records = Store(), Records()
+    replica = links(store, records=records, releases=Newer())
+    opening = held(store)
+    channel = Channel()
+    serving, _ = await opened(replica, opening, channel, hello_3_9())
+    session = session_of(replica, channel)
+    for _ in range(NOTICED):
+        session.notice()
+    channel.gone()
+    await serving
+    assert records.held[opening.device_id].record.noticed == tuple(
+        f"0.{each}.0" for each in range(2, NOTICED + 2)
+    )
+
+
+async def test_a_resumed_session_is_not_told_again_of_a_release() -> None:
+    store, records, bus = Store(), Records(), Bus()
+    replica = links(store, hints=bus, records=records, releases=Releases(example("stable")))
+    opening = held(store)
+    first, second = Channel(), Channel()
+    async with running(replica, heard=bus):
+        serving, answer = await opened(replica, opening, first, hello_3_9())
+        assert await first.hear() == NOTICE
+        first.gone()
+        await serving
+        resume = {"session": answer["session"], "received": 1}
+        serving, answer = await opened(replica, opening, second, hello_3_9(resume=resume))
+        assert answer["resumed"] is True
+        second.say({"type": "ping", "received": 1})
+        assert await second.hear() == {"type": "pong", "received": 0}
+        second.gone()
+        await serving
+
+
+class Relay:
+    """One replica's end of ``wire``, which carries the update requests at once to every
+    replica on it, and each answer to the one that asked: what a replica hears waits for it
+    to listen. ``answered`` has the replies that this one sent."""
+
+    def __init__(self, wire: list[Relay] | None = None) -> None:
+        self.address = uuid.uuid7()
+        self._wire = [] if wire is None else wire
+        self._wire.append(self)
+        self.heard: asyncio.Queue[Relayed | Answered] = asyncio.Queue()
+        self.answered: list[Reply] = []
+
+    async def ask(self, relayed: Relayed) -> None:
+        for relay in self._wire:
+            relay.heard.put_nowait(relayed)
+
+    async def answer(self, relayed: Relayed, reply: Reply) -> None:
+        self.answered.append(reply)
+        for relay in self._wire:
+            if relay.address == relayed.asker:
+                relay.heard.put_nowait(Answered(relayed.id, reply))
+
+    async def listen(self) -> AsyncIterator[Relayed | Answered]:
+        while True:
+            yield await self.heard.get()
+
+
+async def timed_out(asking: Awaitable[Reply]) -> None:
+    """Await ``asking``, which times out, within a bound of the test's own: a wait that
+    never timed out would hang the test instead of failing it."""
+    async with asyncio.timeout(5):
+        with pytest.raises(DeviceTimedOut):
+            await asking
+
+
+def asked(replica: Links, channel: Channel, request: dict[str, Any]) -> asyncio.Task[Reply]:
+    """Ask ``replica``, as the app would, to relay ``request`` to the device whose session
+    ``channel`` holds."""
+    session = session_of(replica, channel)
+    update = UpdateRequest(**request)
+    return asyncio.create_task(replica.ask(session.device_id, session.connection, update))
+
+
+INSTALL_0_8 = {"type": "update.install", "version": "0.8.0"}
+
+
+async def test_the_update_requests_example_runs_as_it_says() -> None:
+    """The cloud link's example of a release noticed, then of requests from the app: each
+    carried to the device, and its answer back (Update notices, Update requests)."""
+    run = Example("update-requests.json")
+    store, bus = Store(), Bus()
+    releases = Releases(example("stable"), example("beta"))
+    replica = links(store, hints=bus, releases=releases)
+    opening = held(store)
+    first, second = Channel(), Channel()
+
+    async def ask(channel: Channel, request: int, answer: int, reply: Reply) -> None:
+        asking = asked(replica, channel, run.cloud(request))
+        run.check(await channel.hear(), request)
+        channel.say(run.device(answer))
+        assert await asking is reply
+        if reply is Reply.CHANGED:
+            # Kept before the app reads the device again.
+            assert store.reports[-1] == UpdateReport.read(run.device(answer)["update"])
+
+    async def hello_on(channel: Channel, index: int) -> None:
+        # The example's cloud holds conversations, which this one does not: its hello says so.
+        said = await channel.hear()
+        assert said["conversations"] is False
+        run.check(said | {"conversations": True}, index)
+
+    async with running(replica, heard=bus):
+        serving = asyncio.create_task(replica.serve(first, opening))  # type: ignore[arg-type]
+        first.say(run.device(0))
+        await hello_on(first, 1)
+        run.check(await first.hear(), 2)
+        first.say(run.device(3))
+        await handled(first, 1)
+        await ask(first, 4, 5, Reply.CHANGED)
+        await ask(first, 6, 7, Reply.CHANGED)
+        first.say(run.device(8))
+        await serving
+        serving = asyncio.create_task(replica.serve(second, opening))  # type: ignore[arg-type]
+        second.say(run.device(9))
+        await hello_on(second, 10)
+        await ask(second, 11, 12, Reply.CHANGED)
+        second.say(run.device(13))
+        await handled(second, 2)
+        reports = len(store.reports)
+        await ask(second, 14, 15, Reply.UPDATE_UNAVAILABLE)
+        assert len(store.reports) == reports
+        await ask(second, 16, 17, Reply.CHANGED)
+        await ask(second, 18, 19, Reply.UNKNOWN_CHANNEL)
+        await ask(second, 20, 21, Reply.CHANGED)
+        await ask(second, 22, 23, Reply.CHANGED)
+        await ask(second, 24, 25, Reply.CHANGED)
+        await ask(second, 26, 27, Reply.UPDATE_IN_PROGRESS)
+        second.gone()
+        await serving
+
+
+@pytest.mark.parametrize(
+    ("code", "reply"),
+    [
+        ("update_unavailable", Reply.UPDATE_UNAVAILABLE),
+        ("update_in_progress", Reply.UPDATE_IN_PROGRESS),
+        ("unknown_channel", Reply.UNKNOWN_CHANNEL),
+        ("not_supported", Reply.UNSUPPORTED),
+        ("internal", Reply.FAILED),
+        ("rate_limited", Reply.FAILED),
+    ],
+)
+async def test_a_device_s_error_is_the_reply(code: str, reply: Reply) -> None:
+    store, bus = Store(), Bus()
+    replica = links(store, hints=bus)
+    channel = Channel()
+    async with running(replica, heard=bus):
+        serving, _ = await opened(replica, held(store), channel, hello_3_9())
+        asking = asked(replica, channel, INSTALL_0_8)
+        assert await channel.hear() == INSTALL_0_8 | {"seq": 1}
+        channel.say({"type": "error", "seq": 1, "reply_to": 1, "code": code, "message": "no"})
+        assert await asking is reply
+        channel.gone()
+        await serving
+
+
+async def test_updates_that_answer_a_request_and_cannot_be_kept_fail_it() -> None:
+    store, bus = Store(), Bus()
+
+    async def failing() -> None:
+        raise RuntimeError("the database is gone")
+
+    store.reporting = failing
+    replica = links(store, hints=bus)
+    channel = Channel()
+    async with running(replica, heard=bus):
+        serving, _ = await opened(replica, held(store), channel, hello_3_9())
+        asking = asked(replica, channel, INSTALL_0_8)
+        await channel.hear()
+        channel.say({"type": "device.changed", "seq": 1, "reply_to": 1, "update": STABLE})
+        assert await asking is Reply.FAILED
+        answer = await channel.hear()
+        assert (answer["type"], answer["reply_to"], answer["code"]) == ("error", 1, "internal")
+        channel.gone()
+        await serving
+
+
+@pytest.mark.parametrize(
+    "first",
+    [hello_3_9(protocol="3.8"), hello(protocol="3.9", device=ROBOT)],
+    ids=["3.8", "no update"],
+)
+async def test_a_session_that_takes_no_request_is_not_sent_one(first: dict[str, Any]) -> None:
+    store, bus = Store(), Bus()
+    replica = links(store, hints=bus)
+    channel = Channel()
+    async with running(replica, heard=bus):
+        serving, _ = await opened(replica, held(store), channel, first)
+        assert await asked(replica, channel, INSTALL_0_8) is Reply.UNSUPPORTED
+        channel.say({"type": "ping", "received": 0})
+        assert await channel.hear() == {"type": "pong", "received": 0}
+        channel.gone()
+        await serving
+
+
+def relayed(session: Any) -> Relayed:
+    """A request to ``session``'s device, from a replica of the tests' own."""
+    request = UpdateRequest(INSTALL, "0.8.0")
+    return Relayed(uuid.uuid7(), session.device_id, session.connection, request, uuid.uuid7())
+
+
+async def test_a_session_takes_requests_only_while_it_is_open() -> None:
+    store, presence = Store(), Arrival()
+    replica = links(store, presence)
+    channel = Channel()
+    serving = asyncio.create_task(replica.serve(channel, held(store)))  # type: ignore[arg-type]
+    channel.say(hello_3_9())
+    async with asyncio.timeout(5):
+        await presence.arriving.wait()
+    session = session_of(replica, channel)
+    # Held, before the cloud's hello.
+    assert session.ask(relayed(session)) is Reply.NOT_CONNECTED
+    presence.go.set()
+    assert (await channel.hear())["type"] == "hello"
+    assert session.ask(relayed(session)) is None
+    assert (await channel.hear())["type"] == "update.install"
+    session.end("revoked")
+    assert session.ask(relayed(session)) is Reply.NOT_CONNECTED
+    assert await channel.hear() == {"type": "bye", "reason": "revoked"}
+    await serving
+
+
+async def test_a_session_that_pauses_takes_no_request_as_it_handles_the_last() -> None:
+    store, records, bus = Store(), Records(), Bus()
+    replica = links(store, hints=bus, records=records)
+    channel = Channel()
+    async with running(replica, heard=bus):
+        serving, _ = await opened(replica, held(store), channel, hello_3_9())
+        session = session_of(replica, channel)
+        held_up = HeldUp(session)
+        channel.say({"type": "device.changed", "seq": 1})
+        await held_up.handling.wait()
+        channel.gone()
+        await until(lambda: session._halted)
+        assert session.ask(relayed(session)) is Reply.NOT_CONNECTED
+        held_up.go.set()
+        await serving
+
+
+async def test_a_session_the_cloud_failed_takes_no_request() -> None:
+    store = Store()
+    replica = links(store)
+    channel = Failing(2)
+    serving, _ = await opened(replica, held(store), channel, hello_3_9())
+    session = session_of(replica, channel)
+    # Its next frame fails.
+    channel.say({"type": "ping", "received": 0})
+    assert await channel.hear() == {"type": "pong", "received": 0}
+    assert await channel.hear() == {"type": "bye", "reason": "error"}
+    await serving
+    assert session.ask(relayed(session)) is Reply.NOT_CONNECTED
+
+
+async def test_a_request_goes_to_the_replica_that_holds_the_session() -> None:
+    store, presence, bus, wire = Store(), Presence(), Bus(), []
+    here = links(store, presence, bus, relay=Relay(wire))
+    there = links(store, presence, bus, relay=Relay(wire))
+    channel = Channel()
+    async with running(here, there, heard=bus):
+        serving, _ = await opened(here, held(store), channel, hello_3_9())
+        session = session_of(here, channel)
+        request = UpdateRequest(INSTALL, "0.8.0")
+        asking = asyncio.create_task(there.ask(session.device_id, session.connection, request))
+        assert await channel.hear() == INSTALL_0_8 | {"seq": 1}
+        channel.say({"type": "device.changed", "seq": 1, "reply_to": 1, "update": STABLE})
+        assert await asking is Reply.CHANGED
+        assert there._replies == {}
+        # Its own answered once, as it came.
+        channel.say({"type": "device.changed", "seq": 2, "reply_to": 1, "update": STABLE})
+        await handled(channel, 2)
+        assert wire[0].answered == [Reply.CHANGED]
+        assert wire[1].answered == []
+        channel.gone()
+        await serving
+
+
+async def test_a_request_to_a_connection_held_nowhere_times_out() -> None:
+    store, bus = Store(), Bus()
+    replica = links(store, hints=bus, answer_timeout=0.05)
+    channel = Channel()
+    async with running(replica, heard=bus):
+        serving, _ = await opened(replica, held(store), channel, hello_3_9())
+        session = session_of(replica, channel)
+        request = UpdateRequest(INSTALL, "0.8.0")
+        await timed_out(replica.ask(session.device_id, uuid.uuid7(), request))
+        assert replica._replies == {}
+        channel.say({"type": "ping", "received": 0})
+        assert await channel.hear() == {"type": "pong", "received": 0}
+        channel.gone()
+        await serving
+
+
+async def test_requests_in_flight_are_each_answered_by_their_own_reply() -> None:
+    """A request asked while another waits keeps the other's asker waiting for its answer:
+    the device answers each by its ``reply_to``, in any order (Update requests)."""
+    store, bus = Store(), Bus()
+    replica = links(store, hints=bus)
+    channel = Channel()
+    async with running(replica, heard=bus):
+        serving, _ = await opened(replica, held(store), channel, hello_3_9())
+        first = asked(replica, channel, INSTALL_0_8)
+        assert await channel.hear() == INSTALL_0_8 | {"seq": 1}
+        second = asked(replica, channel, INSTALL_0_8)
+        assert await channel.hear() == INSTALL_0_8 | {"seq": 2}
+        busy = {"type": "error", "seq": 1, "reply_to": 2, "code": "update_in_progress"}
+        channel.say(busy | {"message": "an install is in progress"})
+        assert await second is Reply.UPDATE_IN_PROGRESS
+        channel.say({"type": "device.changed", "seq": 2, "reply_to": 1, "update": STABLE})
+        assert await first is Reply.CHANGED
+        channel.gone()
+        await serving
+
+
+async def test_an_answer_heard_as_its_asker_stops_waiting_is_dropped(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An answer heard once its asker stopped waiting, before the asker let go of the wait,
+    is dropped, and the replica goes on hearing the requests."""
+    store, bus, relay = Store(), Bus(), Relay()
+    replica = links(store, hints=bus, relay=relay)
+    channel = Channel()
+    async with running(replica, heard=bus):
+        serving, _ = await opened(replica, held(store), channel, hello_3_9())
+        asking = asked(replica, channel, INSTALL_0_8)
+        assert await channel.hear() == INSTALL_0_8 | {"seq": 1}
+        [waiting] = replica._replies
+        # Cancelling the asker cancels its wait at once, and the asker lets go of it at its
+        # next step, which comes after the replica's, which hears the answer.
+        relay.heard.put_nowait(Answered(waiting, Reply.CHANGED))
+        asking.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asking
+        later = asked(replica, channel, INSTALL_0_8)
+        assert await channel.hear() == INSTALL_0_8 | {"seq": 2}
+        channel.say({"type": "device.changed", "seq": 1, "reply_to": 2, "update": STABLE})
+        assert await later is Reply.CHANGED
+        channel.gone()
+        await serving
+    assert not [
+        each
+        for each in caplog.records
+        if each.msg == "the update requests cannot be heard: those asked meanwhile time out"
+    ]
+
+
+async def test_an_answer_too_late_for_its_request_still_reports_the_updates() -> None:
+    store, bus = Store(), Bus()
+    replica = links(store, hints=bus, answer_timeout=0.05)
+    channel = Channel()
+    async with running(replica, heard=bus):
+        serving, _ = await opened(replica, held(store), channel, hello_3_9())
+        await timed_out(asked(replica, channel, INSTALL_0_8))
+        assert await channel.hear() == INSTALL_0_8 | {"seq": 1}
+        later = asked(replica, channel, INSTALL_0_8)
+        assert await channel.hear() == INSTALL_0_8 | {"seq": 2}
+        # The first's asker no longer waits.
+        assert list(session_of(replica, channel)._asked) == [2]
+        late = STABLE | {"install": {"version": "0.8.0", "state": "waiting"}}
+        channel.say({"type": "device.changed", "seq": 1, "reply_to": 1, "update": late})
+        await handled(channel, 1)
+        assert store.reports == [UpdateReport.read(late)]
+        await timed_out(later)
+        channel.gone()
+        await serving
+
+
+class Unanswering(Relay):
+    async def answer(self, relayed: Relayed, reply: Reply) -> None:
+        raise RuntimeError("for the test")
+
+
+async def test_a_reply_that_cannot_be_relayed_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    store, bus = Store(), Bus()
+    replica = links(store, hints=bus, relay=Unanswering(), answer_timeout=0.05)
+    channel = Channel()
+    async with running(replica, heard=bus):
+        serving, _ = await opened(replica, held(store), channel, hello(protocol="3.9"))
+        await timed_out(asked(replica, channel, INSTALL_0_8))
+        channel.gone()
+        await serving
+    [record] = [
+        each
+        for each in caplog.records
+        if each.msg == "an update request's reply could not be relayed: its asker stops waiting"
+    ]
+    assert record.exc_info is not None
+
+
+class Deafening(Relay):
+    """A relay whose first listening fails."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.listened = 0
+
+    async def listen(self) -> AsyncIterator[Relayed | Answered]:
+        self.listened += 1
+        if self.listened == 1:
+            raise RuntimeError("for the test")
+        async for heard in super().listen():
+            yield heard
+
+
+async def test_a_replica_listens_again_for_the_requests_after_a_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store, bus, relay = Store(), Bus(), Deafening()
+    replica = links(store, hints=bus, relay=relay, check_interval=0.02)
+    channel = Channel()
+    async with running(replica, heard=bus):
+        serving, _ = await opened(replica, held(store), channel, hello_3_9())
+        await until(lambda: relay.listened == 2)
+        asking = asked(replica, channel, INSTALL_0_8)
+        assert await channel.hear() == INSTALL_0_8 | {"seq": 1}
+        channel.say({"type": "device.changed", "seq": 1, "reply_to": 1, "update": STABLE})
+        assert await asking is Reply.CHANGED
+        channel.gone()
+        await serving
+    [record] = [
+        each
+        for each in caplog.records
+        if each.msg == "the update requests cannot be heard: those asked meanwhile time out"
+    ]
+    assert record.exc_info is not None

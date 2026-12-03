@@ -196,6 +196,9 @@ devices_per_home = 300
 # Seconds a device's access token is valid, as the cloud link's example has it. It only opens
 # the control channel, which may then last longer.
 access_lifetime = 600
+# Seconds the cloud waits for a device's answer to an update request that it relays, past
+# which the app gets 504 and reads the device again: the app API's starting point.
+device_answer_timeout = 10
 
 [devices.challenge_rate]
 # How many challenges to register a device one account gets: 10 a minute.
@@ -278,3 +281,21 @@ replay = 1000
 # hand it over, as EMQX waits 5 s for its own channel to (T_TAKEOVER): within the device's
 # hello_timeout, 5 s, with room for its token's check, the registry and Redis.
 takeover_timeout = 2
+
+[updates]
+# The update channels' files, which the cloud reads to tell each device of the release that
+# its channel offers it, and to give the app the address of its notes
+# (platform/protocols/updates/README.md, whose Settings these are;
+# docs/decisions/0015-update-notices-and-requests.md).
+#
+# channels, the address of each channel's file by its name, is each deployment's: its
+# publisher's, of the files' major version, such as https://<publisher>/v1/stable.json. A
+# deployment names them in its local.toml, under [updates.channels]; with none, the cloud
+# tells devices of no release, and gives the app no notes.
+#
+# Seconds between two reads of each file: the protocol's starting point, GitHub Pages'
+# max-age, for which its answers may be cached.
+channel_check = 600
+# Seconds a read may take, its redirects included, as a provider's keys may.
+channel_timeout = 10
+channels = {}

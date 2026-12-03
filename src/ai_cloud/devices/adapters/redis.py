@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 """What the devices keep in Redis, which may lose it (docs/decisions/0008-data-and-tokens.md,
 decision 3): the assertions that devices have used, until each has expired, the presence of
-their open control channels, their sessions, for them to resume, and the hints that reach the
-replicas holding them."""
+their open control channels, their sessions, for them to resume, the hints that reach the
+replicas holding them, and the update requests relayed to them, with their answers."""
 
 import hashlib
 import json
@@ -14,6 +14,7 @@ from uuid import UUID
 from redis.asyncio import Redis
 
 from ai_cloud.devices.domain.link import Claim, Handing, Keeping, Record
+from ai_cloud.devices.domain.requests import TYPES, Answered, Relayed, Reply, UpdateRequest
 
 PREFIX = "devices:assertion:"
 
@@ -98,6 +99,10 @@ class RedisPresence:
         found = await self._redis.mget([_presence(device_id) for device_id in ordered])
         return {device_id for device_id, held in zip(ordered, found, strict=True) if held}
 
+    async def connection(self, device_id: UUID) -> UUID | None:
+        held = await self._redis.get(_presence(device_id))
+        return None if held is None else UUID(held.decode())
+
 
 class RedisHints:
     """Hints on Redis's publish and subscribe, whose messages reach the replicas listening at
@@ -138,8 +143,10 @@ def _presence(device_id: UUID) -> str:
 # sessions.md): a hash of the session's identifier, the registration it holds under, the
 # digest of its terms (DeviceHello.terms), its version, the connection that holds it,
 # ``owner``, empty once given up, and the newer one that claimed it, ``taker``; then what its
-# holder wrote as it gave it up: the last number handled, the last one sent, and the texts
-# kept, a JSON array. One hash, so that each script reads and writes all of it as one.
+# holder wrote as it gave it up: the last number handled, the last one sent, the texts kept
+# and the versions noticed, JSON arrays. One hash, so that each script reads and writes all of
+# it as one. A session written before the cloud link 3.9 has no ``noticed``, which Lua reads
+# as false and the client as None: none.
 SESSION_PREFIX = "devices:session:"
 
 # A new session, in place of any other of the device's: each field written anew, so the older
@@ -147,7 +154,7 @@ SESSION_PREFIX = "devices:session:"
 _START = """
 redis.call('HSET', KEYS[1], 'id', ARGV[1], 'registered', ARGV[2], 'terms', ARGV[3],
   'minor', ARGV[4], 'owner', ARGV[5], 'taker', '', 'received', ARGV[6], 'sent', ARGV[7],
-  'kept', ARGV[8])
+  'kept', ARGV[8], 'noticed', ARGV[10])
 redis.call('PEXPIRE', KEYS[1], ARGV[9])
 return 1
 """
@@ -174,8 +181,8 @@ if record[5] ~= '' and record[5] ~= ARGV[5] then
 end
 redis.call('HSET', KEYS[1], 'owner', ARGV[5], 'taker', '')
 redis.call('PEXPIRE', KEYS[1], ARGV[6])
-local kept = redis.call('HMGET', KEYS[1], 'minor', 'received', 'sent', 'kept')
-return {'taken', kept[1], kept[2], kept[3], kept[4]}
+local kept = redis.call('HMGET', KEYS[1], 'minor', 'received', 'sent', 'kept', 'noticed')
+return {'taken', kept[1], kept[2], kept[3], kept[4], kept[5]}
 """
 # What was kept of a session claimed, once handed over to the connection that claimed it.
 # The last try withdraws the claim if it was not: a hand-over that comes after it parks the
@@ -183,12 +190,12 @@ return {'taken', kept[1], kept[2], kept[3], kept[4]}
 # or a newer connection that took the session, supersedes this one's.
 _TAKE = """
 local record = redis.call('HMGET', KEYS[1], 'id', 'owner', 'taker', 'minor', 'received',
-  'sent', 'kept')
+  'sent', 'kept', 'noticed')
 if record[1] ~= ARGV[1] then
   return {'gone'}
 end
 if record[2] == ARGV[2] then
-  return {'taken', record[4], record[5], record[6], record[7]}
+  return {'taken', record[4], record[5], record[6], record[7], record[8]}
 end
 if record[3] == ARGV[2] then
   if ARGV[3] == '1' then
@@ -221,7 +228,8 @@ local record = redis.call('HMGET', KEYS[1], 'id', 'owner', 'taker')
 if record[1] ~= ARGV[1] or record[2] ~= ARGV[2] then
   return 'lost'
 end
-redis.call('HSET', KEYS[1], 'received', ARGV[3], 'sent', ARGV[4], 'kept', ARGV[5])
+redis.call('HSET', KEYS[1], 'received', ARGV[3], 'sent', ARGV[4], 'kept', ARGV[5],
+  'noticed', ARGV[8])
 if record[3] ~= '' then
   redis.call('HSET', KEYS[1], 'owner', record[3], 'taker', '')
   redis.call('PEXPIRE', KEYS[1], ARGV[6])
@@ -271,6 +279,7 @@ class RedisSessions:
                 record.sent,
                 json.dumps(list(record.kept)),
                 self._lease,
+                json.dumps(list(record.noticed)),
             ],
         )
 
@@ -339,6 +348,7 @@ class RedisSessions:
                 json.dumps(list(record.kept)),
                 self._lease,
                 self._window,
+                json.dumps(list(record.noticed)),
             ],
         )
         return Handing(handed.decode())
@@ -364,7 +374,7 @@ def _claimed(said: list[bytes], claimed: Record) -> Record | Claim:
     """The record that a claim, or a take, found, with ``claimed``'s identity; or why not."""
     if said[0] != b"taken":
         return Claim(said[0].decode())
-    minor, received, sent, kept = said[1:]
+    minor, received, sent, kept, noticed = said[1:]
     return Record(
         claimed.session,
         claimed.device_id,
@@ -374,4 +384,85 @@ def _claimed(said: list[bytes], claimed: Record) -> Record | Claim:
         int(received),
         int(sent),
         tuple(json.loads(kept)),
+        () if noticed is None else tuple(json.loads(noticed)),
+    )
+
+
+# The update requests, to every replica (docs/decisions/0015-update-notices-and-requests.md),
+# and the answers to each replica's, on a channel of its own, as Socket.IO's Redis adapter
+# sends its requests to every server and each response to the server that asked.
+REQUESTS = "devices:requests"
+ANSWERS_PREFIX = "devices:answers:"
+
+
+class RedisRelay:
+    """Update requests and their answers on Redis's publish and subscribe, which reach the
+    replicas listening at the time, once at most. Only the cloud publishes there: what it
+    cannot read, it skips, as a hint."""
+
+    def __init__(self, redis: Redis, address: UUID) -> None:
+        self._redis = redis
+        self.address = address
+
+    async def ask(self, relayed: Relayed) -> None:
+        request = relayed.request
+        said = {
+            "id": str(relayed.id),
+            "device": str(relayed.device_id),
+            "connection": str(relayed.connection),
+            "asker": str(relayed.asker),
+            "request": request.message(),
+        }
+        await self._redis.publish(REQUESTS, json.dumps(said))
+
+    async def answer(self, relayed: Relayed, reply: Reply) -> None:
+        said = {"id": str(relayed.id), "reply": reply.value}
+        await self._redis.publish(_answers(relayed.asker), json.dumps(said))
+
+    async def listen(self) -> AsyncIterator[Relayed | Answered]:
+        answers = _answers(self.address).encode()
+        async with self._redis.pubsub(ignore_subscribe_messages=True) as pubsub:
+            await pubsub.subscribe(REQUESTS, answers)
+            while True:
+                # As the hints: the read waits for the next message, however long it takes.
+                message = await pubsub.get_message(timeout=None)
+                if message is None:
+                    continue
+                try:
+                    said = json.loads(message["data"])
+                    if message["channel"] == answers:
+                        heard: Relayed | Answered = Answered(UUID(said["id"]), Reply(said["reply"]))
+                    else:
+                        heard = _relayed(said)
+                except AttributeError, KeyError, TypeError, ValueError:
+                    continue
+                yield heard
+
+
+def _answers(address: UUID) -> str:
+    return f"{ANSWERS_PREFIX}{address}"
+
+
+def _relayed(said: dict[str, object]) -> Relayed:
+    """A request as ``RedisRelay.ask`` wrote it; ``ValueError`` if it is not one."""
+    request = said["request"]
+    if not isinstance(request, dict) or request.get("type") not in TYPES:
+        raise ValueError("not an update request")
+    version, automatic, channel = (
+        request.get("version"),
+        request.get("automatic"),
+        request.get("channel"),
+    )
+    if not (
+        isinstance(version, str | None)
+        and isinstance(automatic, bool | None)
+        and isinstance(channel, str | None)
+    ):
+        raise ValueError("not an update request")
+    return Relayed(
+        id=UUID(str(said["id"])),
+        device_id=UUID(str(said["device"])),
+        connection=UUID(str(said["connection"])),
+        request=UpdateRequest(request["type"], version, automatic, channel),
+        asker=UUID(str(said["asker"])),
     )

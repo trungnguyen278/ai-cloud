@@ -115,6 +115,7 @@ protected_modules = [
   "ai_cloud.updates.domain",
   "ai_cloud.updates.ports",
   "ai_cloud.updates.service",
+  "ai_cloud.updates.settings",
 ]
 allowed_importers = ["ai_cloud.updates"]
 

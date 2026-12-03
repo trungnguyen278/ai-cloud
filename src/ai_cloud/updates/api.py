@@ -3,20 +3,33 @@
 
 The api process gives ``Updates`` to the devices, which read the lowests that it keeps at each
 hello, at each check of their sessions and for the app; ``ai-cloud lowest`` changes them;
-``ai-cloud migrate`` runs ``MIGRATIONS``.
+``ai-cloud migrate`` runs ``MIGRATIONS``. It gives them ``Channels`` too, which reads the
+channels' files while it runs ``Channels.run``: the devices announce what they offer, and
+give the app the address of its notes.
 """
 
+import asyncio
 from collections.abc import Collection
 
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from ai_cloud.updates.adapters.http import HttpPublisher, client
 from ai_cloud.updates.adapters.postgres import PostgresStore
 from ai_cloud.updates.db.tables import MIGRATIONS
 from ai_cloud.updates.domain.errors import Refused, UpdatesError
 from ai_cloud.updates.domain.lowests import Lowests
-from ai_cloud.updates.service import LowestsService
+from ai_cloud.updates.service import ChannelsService, LowestsService
+from ai_cloud.updates.settings import UpdatesSettings
 
-__all__ = ["MIGRATIONS", "Lowests", "Refused", "Updates", "UpdatesError"]
+__all__ = [
+    "MIGRATIONS",
+    "Channels",
+    "Lowests",
+    "Refused",
+    "Updates",
+    "UpdatesError",
+    "UpdatesSettings",
+]
 
 
 class Updates:
@@ -54,3 +67,38 @@ class Updates:
     async def clear_software(self, kind: str, model: str) -> bool:
         """Hold ``kind`` and ``model`` to no lowest; whether they had one."""
         return await self._lowests.clear_software(kind, model)
+
+
+class Channels:
+    """The channels' files, put together for the api process: what the devices' ``Releases``
+    port asks."""
+
+    def __init__(self, settings: UpdatesSettings) -> None:
+        """The reads have a client of their own, which ``aclose`` closes."""
+        self._http = client()
+        self._channels = ChannelsService(
+            HttpPublisher(self._http, settings.channel_timeout),
+            addresses=settings.channels,
+            check=settings.channel_check,
+        )
+
+    async def run(self, stop: asyncio.Event) -> None:
+        """Read every channel's file at once, then every ``channel_check``, until ``stop`` is
+        set."""
+        await self._channels.run(stop)
+
+    async def aclose(self) -> None:
+        """Close the reads' connections, once ``run`` has returned."""
+        await self._http.aclose()
+
+    def announced(
+        self, channel: str, kind: str, model: str, software: str, available: str | None
+    ) -> str | None:
+        """The version to announce to a device: the one that its channel offers it, if above
+        what it reports as ``available``, or it reports none."""
+        return self._channels.announced(channel, kind, model, software, available)
+
+    def notes(self, channel: str, kind: str, model: str, version: str) -> str | None:
+        """The address of the notes of ``version``, for ``kind`` and ``model``, from the file
+        of ``channel``."""
+        return self._channels.notes(channel, kind, model, version)

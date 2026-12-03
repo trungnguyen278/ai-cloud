@@ -24,6 +24,9 @@ from ai_cloud.shared.etags import weak_etag
 
 # Random bytes in a challenge (the app API's $defs/challenge).
 CHALLENGE_BYTES = 32
+# The update requests that a device may take, as the app API's actions name them (1.11,
+# Reading a home's devices).
+ACTIONS = ("install", "cancel", "configure")
 # A device's identifier, as the protocols write a UUID: in either case (RFC 9562, 4).
 _IDENTIFIER = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
@@ -62,13 +65,16 @@ class Description:
 
 @dataclass(frozen=True)
 class Install:
-    """An install under way, or the last one, if it failed (the cloud link 3.8, Updates)."""
+    """An install under way, or the last one, if it failed (the cloud link 3.9, Updates)."""
 
     # The version it installs, which SemVer reads.
     version: str
     # waiting, downloading, installing, restarting or failed; one the cloud does not know is
     # under way.
     state: str
+    # Why it waits, with waiting: idle or charger, from 3.9; one the cloud does not know is a
+    # wait.
+    waiting_for: str | None
     # How far it is, in whole percent, when the device knows it.
     progress: int | None
     # Why it failed, with failed.
@@ -83,6 +89,8 @@ class UpdateReport:
 
     # The update channel that it follows.
     channel: str | None
+    # The channels that it can follow, its channel among them: from 3.9.
+    channels: tuple[str, ...] | None
     # Whether it installs updates by itself.
     automatic: bool | None
     # The newest version that its channel offers, when newer than its software.
@@ -94,8 +102,10 @@ class UpdateReport:
         """What the cloud keeps of a valid ``update``: the fields that it knows, and none
         other."""
         install = update.get("install")
+        channels = update.get("channels")
         return cls(
             channel=update.get("channel"),
+            channels=None if channels is None else tuple(channels),
             automatic=update.get("automatic"),
             available=update.get("available"),
             install=None
@@ -103,6 +113,7 @@ class UpdateReport:
             else Install(
                 version=install["version"],
                 state=install["state"],
+                waiting_for=install.get("waiting_for"),
                 # $defs/install: an integer, which JSON Schema also reads in a number such as
                 # 42.0.
                 progress=None if install.get("progress") is None else int(install["progress"]),
@@ -116,6 +127,7 @@ class UpdateReport:
             name: value
             for name, value in (
                 ("channel", self.channel),
+                ("channels", None if self.channels is None else list(self.channels)),
                 ("automatic", self.automatic),
                 ("available", self.available),
             )
@@ -125,7 +137,11 @@ class UpdateReport:
             install = self.install
             said["install"] = {"version": install.version, "state": install.state} | {
                 name: value
-                for name, value in (("progress", install.progress), ("error", install.error))
+                for name, value in (
+                    ("waiting_for", install.waiting_for),
+                    ("progress", install.progress),
+                    ("error", install.error),
+                )
                 if value is not None
             }
         return said
@@ -184,6 +200,9 @@ class Shown:
     # Whether the cloud would refuse the device's latest hello now: it must update before it
     # works with the cloud again. False until its first hello.
     required: bool
+    # The address of the release notes of the version that the device reports as available,
+    # from its channel's file, if the file gives one.
+    notes: str | None = None
 
 
 @dataclass(frozen=True)

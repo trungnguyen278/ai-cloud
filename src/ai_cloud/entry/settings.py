@@ -19,6 +19,7 @@ from ai_cloud.shared.events import EventsSettings
 from ai_cloud.shared.jose import TokenSettings
 from ai_cloud.shared.logs import LoggingSettings
 from ai_cloud.shared.redis import RedisSettings
+from ai_cloud.updates.api import UpdatesSettings
 
 
 class ApiSettings(Settings):
@@ -52,6 +53,7 @@ class CloudSettings(Settings):
     app_api: AppApiSettings
     accounts: AccountsSettings
     devices: DevicesSettings
+    updates: UpdatesSettings
 
     @model_validator(mode="after")
     def _reads_end_before_redis_gives_up(self) -> Self:

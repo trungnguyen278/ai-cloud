@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MIT
 """The devices' control channels: each connection's session, from the device's hello to its
-end, and what a replica of the api does for the sessions it holds (the cloud link 3.8,
+end, and what a replica of the api does for the sessions it holds (the cloud link 3.9,
 platform/protocols/cloud/README.md; docs/decisions/0011-control-channels.md,
-docs/decisions/0013-resuming-sessions.md and docs/decisions/0014-updates.md).
+docs/decisions/0013-resuming-sessions.md, docs/decisions/0014-updates.md and
+docs/decisions/0015-update-notices-and-requests.md).
 
 A connection opens once the device's access token verifies and the registry holds the
 device, within what a replica takes from all devices and what it takes from each
@@ -33,6 +34,13 @@ cause again, ends it for good. A newer connection whose hello resumes it claims 
 one, wherever it is held, hears of it as of any newer connection, handles nothing more, hands
 the session over and closes with 4000, "taken over", and no ``bye``. Only then does the newer
 one answer, with the last number handled, and send again what the device has not received.
+
+In a session of 3.9, the cloud tells the device of the release that its channel's file offers
+it, after each hello and once it learns of the release, within ``check_interval``: each
+version once a session, which the session's record keeps. It relays the owner's update
+requests to the session wherever a replica holds it: the request goes to every replica, the
+one that holds the connection that the presence names sends it, numbered, and sends the
+device's answer back to the replica that asked, which waits ``device_answer_timeout`` for it.
 """
 
 import asyncio
@@ -47,7 +55,12 @@ from typing import Any
 from uuid import UUID
 
 from ai_cloud.devices.domain import link
-from ai_cloud.devices.domain.errors import RateLimited, Unauthenticated, Unavailable
+from ai_cloud.devices.domain.errors import (
+    DeviceTimedOut,
+    RateLimited,
+    Unauthenticated,
+    Unavailable,
+)
 from ai_cloud.devices.domain.link import (
     Bye,
     Claim,
@@ -63,7 +76,17 @@ from ai_cloud.devices.domain.link import (
     Unanswerable,
 )
 from ai_cloud.devices.domain.model import Opening, UpdateReport
-from ai_cloud.devices.ports import Channel, Hints, Lowests, Presence, Sessions, Store
+from ai_cloud.devices.domain.requests import Answered, Relayed, Reply, UpdateRequest, refused
+from ai_cloud.devices.ports import (
+    Channel,
+    Hints,
+    Lowests,
+    Presence,
+    Relay,
+    Releases,
+    Sessions,
+    Store,
+)
 from ai_cloud.devices.service.devices import DeviceTokens, forget_sessions, hint
 from ai_cloud.devices.settings import LinkSettings
 from ai_cloud.shared.protocols import Schema, protocol_schema
@@ -104,7 +127,13 @@ class Links:
         hints: Hints,
         connection_rate: RateLimiter,
         lowests: Lowests,
+        releases: Releases,
+        relay: Relay,
+        answer_timeout: float,
     ) -> None:
+        """``releases`` are those that the channels offer, of which the sessions tell their
+        devices; ``relay`` carries the update requests between the replicas, of which one
+        waits ``answer_timeout`` seconds for the device's answer."""
         self.settings = settings
         self.schema: Schema = protocol_schema(link.PROTOCOL, "from_device")
         self._leeway = leeway
@@ -115,6 +144,11 @@ class Links:
         self._hints = hints
         self._connection_rate = connection_rate
         self._lowests = lowests
+        self.releases = releases
+        self._relay = relay
+        self.answer_timeout = answer_timeout
+        # The update requests asked from here, by their identifier, until their reply comes.
+        self._replies: dict[UUID, asyncio.Future[Reply]] = {}
         # Connections this replica takes, from all devices together.
         self._connections = TokenBucket(settings.connect_rate, settings.connect_burst)
         # The sessions held here, by device: one, or two while a newer one replaces another.
@@ -377,16 +411,19 @@ class Links:
         return budget
 
     async def run(self, stop: asyncio.Event) -> None:
-        """Hear the hints, and check the connections held here every ``check_interval``,
-        until ``stop`` is set. Then wait, up to ``close_timeout``, for the sessions still
-        ending to forget their presence, such as those the server cut short as it stopped:
-        what is closed after this, such as Redis, would otherwise leave it to lapse."""
+        """Hear the hints and the update requests, and check the connections held here every
+        ``check_interval``, until ``stop`` is set. Then wait, up to ``close_timeout``, for the
+        sessions still ending to forget their presence, such as those the server cut short as
+        it stopped: what is closed after this, such as Redis, would otherwise leave it to
+        lapse."""
         try:
             async with asyncio.TaskGroup() as tasks:
                 listening = tasks.create_task(self._listen())
+                hearing = tasks.create_task(self._hear_requests())
                 checking = tasks.create_task(self._check_every())
                 await stop.wait()
                 listening.cancel()
+                hearing.cancel()
                 checking.cancel()
         finally:
             for check in list(self._checks):
@@ -436,6 +473,12 @@ class Links:
                 await self._check(self._held())
             except Exception:
                 log.warning("the control channels could not be checked", exc_info=True)
+            try:
+                # What the cloud learned of the channels' files since the last check.
+                for session in self._held():
+                    session.notice()
+            except Exception:
+                log.warning("the devices could not be told of their releases", exc_info=True)
 
     def _sweep(self) -> None:
         """Forget the budgets of the devices that hold no session here, once they are whole:
@@ -515,6 +558,66 @@ class Links:
 
     def _held(self) -> list[Session]:
         return [session for held in self._sessions.values() for session in held]
+
+    # Update requests.
+
+    async def ask(self, device_id: UUID, connection: UUID, request: UpdateRequest) -> Reply:
+        """Relay ``request`` to the session of ``device_id`` that ``connection`` holds, on
+        whichever replica holds it; the reply that comes back. ``DeviceTimedOut`` if none
+        comes within ``answer_timeout``: the device's answer, should it come later, still
+        sets its updates."""
+        relayed = Relayed(uuid.uuid7(), device_id, connection, request, self._relay.address)
+        reply: asyncio.Future[Reply] = asyncio.get_running_loop().create_future()
+        self._replies[relayed.id] = reply
+        try:
+            async with asyncio.timeout(self.answer_timeout):
+                await self._relay.ask(relayed)
+                return await reply
+        except TimeoutError:
+            raise DeviceTimedOut("the device did not answer in time") from None
+        finally:
+            del self._replies[relayed.id]
+
+    def answer(self, relayed: Relayed, reply: Reply) -> None:
+        """Send ``reply`` to ``relayed`` back to the replica that asked, without waiting."""
+        self._spawn(self._answer(relayed, reply))
+
+    async def _answer(self, relayed: Relayed, reply: Reply) -> None:
+        try:
+            await self._relay.answer(relayed, reply)
+        except Exception:
+            log.warning(
+                "an update request's reply could not be relayed: its asker stops waiting",
+                exc_info=True,
+                extra={"device": str(relayed.device_id)},
+            )
+
+    async def _hear_requests(self) -> None:
+        while True:
+            try:
+                async for heard in self._relay.listen():
+                    if isinstance(heard, Answered):
+                        reply = self._replies.get(heard.id)
+                        if reply is not None and not reply.done():
+                            reply.set_result(heard.reply)
+                    else:
+                        self._take_request(heard)
+            except Exception:
+                log.warning(
+                    "the update requests cannot be heard: those asked meanwhile time out",
+                    exc_info=True,
+                )
+            await asyncio.sleep(self.settings.check_interval)
+
+    def _take_request(self, relayed: Relayed) -> None:
+        """Send ``relayed`` in the session that its connection holds, if this replica holds
+        that connection; answer at once if the session cannot take it."""
+        for session in self._sessions.get(relayed.device_id, ()):
+            if session.connection == relayed.connection:
+                reply = session.ask(relayed)
+                if reply is not None:
+                    self.answer(relayed, reply)
+                return
 
     def _spawn(self, work: Coroutine[Any, Any, None]) -> None:
         task = asyncio.create_task(work)
@@ -599,6 +702,13 @@ class Session:
         self._budget = links.budget(self.device_id)
         self._dropping = False
         self._noted: set[str] = set()
+        # Set once the cloud's hello is on its way, after which the session sends what it
+        # will: notices, and requests.
+        self._open = False
+        # The versions that the session's notices named, oldest first, up to link.NOTICED.
+        self._noticed: list[str] = []
+        # The update requests sent, by their number, with when their asker stops waiting.
+        self._asked: dict[int, tuple[Relayed, float]] = {}
 
     def end(self, reason: str, message: str | None = None) -> None:
         """End the session from the cloud's side: with ``bye`` and ``reason``, and
@@ -636,6 +746,7 @@ class Session:
         self.resumed = resumed
         self.taken = record.received
         self.sent = record.sent
+        self._noticed = list(record.noticed)
         kept = record.kept
         if resumed and hello.resume is not None:
             kept = kept[len(kept) - (record.sent - hello.resume.received) :]
@@ -662,7 +773,11 @@ class Session:
             return None
         self._settled = True
         record = dataclasses.replace(
-            self._record, received=self.received, sent=self.sent, kept=tuple(self._kept)
+            self._record,
+            received=self.received,
+            sent=self.sent,
+            kept=tuple(self._kept),
+            noticed=tuple(self._noticed),
         )
         try:
             return await self._links.give_up(
@@ -763,7 +878,52 @@ class Session:
             # The cloud holds none: the device ends it.
             ended = {"type": "conversation.end", "conversation": str(hello.conversation)}
             self._send({**ended, "reason": "lost"})
+        self._open = True
+        self.notice()
         return await self._carry()
+
+    @property
+    def _sending(self) -> bool:
+        """Whether the session sends what the cloud asks of it: once its hello is answered,
+        until it ends or pauses."""
+        return self._open and self.ending is None and not self._halted and self.holding
+
+    def notice(self) -> None:
+        """Tell the device of the release that its channel offers it, if above what it
+        reports as available, or it reports none, in a session of 3.9 or later: each version
+        once a session (Update notices)."""
+        hello = self.hello
+        if not self._sending or self.minor < link.CHANNELS_MINOR or hello is None:
+            return
+        update = hello.update
+        if update is None or update.channel is None:
+            return
+        described = hello.description
+        version = self._links.releases.announced(
+            update.channel, described.kind, described.model, described.software, update.available
+        )
+        if version is None or version in self._noticed:
+            return
+        self._noticed.append(version)
+        del self._noticed[: -link.NOTICED]
+        self._send({"type": "update.notice", "channel": update.channel, "version": version})
+
+    def ask(self, relayed: Relayed) -> Reply | None:
+        """Send the update request that ``relayed`` carries, numbered, for the device's answer
+        to go back to the replica that asked: None once sent. The reply at once when the
+        session cannot take it: ``not_connected`` before the cloud's hello and once it ends or
+        pauses; ``unsupported`` in a session of 3.8 or earlier, or from a device whose hello
+        carries no ``update`` (Update requests)."""
+        if not self._sending:
+            return Reply.NOT_CONNECTED
+        if self.minor < link.CHANNELS_MINOR or self.hello is None or self.hello.update is None:
+            return Reply.UNSUPPORTED
+        now = asyncio.get_running_loop().time()
+        # Those whose asker stopped waiting need no answer.
+        self._asked = {seq: asked for seq, asked in self._asked.items() if asked[1] > now}
+        self._send(relayed.request.message())
+        self._asked[self.sent] = (relayed, now + self._links.answer_timeout)
+        return None
 
     async def _first(self) -> Message | str:
         """The device's first message, which should be its hello; how the session ended if
@@ -997,9 +1157,21 @@ class Session:
             return
         kind = message["type"]
         if kind == "device.changed" and self.hello is not None:
-            self.hello = self.hello.changed(message)
+            update = None
             if "update" in message and self.minor >= link.UPDATE_MINOR:
-                await self._report(seq, UpdateReport.read(message["update"]))
+                update = UpdateReport.read(message["update"])
+            self.hello = self.hello.changed(message, update)
+            kept = update is None or await self._report(seq, update)
+            # One that answers an update request carries the whole update.
+            if (asked := self._answered(message)) is not None:
+                self._links.answer(asked, Reply.CHANGED if kept else Reply.FAILED)
+        elif kind == "error":
+            if (asked := self._answered(message)) is not None:
+                self._links.answer(asked, refused(message["code"]))
+            else:
+                # An answer that comes late, or to what the cloud sent before, such as a
+                # conversation's end: the first code is logged, as the first type is.
+                self._note("error", "a device answered with an error", code=message["code"])
         elif kind == "conversation.request":
             self._error(seq, Code.UNAVAILABLE, "the cloud holds no conversations")
         elif kind == "leave" and self.minor >= link.LEAVE_MINOR:
@@ -1014,10 +1186,11 @@ class Session:
                 "type", "a device sent messages of a type the cloud does not take", type=kind
             )
 
-    async def _report(self, seq: int, update: UpdateReport) -> None:
-        """Keep the device's updates, as its device.changed ``seq`` reports them. A report
-        that cannot be kept is answered with ``error`` ``internal``, and the session goes on:
-        the device's next report, or its next hello, brings them again."""
+    async def _report(self, seq: int, update: UpdateReport) -> bool:
+        """Keep the device's updates, as its device.changed ``seq`` reports them; whether they
+        were kept. A report that cannot be kept is answered with ``error`` ``internal``, and
+        the session goes on: the device's next report, or its next hello, brings them
+        again."""
         try:
             await self._links.report(self, update)
         except Exception:
@@ -1026,6 +1199,13 @@ class Session:
                 extra={"device": str(self.device_id), **self.about()},
             )
             self._error(seq, Code.INTERNAL, "the updates could not be kept")
+            return False
+        return True
+
+    def _answered(self, message: dict[str, Any]) -> Relayed | None:
+        """The update request that ``message`` answers, while its asker waits: once."""
+        asked = self._asked.pop(message.get("reply_to"), None)
+        return None if asked is None else asked[0]
 
     async def _leave(self, seq: int) -> None:
         """Remove the device from its home, as its leave ``seq`` asks, then end the session

@@ -81,12 +81,13 @@ def test_text_puts_the_fields_after_the_message() -> None:
 
 @pytest.fixture
 def root_logger() -> Iterator[logging.Logger]:
-    """The root logger, put back as it was."""
-    root = logging.getLogger()
-    handlers, level = root.handlers[:], root.level
+    """The root logger, put back as it was, and httpx2's level."""
+    root, httpx2 = logging.getLogger(), logging.getLogger("httpx2")
+    handlers, level, quiet = root.handlers[:], root.level, httpx2.level
     yield root
     root.handlers[:] = handlers
     root.setLevel(level)
+    httpx2.setLevel(quiet)
 
 
 @pytest.mark.parametrize(("form", "formatter"), [("json", JsonFormatter), ("text", TextFormatter)])
@@ -99,3 +100,14 @@ def test_configure_sets_the_level_and_the_form(
     assert isinstance(handler, logging.StreamHandler)
     assert handler.stream is sys.stderr
     assert type(handler.formatter) is formatter
+
+
+@pytest.mark.parametrize(
+    ("level", "kept"),
+    [("DEBUG", logging.WARNING), ("INFO", logging.WARNING), ("ERROR", logging.ERROR)],
+)
+def test_configure_keeps_out_the_addresses_that_httpx2_logs(
+    root_logger: logging.Logger, level: str, kept: int
+) -> None:
+    configure_logging(LoggingSettings(level=level, format="json"))  # type: ignore[arg-type]
+    assert logging.getLogger("httpx2").level == kept

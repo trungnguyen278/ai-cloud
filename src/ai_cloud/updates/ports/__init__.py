@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
-"""What the updates need from outside: their store."""
+"""What the updates need from outside: their store, and the channels' publisher."""
 
 from collections.abc import Collection
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 
@@ -32,4 +33,23 @@ class Store(Protocol):
 
     async def clear_software(self, kind: str, model: str) -> bool:
         """Hold ``kind`` and ``model`` to no lowest; whether they had one."""
+        ...
+
+
+@dataclass(frozen=True)
+class Fetched:
+    """A channel's file, as its publisher served it: its bytes, and its ETag, if it has one."""
+
+    body: bytes
+    etag: str | None
+
+
+class Publisher(Protocol):
+    """Where the channels' files are published (platform/protocols/updates/README.md, Reading
+    the file)."""
+
+    async def read(self, address: str, etag: str | None) -> Fetched | None:
+        """The file at ``address``; None if it has not changed since the copy whose ETag is
+        ``etag``. ``FileUnreadable`` if it cannot be read, or is larger than the protocol
+        allows."""
         ...

@@ -1,6 +1,6 @@
 # 0014 — Updates: the lowests in PostgreSQL, which an operator's command changes; the device's report kept with the device; releases, rollouts, announcements and the owner's requests in the same module
 
-- **Status:** Accepted, 2026-12-01: a technical decision delegated to the assistant, accepted by the coordinator after the review of ai-cloud#38.
+- **Status:** Accepted, 2026-12-01: a technical decision delegated to the assistant, accepted by the coordinator after the review of ai-cloud#38. Decisions 10 to 13 superseded by [0015](0015-update-notices-and-requests.md), 2026-12-03: ai-platform's ADR-0017 put a release's phase in its channel's file and the choice in the device.
 - **Date:** 2026-12-01, revised the same day after that review
 
 ## Context
@@ -45,7 +45,7 @@
 8. **A major that the cloud no longer speaks** gets `410 Gone`, with the protocol's Problem Details, at each of `/device/v1/link` to the one below its own, before any token is read: a device that old updates first, whatever its token. A major above its own is a path that the cloud does not serve.
 9. **The app API sends no `ETag` header field,** from any resource: the etag stays in the body, where `If-Match` and the body's `etag` take it, and the API answers no `GET` with `304`.
 
-Designed with it, for the later protocol steps that ADR-0016 names, each in this module:
+Designed with it, for the later protocol steps that ADR-0016 names, each in this module (superseded by [ADR-0015](0015-update-notices-and-requests.md), which reads the files in each replica, runs no rollout, and puts the owner's requests in the devices):
 
 10. **Releases follow the published channel files.** The worker reads each channel's file, the one that ai-robot's releases publish on GitHub Pages, every period that the configuration sets, and keeps each release that it names: its kind and model, channel, version, bundle address, size and SHA-256. GitHub stays the one place where releases are built and signed (ai-robot ADR-0014, decision 7), and the cloud needs no way in from CI.
 11. **A release reaches its devices in stages,** as Google Play's staged rollouts: to a share of the devices of its kind, model and channel, which the operator raises and may halt, with `ai-cloud release`. A device is in the share by a stable hash of its identifier, so that raising the share only adds devices. The cloud serves each device its channel's file, with the newest release whose share holds it, at the address that the robot's setting names. The format and the address are ai-platform's, in the channel files' format.
