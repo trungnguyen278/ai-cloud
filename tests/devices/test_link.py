@@ -18,9 +18,10 @@ from string import ascii_letters
 from typing import Any
 
 import httptools
+import httpx2
 import pytest
 import redis.asyncio
-from app_api import Cloud, bearer, conforms
+from app_api import Cloud, bearer, conforms, problem
 from device import Device
 from link import (
     DEEP,
@@ -36,14 +37,25 @@ from link import (
     token,
     url,
 )
+from releases import publishing
 from uvicorn.protocols.http.httptools_impl import HttpToolsProtocol
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed
 
 from ai_cloud.accounts.api import HomeDeleted
 from ai_cloud.devices.adapters.postgres import PostgresStore, PostgresTransaction
-from ai_cloud.devices.adapters.redis import PRESENCE_PREFIX, SESSION_PREFIX, RedisPresence
+from ai_cloud.devices.adapters.redis import (
+    ANSWERS_PREFIX,
+    PRESENCE_PREFIX,
+    REQUESTS,
+    SESSION_PREFIX,
+    RedisPresence,
+    RedisRelay,
+    _relayed,
+)
 from ai_cloud.devices.api import CONNECTION_RATE_PREFIX, LINK_VERSION, MAX_MESSAGE, consumers
+from ai_cloud.devices.domain.requests import CONFIGURE, Answered, Relayed, Reply, UpdateRequest
+from ai_cloud.devices.service.links import Links
 from ai_cloud.entry import websocket
 from ai_cloud.entry.api import ApiServer, server_config
 from ai_cloud.shared.database import create_engine
@@ -162,8 +174,9 @@ async def test_the_hellos_open_a_session(cloud) -> None:
     assert "kind" not in await shown(cloud, tokens, home, device)
     async with served(cloud) as url:
         async with linked(url, await token(cloud, device)) as link:
-            answer = await link.open(protocol="3.9")
-            assert answer["protocol"] == "3.8"  # the lower of the two minors
+            major, minor = LINK_VERSION
+            answer = await link.open(protocol=f"{major}.{minor + 1}")
+            assert answer["protocol"] == f"{major}.{minor}"  # the lower of the two minors
             assert answer["resumed"] is False
             assert uuid.UUID(answer["session"]).version == 7
             assert answer["ping_interval"] == cloud.settings.devices.link.ping_interval
@@ -636,12 +649,15 @@ async def test_presence_names_a_device_s_newest_connection(cloud) -> None:
     try:
         assert await presence.arrive(device, older) is None
         assert await presence.connected([device, uuid.uuid7()]) == {device}
+        assert await presence.connection(device) == older
         assert await presence.arrive(device, newer) == older
+        assert await presence.connection(device) == newer
         assert await presence.keep([(device, older), (device, newer)]) == {(device, older)}
         await presence.leave(device, older)  # replaced: it leaves nothing
         assert await presence.connected([device]) == {device}
         await presence.leave(device, newer)
         assert await presence.connected([device]) == set()
+        assert await presence.connection(device) is None
         assert await presence.keep([]) == set()
         assert await presence.connected([]) == set()
     finally:
@@ -1487,3 +1503,242 @@ async def test_a_major_that_the_cloud_does_not_speak_yet_is_not_gone(cloud) -> N
     async with running(cloud) as server:
         newer = f"ws://127.0.0.1:{port(server)}/device/v{LINK_VERSION[0] + 1}/link"
         assert (await refused(newer, None)).status == 403
+
+
+# Update notices and requests (the cloud link 3.9, the app API 1.11).
+
+ROBOT = {"kind": "robot", "model": "concept-v0", "software": "0.6.3"}
+FOLLOWS = {"channel": "stable", "channels": ["stable", "beta"], "automatic": False}
+ACTIONS = ["install", "cancel", "configure"]
+# The notes of 0.8.0, as the update channels' examples/stable.json gives them.
+NOTES = "https://github.com/trungnguyen278/ai-robot/releases/tag/v0.8.0"
+
+
+def asked(
+    cloud: Cloud, tokens: dict[str, Any], path: str, action: str, body: dict[str, Any]
+) -> asyncio.Task[httpx2.Response]:
+    """The app's request ``action``, of the device at ``path``, under way."""
+    request = cloud.http.post(f"{path}:{action}", json=body, headers=bearer(tokens))
+    return asyncio.create_task(request)
+
+
+async def test_the_app_asks_a_device_to_update_through_its_control_channel(
+    make_cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cloud = await publishing(make_cloud, monkeypatch)
+    tokens, home, device = await registered(cloud)
+    path = f"/app/v1/homes/{home['id']}/devices/{device.id}"
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(protocol="3.9", device=ROBOT, update=FOLLOWS)
+        notice = {"type": "update.notice", "seq": 1, "channel": "stable", "version": "0.8.0"}
+        assert await link.hear() == notice
+        seen = await shown(cloud, tokens, home, device)
+        assert seen["update"] == {"required": False, **FOLLOWS, "actions": ACTIONS}
+        available = FOLLOWS | {"available": "0.8.0"}
+        await link.say({"type": "device.changed", "seq": 1, "update": available})
+        await handled(link, 1)
+        seen = await shown(cloud, tokens, home, device)
+        assert seen["update"] == {
+            "required": False,
+            **available,
+            "notes": NOTES,
+            "actions": ACTIONS,
+        }
+        # Installing: the device queues it.
+        installing = asked(cloud, tokens, path, "installUpdate", {"version": "0.8.0"})
+        assert await link.hear() == {"type": "update.install", "seq": 2, "version": "0.8.0"}
+        waiting = {"version": "0.8.0", "state": "waiting", "waiting_for": "idle"}
+        await link.say(
+            {
+                "type": "device.changed",
+                "seq": 2,
+                "reply_to": 2,
+                "update": available | {"install": waiting},
+            }
+        )
+        answer = await installing
+        assert answer.status_code == 200, answer.text
+        assert answer.headers["cache-control"] == "no-store"
+        assert conforms(answer, "device")["update"] == {
+            "required": False,
+            **available,
+            "install": waiting,
+            "notes": NOTES,
+            "actions": ACTIONS,
+        }
+        # Cancelling it, then configuring.
+        cancelling = asked(cloud, tokens, path, "cancelUpdate", {"version": "0.8.0"})
+        assert await link.hear() == {"type": "update.cancel", "seq": 3, "version": "0.8.0"}
+        await link.say({"type": "device.changed", "seq": 3, "reply_to": 3, "update": available})
+        answer = await cancelling
+        assert answer.status_code == 200, answer.text
+        assert "install" not in conforms(answer, "device")["update"]
+        configuring = asked(cloud, tokens, path, "configureUpdates", {"automatic": True})
+        assert await link.hear() == {"type": "update.configure", "seq": 4, "automatic": True}
+        automatic = available | {"automatic": True}
+        await link.say({"type": "device.changed", "seq": 4, "reply_to": 4, "update": automatic})
+        answer = await configuring
+        assert answer.status_code == 200, answer.text
+        assert conforms(answer, "device")["update"]["automatic"] is True
+        # A refusal is the device's.
+        configuring = asked(cloud, tokens, path, "configureUpdates", {"channel": "nightly"})
+        assert await link.hear() == {"type": "update.configure", "seq": 5, "channel": "nightly"}
+        refusal = {"type": "error", "seq": 5, "reply_to": 5, "code": "unknown_channel"}
+        await link.say(refusal | {"message": "the device cannot follow that channel"})
+        body = problem(await configuring, 409, "unknown_channel")
+        assert body["title"] == "Unknown channel"
+
+
+async def test_a_request_that_reaches_no_device_is_answered_by_the_cloud(make_cloud) -> None:
+    cloud = await make_cloud(devices={"device_answer_timeout": 0.3})
+    family = await cloud.family()
+    device = Device()
+    await cloud.add_device(family.owner, family.home, device)
+    path = f"{family.path}/devices/{device.id}"
+    install = {"version": "0.8.0"}
+
+    async def ask(tokens: dict[str, Any], body: dict[str, Any] = install) -> httpx2.Response:
+        return await asked(cloud, tokens, path, "installUpdate", body)
+
+    problem(await ask(family.member), 403, "role_required")
+    problem(await ask(family.outsider), 404)
+    nowhere = f"{family.path}/devices/{uuid.uuid7()}:installUpdate"
+    problem(await cloud.http.post(nowhere, json=install, headers=bearer(family.owner)), 404)
+    problem(await ask(family.owner, {"version": "8"}), 400)
+    problem(await asked(cloud, family.owner, path, "configureUpdates", {}), 400)
+    # Before any hello, the cloud knows of no update that the device takes requests for.
+    problem(await ask(family.owner), 409, "device_unsupported")
+    async with served(cloud) as url:
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open(protocol="3.8", update=FOLLOWS)
+            problem(await ask(family.admin), 409, "device_unsupported")
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open(protocol="3.9", device=ROBOT, update=FOLLOWS)
+            asking = asyncio.create_task(ask(family.owner))
+            assert (await link.hear())["type"] == "update.install"
+            problem(await asking, 504)
+            # An error that the app API does not name.
+            asking = asyncio.create_task(ask(family.owner))
+            assert (await link.hear())["seq"] == 2
+            refusal = {"type": "error", "seq": 1, "reply_to": 2, "code": "internal"}
+            await link.say(refusal | {"message": "the device failed"})
+            problem(await asking, 502)
+            # A device that answers not_supported takes none.
+            asking = asyncio.create_task(ask(family.owner))
+            assert (await link.hear())["seq"] == 3
+            refusal = {"type": "error", "seq": 2, "reply_to": 3, "code": "not_supported"}
+            await link.say(refusal | {"message": "no"})
+            problem(await asking, 409, "device_unsupported")
+        await until(lambda: _disconnected(cloud, family.owner, family.home, device))
+        problem(await ask(family.owner), 409, "device_not_connected")
+        # A device of 3.9 that does not update itself takes none, connected or not.
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open(protocol="3.9", device=ROBOT)
+            problem(await ask(family.owner), 409, "device_unsupported")
+        await until(lambda: _disconnected(cloud, family.owner, family.home, device))
+        problem(await ask(family.owner), 409, "device_unsupported")
+
+
+# Each reply that the replica holding a session sends back, as the app reads it.
+REPLIES = [
+    (Reply.UPDATE_UNAVAILABLE, 409, "update_unavailable"),
+    (Reply.UPDATE_IN_PROGRESS, 409, "update_in_progress"),
+    (Reply.UNKNOWN_CHANNEL, 409, "unknown_channel"),
+    (Reply.UNSUPPORTED, 409, "device_unsupported"),
+    (Reply.NOT_CONNECTED, 409, "device_not_connected"),
+    (Reply.FAILED, 502, None),
+]
+
+
+async def test_each_reply_reaches_the_app_as_the_app_api_names_it(
+    cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tokens, home, device = await registered(cloud)
+    path = f"/app/v1/homes/{home['id']}/devices/{device.id}"
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(protocol="3.9", device=ROBOT, update=FOLLOWS)
+        for reply, status, code in REPLIES:
+
+            async def replied(*_: Any, reply: Reply = reply) -> Reply:
+                return reply
+
+            monkeypatch.setattr(Links, "ask", replied)
+            response = await asked(cloud, tokens, path, "installUpdate", {"version": "0.8.0"})
+            problem(response, status, code)
+
+
+async def test_update_requests_and_their_answers_cross_redis(cloud) -> None:
+    client = redis.asyncio.Redis.from_url(cloud.redis_url)
+    here, there = RedisRelay(client, uuid.uuid7()), RedisRelay(client, uuid.uuid7())
+    heard_here, heard_there = here.listen(), there.listen()
+    next_here = asyncio.create_task(anext(heard_here))
+    next_there = asyncio.create_task(anext(heard_there))
+    try:
+
+        async def subscribed() -> bool:
+            # The cloud listens on the requests too: each relay subscribes to both channels at
+            # once, so its answers' channel tells that it hears the requests.
+            mine = (f"{ANSWERS_PREFIX}{relay.address}" for relay in (here, there))
+            return all(count == 1 for _, count in await client.pubsub_numsub(*mine))
+
+        await until(subscribed)
+        configure = UpdateRequest(CONFIGURE, automatic=False, channel="beta")
+        relayed = Relayed(uuid.uuid7(), uuid.uuid7(), uuid.uuid7(), configure, here.address)
+        # What the cloud did not write is skipped.
+        # Every field of a request, with a type that is none's.
+        whole = {
+            "id": str(relayed.id),
+            "device": str(relayed.device_id),
+            "connection": str(relayed.connection),
+            "asker": str(relayed.asker),
+        }
+        for junk in (
+            "not JSON",
+            "[]",
+            json.dumps({"id": str(relayed.id)}),
+            json.dumps(whole | {"request": {"type": "update.reboot"}}),
+        ):
+            await client.publish(REQUESTS, junk)
+        await here.ask(relayed)
+        # To every replica, its own too.
+        async with asyncio.timeout(5):
+            assert await next_there == relayed
+            assert await next_here == relayed
+        next_here = asyncio.create_task(anext(heard_here))
+        next_there = asyncio.create_task(anext(heard_there))
+        await client.publish(f"{ANSWERS_PREFIX}{here.address}", json.dumps({"id": "x"}))
+        await there.answer(relayed, Reply.UPDATE_UNAVAILABLE)
+        # To the replica that asked only.
+        async with asyncio.timeout(5):
+            assert await next_here == Answered(relayed.id, Reply.UPDATE_UNAVAILABLE)
+        await asyncio.sleep(0.1)
+        assert not next_there.done()
+    finally:
+        next_here.cancel()
+        next_there.cancel()
+        await asyncio.gather(next_here, next_there, return_exceptions=True)
+        await heard_here.aclose()
+        await heard_there.aclose()
+        await client.aclose()
+
+
+@pytest.mark.parametrize(
+    "request_",
+    [
+        {"type": "update.install", "version": 8},
+        {"type": "update.configure", "automatic": "yes"},
+        {"type": "update.configure", "channel": ["beta"]},
+    ],
+)
+async def test_a_request_that_redis_carries_holds_the_types_that_the_cloud_wrote(
+    request_: dict[str, Any],
+) -> None:
+    said = {
+        "id": str(uuid.uuid7()),
+        "device": str(uuid.uuid7()),
+        "connection": str(uuid.uuid7()),
+        "asker": str(uuid.uuid7()),
+        "request": request_,
+    }
+    with pytest.raises(ValueError):
+        _relayed(said)

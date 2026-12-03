@@ -20,6 +20,7 @@ from device import Device
 from events_module import EVENTS, until
 from lowests import Lowests
 from records import Records
+from releases import Releases
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -402,6 +403,8 @@ async def test_a_registration_after_its_home_or_account_went_adds_nothing(
         hints=Unheard(),
         challenge_rate=Unlimited(),
         lowests=Lowests(),
+        releases=Releases(),
+        requests=None,  # type: ignore[arg-type]  # no update request here
     )
     challenge = await service.issue_challenge(account_id, home_id)
     await forget(Forgetting(PostgresStore(engine), Unheard(), Records()), gone, home_id, account_id)
@@ -435,6 +438,8 @@ async def test_a_removal_waits_for_a_registration_in_its_home(cloud, engine) -> 
         hints=Unheard(),
         challenge_rate=Unlimited(),
         lowests=Lowests(),
+        releases=Releases(),
+        requests=None,  # type: ignore[arg-type]  # no update request here
     )
     try:
         async with PostgresStore(engine).transaction() as store:
@@ -495,6 +500,8 @@ async def test_a_challenge_issued_as_its_home_or_person_goes_is_not_kept(
         hints=Unheard(),
         challenge_rate=Unlimited(),
         lowests=Lowests(),
+        releases=Releases(),
+        requests=None,  # type: ignore[arg-type]  # no update request here
     )
     with pytest.raises(NotFound):
         await service.issue_challenge(account_id, home_id)
@@ -518,6 +525,8 @@ async def test_a_removal_takes_a_device_s_answers_before_the_device(cloud, engin
         hints=Unheard(),
         challenge_rate=Unlimited(),
         lowests=Lowests(),
+        releases=Releases(),
+        requests=None,  # type: ignore[arg-type]  # no update request here
     )
     rows = {"device": device.id}
     try:
@@ -565,6 +574,9 @@ async def test_a_leave_takes_a_device_s_answers_before_the_device(cloud, engine)
         hints=Unheard(),  # type: ignore[arg-type]
         connection_rate=None,  # type: ignore[arg-type]  # no handshake here
         lowests=Lowests(),
+        releases=Releases(),
+        relay=None,  # type: ignore[arg-type]  # no update request here
+        answer_timeout=1,
     )
     # What a session knows of its device's registration.
     session = SimpleNamespace(

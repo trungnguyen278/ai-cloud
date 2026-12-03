@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from ai_cloud.__main__ import main
+from ai_cloud.devices.domain.link import MAJOR, MINOR
 from ai_cloud.entry.lowests import shown
 from ai_cloud.updates.domain.lowests import Lowests
 from ai_cloud.updates.domain.versions import Version
@@ -59,7 +60,8 @@ async def test_an_operator_shows_sets_and_clears_the_lowests(lowest: Any) -> Non
     "arguments",
     [
         ("set-link", "4.0"),
-        ("set-link", "3.9"),
+        # Above the minor that the cloud speaks.
+        ("set-link", f"{MAJOR}.{MINOR + 1}"),
         ("set-software", "robot", "concept-v0", "v1.0.0"),
         ("set-software", "Robot", "concept-v0", "1.0.0"),
         ("clear-software", "robot", "concept v0"),

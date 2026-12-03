@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
-"""The control channel's session, as the cloud link 3.8 has it, without I/O
+"""The control channel's session, as the cloud link 3.9 has it, without I/O
 (platform/protocols/cloud/README.md: The control channel, Staying connected, Resuming a
-session, Messages, The session, Errors, Updates, Update required).
+session, Messages, The session, Errors, Updates, Update notices, Update requests, Update
+required).
 
 A device opens a WebSocket with its access token and says its ``hello`` first; the cloud
 answers with its own. Each side numbers what it sends in the session, but for the messages
@@ -28,12 +29,12 @@ from enum import Enum, IntEnum, StrEnum
 from typing import Any
 from uuid import UUID
 
-from ai_cloud.devices.domain.model import Allowed, Description, UpdateReport
+from ai_cloud.devices.domain.model import Allowed, Description, Device, UpdateReport
 from ai_cloud.shared.protocols import Schema, Unreadable, read_json
 
 # Fixed by the cloud link (platform/protocols/cloud/README.md).
 PROTOCOL = "cloud"  # its schema, platform/protocols/cloud/schema.json
-MAJOR, MINOR = 3, 8  # the version the cloud speaks
+MAJOR, MINOR = 3, 9  # the version the cloud speaks
 # Update required: the handshake of a major that the cloud no longer speaks gets 410 Gone.
 GONE = "This version of the cloud link is no longer spoken: update the device."
 
@@ -46,12 +47,19 @@ def path(major: int) -> str:
 PATH = path(MAJOR)
 LEAVE_MINOR = 2  # leave: "in a session of 3.2 or later only"
 UPDATE_MINOR = 8  # device.changed's update: "only in a session of 3.8 or later"
+# update.notice and the update requests: "in a session of 3.9 or later" (Update notices,
+# Update requests).
+CHANNELS_MINOR = 9
 MAX_MESSAGE = 1 << 20  # Messages, Sizes: "A message holds up to 1 MiB of UTF-8"
 UNNUMBERED = frozenset({"hello", "ping", "pong", "reconnect", "bye"})  # Resuming, Numbers
 LARGEST_SEQ = 2**53 - 1  # $defs/seq: what a JSON number holds exactly
 SILENT_PINGS = 2  # Staying connected: closed after "nothing has come for two intervals"
 MAX_ERROR = 1024  # $defs/error, message
 MAX_BYE = 256  # $defs/bye, message: $defs/short_text
+# The versions that a session's notices named, which it keeps to send each once: as many as a
+# channel file lists releases (platform/protocols/updates/schema.json, $defs/channel_file,
+# releases' maxItems), past which the oldest is forgotten.
+NOTICED = 128
 # What a bye no_hello says, for the device's logs: which of its two causes ended the session
 # (hello; the first, as the example first-message.json has it).
 NOT_FIRST = "the first message was not a hello"
@@ -203,9 +211,12 @@ class DeviceHello:
         """The minor version of a new session: the lower of its own and the cloud's."""
         return min(MINOR, self.minor)
 
-    def changed(self, message: dict[str, Any]) -> DeviceHello:
-        """The hello as a valid ``device.changed`` changes it."""
+    def changed(self, message: dict[str, Any], update: UpdateReport | None) -> DeviceHello:
+        """The hello as a valid ``device.changed`` changes it, with ``update``, what the cloud
+        keeps of the message's ``update`` in the session, if anything."""
         changes: dict[str, Any] = {}
+        if update is not None:
+            changes["update"] = update
         if "time_zone" in message:
             changes["time_zone"] = message["time_zone"]
         for name in ("languages", "allowed_classes"):
@@ -219,7 +230,9 @@ class Record:
     """What the cloud keeps of a session for its device to resume it (Resuming a session):
     whose it is, under which registration, its terms and its version; then the last number
     handled from the device, the last one sent, and the text of each message sent that the
-    device has not said it received, in order, up to ``replay`` of them."""
+    device has not said it received, in order, up to ``replay`` of them; and the versions
+    that the session's notices named, which the cloud sends at most once a session (Update
+    notices), up to ``NOTICED``."""
 
     session: UUID
     device_id: UUID
@@ -229,6 +242,7 @@ class Record:
     received: int = 0
     sent: int = 0
     kept: tuple[str, ...] = ()
+    noticed: tuple[str, ...] = ()
 
 
 class Claim(StrEnum):
@@ -363,6 +377,17 @@ def read_hello(first: Message, schema: Schema) -> DeviceHello | Bye | Unanswerab
                 separators=(",", ":"),
             ).encode()
         ).hexdigest(),
+    )
+
+
+def takes_requests(device: Device) -> bool:
+    """Whether ``device`` takes its owner's update requests: its latest hello is of the cloud
+    link 3.9 or later, which carries them, and it updates itself, which its ``update`` says
+    (Update requests; the app API 1.11, Reading a home's devices: actions)."""
+    return (
+        device.link is not None
+        and device.link >= (MAJOR, CHANNELS_MINOR)
+        and device.update is not None
     )
 
 

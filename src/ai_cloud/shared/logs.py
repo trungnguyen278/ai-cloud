@@ -24,6 +24,10 @@ TEXT_FORMAT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
 _RECORD = frozenset(vars(logging.makeLogRecord({}))) | {"message", "asctime"}
 # uvicorn's copy of each of its messages, with colours.
 _NOT_FIELDS = frozenset({"color_message"})
+# Libraries whose records below WARNING hold what no log may: httpx2 logs each request's
+# whole address at INFO (httpx2 2.16, _client.py, "HTTP Request: GET <url>"), a password or
+# a signed address's signature included (SEC-5).
+_QUIET = ("httpx2",)
 
 
 class LoggingSettings(Settings):
@@ -38,6 +42,8 @@ def configure_logging(settings: LoggingSettings) -> None:
     handler = logging.StreamHandler()
     handler.setFormatter(JsonFormatter() if settings.format == "json" else TextFormatter())
     logging.basicConfig(level=settings.level, handlers=[handler], force=True)
+    for name in _QUIET:
+        logging.getLogger(name).setLevel(max(logging.WARNING, logging.getLogger().level))
 
 
 class JsonFormatter(logging.Formatter):

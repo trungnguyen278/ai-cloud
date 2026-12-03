@@ -79,3 +79,35 @@ class AssertionMalformed(DevicesError):
 class AssertionInvalid(DevicesError):
     """A device's assertion does not verify, or is used again, although the cloud holds its
     key: the device tries again later."""
+
+
+class DeviceNotConnected(DevicesError):
+    """The device's control channel is not open, so it cannot take an update request now."""
+
+
+class DeviceUnsupported(DevicesError):
+    """The device takes no update request: it speaks the cloud link 3.8 or earlier, or does
+    not update itself."""
+
+
+class UpdateUnavailable(DevicesError):
+    """The device's channel does not offer it the version asked, now."""
+
+
+class UpdateInProgress(DevicesError):
+    """The device has started an install: of another version, to install; of that version,
+    which can no longer be cancelled, to cancel."""
+
+
+class UnknownChannel(DevicesError):
+    """The device cannot follow the channel asked."""
+
+
+class DeviceTimedOut(DevicesError):
+    """The device did not answer an update request within device_answer_timeout: the request
+    may have reached it."""
+
+
+class DeviceFailed(DevicesError):
+    """The device answered an update request with an error that the app API does not name, or
+    its answer could not be kept."""

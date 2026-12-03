@@ -90,6 +90,9 @@ class DevicesSettings(Settings):
     challenge_lifetime: Annotated[int, Field(ge=1, le=_CHALLENGE_RESPONSE_MAX)]
     # How many challenges an account gets (challenge_rate).
     challenge_rate: RateSettings
+    # Seconds the cloud waits for a device's answer to an update request that it relays
+    # (device_answer_timeout).
+    device_answer_timeout: Annotated[float, Field(gt=0)]
     # How many devices a home may have (devices_per_home).
     devices_per_home: Annotated[int, Field(ge=1)]
     # Seconds a device's access token is valid (the cloud link's Tokens from the server).

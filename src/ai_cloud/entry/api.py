@@ -32,7 +32,7 @@ from ai_cloud.shared.jose import SIGNING_KEYS_ENV, SigningKeys
 from ai_cloud.shared.limits import BodyLimit
 from ai_cloud.shared.redis import REDIS_URL_ENV, create_redis
 from ai_cloud.shared.secrets import read_secret
-from ai_cloud.updates.api import Updates
+from ai_cloud.updates.api import Channels, Updates
 
 APPLICATION_NAME = "ai-cloud api"  # how its connections appear in PostgreSQL
 
@@ -66,6 +66,7 @@ def create_app(settings: CloudSettings, secrets: ApiSecrets) -> FastAPI:
     engine = create_engine(secrets.database_url, settings.database, APPLICATION_NAME)
     redis = create_redis(secrets.redis_url, settings.redis)
     http = httpx2.AsyncClient()
+    channels = Channels(settings.updates)
     accounts = Accounts(
         settings.accounts,
         settings.tokens,
@@ -83,8 +84,10 @@ def create_app(settings: CloudSettings, secrets: ApiSecrets) -> FastAPI:
         accounts=accounts,
         engine=engine,
         redis=redis,
-        # The devices ask the updates which versions the cloud allows, through their port.
+        # The devices ask the updates which versions the cloud allows, and what the channels
+        # offer, through their ports.
         lowests=Updates(engine, link=LINK_VERSION),
+        releases=channels,
     )
     if accounts.development:
         log.warning("the development provider is on: whoever reaches the api signs in as anyone")
@@ -93,11 +96,17 @@ def create_app(settings: CloudSettings, secrets: ApiSecrets) -> FastAPI:
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         stop = asyncio.Event()
         checking = asyncio.create_task(devices.run(stop), name="devices: control channels")
+        reading = asyncio.create_task(channels.run(stop), name="updates: channels' files")
         try:
             yield
         finally:
             stop.set()
+            # A read of a channel's file in flight is dropped: nothing waits for it, and it
+            # would hold the stop for up to channel_timeout a channel.
+            reading.cancel()
             await checking
+            await asyncio.wait([reading])
+            await channels.aclose()
             await http.aclose()
             await redis.aclose()
             await engine.dispose()

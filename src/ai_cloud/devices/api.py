@@ -9,6 +9,7 @@ channels it holds, and calls ``Devices.going_away`` before it stops. The worker 
 """
 
 import asyncio
+import uuid
 
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -20,11 +21,12 @@ from ai_cloud.devices.adapters.redis import (
     RedisAssertions,
     RedisHints,
     RedisPresence,
+    RedisRelay,
     RedisSessions,
 )
 from ai_cloud.devices.db.tables import MIGRATIONS
 from ai_cloud.devices.domain.link import MAJOR, MAX_MESSAGE, MINOR
-from ai_cloud.devices.ports import Lowests
+from ai_cloud.devices.ports import Lowests, Releases
 from ai_cloud.devices.routes import router
 from ai_cloud.devices.service import DevicesService, DeviceTokens, Forgetting, Links
 from ai_cloud.devices.settings import DevicesSettings
@@ -64,24 +66,14 @@ class Devices:
         engine: AsyncEngine,
         redis: Redis,
         lowests: Lowests,
+        releases: Releases,
     ) -> None:
-        """``lowests`` are the lowest versions that the cloud allows, which the updates module
-        keeps."""
+        """``lowests`` are the lowest versions that the cloud allows, and ``releases`` those
+        that the channels offer, which the updates module keeps."""
         store = PostgresStore(engine)
         presence = RedisPresence(redis, settings.link.presence_ttl)
         sessions = sessions_in(redis, settings)
         hints = RedisHints(redis)
-        service = DevicesService(
-            settings=settings,
-            app_api=app_api,
-            store=store,
-            people=AccountsPeople(accounts),
-            presence=presence,
-            sessions=sessions,
-            hints=hints,
-            challenge_rate=RedisRateLimiter(redis, CHALLENGE_RATE_PREFIX, settings.challenge_rate),
-            lowests=lowests,
-        )
         device_tokens = DeviceTokens(
             settings=settings,
             tokens=tokens,
@@ -102,6 +94,23 @@ class Devices:
                 redis, CONNECTION_RATE_PREFIX, settings.connection_rate
             ),
             lowests=lowests,
+            releases=releases,
+            # This replica hears the answers to its update requests at an address of its own.
+            relay=RedisRelay(redis, uuid.uuid7()),
+            answer_timeout=settings.device_answer_timeout,
+        )
+        service = DevicesService(
+            settings=settings,
+            app_api=app_api,
+            store=store,
+            people=AccountsPeople(accounts),
+            presence=presence,
+            sessions=sessions,
+            hints=hints,
+            challenge_rate=RedisRateLimiter(redis, CHALLENGE_RATE_PREFIX, settings.challenge_rate),
+            lowests=lowests,
+            releases=releases,
+            requests=self._links,
         )
         self.router = router(service, device_tokens, self._links)
 

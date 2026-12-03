@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MIT
 """What the devices need from outside: their store, the assertions they have seen, what the
-accounts know of people, the lowest versions that the updates allow, and, for the control
-channel, its connections, the presence of the devices whose channel is open, the sessions
-that they may resume, and the hints that reach the replica that holds one."""
+accounts know of people, the lowest versions that the updates allow and the releases that
+their channels offer, and, for the control channel, its connections, the presence of the
+devices whose channel is open, the sessions that they may resume, the hints that reach the
+replica that holds one, and the update requests relayed to it."""
 
 from collections.abc import AsyncIterator, Collection, Sequence
 from contextlib import AbstractAsyncContextManager
@@ -23,6 +24,7 @@ from ai_cloud.devices.domain.model import (
     HeldKey,
     UpdateReport,
 )
+from ai_cloud.devices.domain.requests import Answered, Relayed, Reply, UpdateRequest
 from ai_cloud.shared.app_api import IdempotencyKey
 
 
@@ -198,6 +200,26 @@ class Lowests(Protocol):
         ...
 
 
+class Releases(Protocol):
+    """What the update channels offer devices, from the channels' files, which the updates
+    module reads: the entry points give its api (the cloud link 3.9, Update notices;
+    docs/decisions/0015-update-notices-and-requests.md). Each answer is from the files that it
+    knows now, without I/O."""
+
+    def announced(
+        self, channel: str, kind: str, model: str, software: str, available: str | None
+    ) -> str | None:
+        """The version to announce to a device of ``kind`` and ``model`` that runs
+        ``software``, follows ``channel`` and reports ``available``: the one that its channel
+        offers it, if above ``available``, or if it reports none."""
+        ...
+
+    def notes(self, channel: str, kind: str, model: str, version: str) -> str | None:
+        """The address of the notes of the release of ``version`` for ``kind`` and ``model``,
+        from the file of ``channel``, if it gives one."""
+        ...
+
+
 class People(Protocol):
     """What the accounts know of the people who use the app."""
 
@@ -248,6 +270,10 @@ class Presence(Protocol):
 
     async def connected(self, device_ids: Collection[UUID]) -> set[UUID]:
         """Those of these devices that have a connection open."""
+        ...
+
+    async def connection(self, device_id: UUID) -> UUID | None:
+        """The device's newest open connection, if it has one."""
         ...
 
 
@@ -326,4 +352,38 @@ class Hints(Protocol):
 
     def listen(self) -> AsyncIterator[UUID]:
         """The devices named in hints published from now on, until the listening fails."""
+        ...
+
+
+class Relay(Protocol):
+    """Update requests on their way to the replica that holds the device's session, and their
+    answers on their way back to the replica that asked (docs/decisions/0015-update-notices-
+    and-requests.md). Each reaches the replicas listening at the time, once at most: the
+    replica that asked stops waiting after ``device_answer_timeout``."""
+
+    # Where this replica hears the answers to its requests.
+    address: UUID
+
+    async def ask(self, relayed: Relayed) -> None:
+        """Send ``relayed`` to every replica."""
+        ...
+
+    async def answer(self, relayed: Relayed, reply: Reply) -> None:
+        """Send ``reply`` to ``relayed`` to the replica that asked."""
+        ...
+
+    def listen(self) -> AsyncIterator[Relayed | Answered]:
+        """The requests to every replica, and the answers to this one's, from now on, until
+        the listening fails."""
+        ...
+
+
+class Requests(Protocol):
+    """The update requests that the devices' sessions carry, on whichever replica of the api
+    holds each: the control channels' own."""
+
+    async def ask(self, device_id: UUID, connection: UUID, request: UpdateRequest) -> Reply:
+        """Relay ``request`` to the session of ``device_id`` that ``connection`` holds; the
+        device's reply, or why the session could not take it. ``DeviceTimedOut`` if none came
+        within ``device_answer_timeout``."""
         ...
