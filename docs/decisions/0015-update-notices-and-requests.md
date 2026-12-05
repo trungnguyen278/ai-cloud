@@ -1,6 +1,6 @@
 # 0015 — Update notices and requests: the channels' files read by each replica, and the owner's requests relayed over Redis to the session's replica
 
-- **Status:** Accepted, 2026-12-03: a technical decision delegated to the assistant, accepted by the coordinator after the review of ai-cloud#39. It supersedes [ADR-0014](0014-updates.md)'s decisions 10 to 13.
+- **Status:** Accepted, 2026-12-03: a technical decision delegated to the assistant, accepted by the coordinator after the review of ai-cloud#39. It supersedes [ADR-0014](0014-updates.md)'s decisions 10 to 13. Decision 2's logs are amended: a replica logs again each time a channel's reading fails for another reason, not only as it starts to fail (dev log, 2026-12-05), a technical change delegated to the assistant, accepted by the coordinator after the review of ai-cloud#41.
 - **Date:** 2026-12-03
 
 ## Context
