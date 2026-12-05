@@ -3,7 +3,9 @@
 (platform/protocols/app/examples/devices.json, updates.json and update-requests.json), from
 beginning to end: the app's requests as it makes them, and a robot of the tests' own that
 connects to the control channel, is told when it is removed or must update, and answers the
-update requests, where the examples say."""
+update requests, where the examples say; and the cloud link's example of a device that must
+update (platform/protocols/cloud/examples/update-required.json), whose hellos the cloud
+refuses until it runs a version that the cloud allows."""
 
 import asyncio
 import json
@@ -228,6 +230,16 @@ def reported(update: dict[str, Any]) -> dict[str, Any]:
     return {name: value for name, value in update.items() if name not in CLOUDS_OWN}
 
 
+async def allow_from(cloud: Cloud, lowest: tuple[str, str, str]) -> None:
+    """Allow nothing below ``lowest`` (kind, model, software), as an operator's ai-cloud
+    lowest sets it."""
+    engine = create_engine(cloud.database, cloud.settings.database, "ai-cloud tests")
+    try:
+        await Updates(engine, link=LINK_VERSION).set_software(*lowest)
+    finally:
+        await engine.dispose()
+
+
 def shown(messages: list[dict[str, Any]], start: int) -> dict[str, Any]:
     """The device as the example's first read of it from ``start`` shows it."""
     return next(
@@ -246,12 +258,7 @@ async def test_the_updates_example_runs_as_it_says(
     )
     linh = await cloud.sign_in("linh@example.com", "Linh")
     home = await cloud.create_home(linh)
-    engine = create_engine(cloud.database, cloud.settings.database, "ai-cloud tests")
-    try:
-        # As an operator's ai-cloud lowest sets it.
-        await Updates(engine, link=LINK_VERSION).set_software(*LOWEST)
-    finally:
-        await engine.dispose()
+    await allow_from(cloud, LOWEST)
     robot_id = str(ROBOT)
     etags: set[str] = set()
     async with served(cloud) as url, AsyncExitStack() as stack:
@@ -369,3 +376,48 @@ async def test_the_update_requests_example_runs_as_it_says(
     # A check every interval may tell it of beta's release once it follows beta, before it
     # reports it.
     assert robot.noticed in ([], ["0.9.0-beta.2"])
+
+
+async def test_the_update_required_example_runs_as_it_says(make_cloud) -> None:
+    """The cloud link's example of a device below the lowest software that the cloud allows
+    (platform/protocols/cloud/examples/update-required.json): the cloud refuses its hellos,
+    and keeps what they report, until it runs a version that the cloud allows; meanwhile the
+    app reads that it must update."""
+    cloud = await make_cloud()
+    example = json.loads(
+        (platform_dir() / "cloud" / "examples" / "update-required.json").read_text(encoding="utf-8")
+    )
+    linh = await cloud.sign_in("linh@example.com", "Linh")
+    home = await cloud.create_home(linh)
+    await allow_from(cloud, LOWEST)
+    robot = Device(ROBOT)
+    await cloud.add_device(linh, home, robot, name="Bi")
+    target = f"/app/v1/homes/{home['id']}/devices/{ROBOT}"
+    steps = [step for step in example["messages"] if "from" in step]
+    async with served(cloud) as url:
+        # Each hello on a connection of its own, as the device says it, and the cloud's
+        # answer to it.
+        for said, answer in zip(steps[::2], steps[1::2], strict=True):
+            assert (said["from"], answer["from"]) == ("device", "cloud")
+            told, expected = said["message"], answer["message"]
+            refused = expected["type"] == "bye"
+            async with linked(url, await token(cloud, robot)) as link:
+                await link.say(told)
+                heard = await link.hear()
+                if refused:
+                    assert heard == expected
+                    assert await link.ended() == 1000
+                else:
+                    # The example's cloud holds conversations, which this one does not yet
+                    # (the protocol's Implemented): its hello says so.
+                    assert heard["conversations"] is False
+                    # The session and the time are the cloud's own.
+                    ours = {name: heard[name] for name in ("session", "time")}
+                    assert heard | {"conversations": True} == expected | ours
+            response = await cloud.http.get(target, headers=bearer(linh))
+            assert response.status_code == 200, response.text
+            read = response.json()
+            # What the hello reported, which the cloud kept, and whether it must update.
+            assert read["software"] == told["device"]["software"]
+            assert reported(read["update"]) == told["update"]
+            assert read["update"]["required"] is refused
