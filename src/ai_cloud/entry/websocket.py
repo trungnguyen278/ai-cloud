@@ -76,12 +76,22 @@ class WebSocketProtocol(WebSocketsSansIOProtocol):
     unfinished, and so logs an error for each once the application returns, "ASGI callable
     returned without completing handshake": anyone could write the log full. A refusal sent
     whole finishes it here, as uvicorn's pull request 3138 does from the refusal's start
-    (merged 2026-10-25, in no release on 2026-11-22)."""
+    (merged 2026-10-25, in no release on 2026-11-22).
+
+    Logs. websockets 17.3 logs, once its logger takes DEBUG, each header of the handshake that
+    came and of its answer, and each frame but the middle of a long one (its server.py and
+    protocol.py, behind ``Protocol.debug``, read as the protocol is made): a device's access
+    token with its ``Authorization``, and what both sides say. uvicorn 0.54 gives it
+    ``uvicorn.error``, which takes the root's level, and whose own lines, errors among them, no
+    level could keep without websockets'. So websockets logs none of them here, whatever the
+    level (SEC-5); its lines at INFO, and uvicorn's, are kept."""
 
     def __init__(
         self, *args: Any, close_timeout: float, link_ping_interval: float, **kwargs: Any
     ) -> None:
         super().__init__(*args, **kwargs)
+        # No header and no frame in the logs (Logs, above).
+        self.conn.debug = False
         self.close_timeout = close_timeout
         self._pings = TokenBucket(PINGS_A_SECOND, math.ceil(PINGS_AT_ONCE * link_ping_interval))
         # What came that is not parsed yet: some of one read of the transport, at most.

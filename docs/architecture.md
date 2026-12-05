@@ -146,7 +146,7 @@ All are defined in ai-platform, which the cloud pins at `platform/`:
 
 ## Observability
 
-- Structured logs, without content. A library whose records below `WARNING` name what no log may is held at `WARNING`: httpx2, which logs each request's whole address at `INFO`, and httpcore2 below it, which logs each step of a request at `DEBUG` with the answer's header fields (`shared/logs.py`).
+- Structured logs, without content. A library whose records below `WARNING` name what no log may is held at `WARNING`: httpx2, which logs each request's whole address at `INFO`, and httpcore2 below it, which logs each step of a request at `DEBUG` with the answer's header fields (`shared/logs.py`). websockets, which logs at `DEBUG` each header of a WebSocket handshake, a device's token among them, and each frame, to uvicorn's error logger, logs none of them (`entry/websocket.py`).
 - Metrics for each turn's latency (from the end of speech to the first sound), and for each provider's errors and cost.
 - Traces across `api`, `agent` and `worker`, with OpenTelemetry.
 - Objectives, set before launch: the share of turns answered within a target latency, and the cloud's availability.
