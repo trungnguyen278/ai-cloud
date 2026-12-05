@@ -9,7 +9,9 @@ file that it cannot read, or does not take, changes nothing, and it reads again 
 check, as a device does (platform/protocols/updates/README.md, Reading the file). It takes a
 file that is JSON that every side can hold, that the protocol's schema passes, and whose
 ``channel`` is the one whose address it read: a file of another channel offers nothing. It
-logs when a channel's reading starts to fail and when it recovers, not each failure.
+logs when a channel's reading starts to fail, each time the reason why changes, and when
+it recovers, not each failure: a failure that repeats the last one logged is the same
+news, as syslog reduces only a message that repeats the last one.
 """
 
 import asyncio
@@ -35,7 +37,8 @@ class ChannelsService:
         self._schema = protocol_schema(PROTOCOL, "from_publisher")
         self._files: dict[str, ChannelFile] = {}
         self._etags: dict[str, str] = {}
-        self._failing: set[str] = set()
+        # The reason last logged of each channel whose reading fails.
+        self._failing: dict[str, str] = {}
 
     async def run(self, stop: asyncio.Event) -> None:
         """Read every channel's file at once, then every ``check``, until ``stop`` is set."""
@@ -54,22 +57,24 @@ class ChannelsService:
             except FileUnreadable as error:
                 self._failed(channel, str(error))
                 continue
-            except Exception:
-                # A failure that no check foresaw. The channel's tag, the one thing of the
-                # cloud's own that a read sends, goes too, in case it is the cause: the next
-                # read asks without it.
+            except Exception as error:
+                # A failure that no check foresaw, named by its type, as the reads name a
+                # failure to connect. The channel's tag, the one thing of the cloud's own
+                # that a read sends, goes too, in case it is the cause: the next read asks
+                # without it.
                 self._etags.pop(channel, None)
-                self._failed(channel, "an unexpected failure", unexpected=True)
+                reason = f"an unexpected failure: {type(error).__name__}"
+                self._failed(channel, reason, unexpected=True)
                 continue
-            if channel in self._failing:
-                self._failing.discard(channel)
+            if self._failing.pop(channel, None) is not None:
                 log.info("a channel's file can be read again", extra={"channel": channel})
 
     def _failed(self, channel: str, reason: str, *, unexpected: bool = False) -> None:
-        """Log that ``channel``'s reading fails, as it starts to: with the exception being
+        """Log that ``channel``'s reading fails for ``reason``, as it starts to and each time
+        the reason changes, not again for the reason last logged: with the exception being
         handled if ``unexpected``."""
-        if channel not in self._failing:
-            self._failing.add(channel)
+        if self._failing.get(channel) != reason:
+            self._failing[channel] = reason
             log.warning(
                 "a channel's file cannot be read: the cloud keeps what it knew",
                 exc_info=unexpected,
