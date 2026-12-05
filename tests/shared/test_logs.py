@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: MIT
+import http.server
 import json
 import logging
 import sys
+import threading
 from collections.abc import Iterator
 from datetime import datetime
+from typing import Any
 
+import httpx2
 import pytest
 
 from ai_cloud.shared.logs import (
@@ -79,15 +83,20 @@ def test_text_puts_the_fields_after_the_message() -> None:
     assert TextFormatter().format(record()).endswith("ai_cloud.test: device d1 connected")
 
 
+# The HTTP client's loggers: httpx2's, and httpcore2's below it.
+CLIENT = ("httpx2", "httpcore2")
+
+
 @pytest.fixture
 def root_logger() -> Iterator[logging.Logger]:
-    """The root logger, put back as it was, and httpx2's level."""
-    root, httpx2 = logging.getLogger(), logging.getLogger("httpx2")
-    handlers, level, quiet = root.handlers[:], root.level, httpx2.level
+    """The root logger, put back as it was, and the HTTP client's levels."""
+    root, quiet = logging.getLogger(), [logging.getLogger(name) for name in CLIENT]
+    handlers, level, levels = root.handlers[:], root.level, [each.level for each in quiet]
     yield root
     root.handlers[:] = handlers
     root.setLevel(level)
-    httpx2.setLevel(quiet)
+    for each, kept in zip(quiet, levels, strict=True):
+        each.setLevel(kept)
 
 
 @pytest.mark.parametrize(("form", "formatter"), [("json", JsonFormatter), ("text", TextFormatter)])
@@ -106,8 +115,52 @@ def test_configure_sets_the_level_and_the_form(
     ("level", "kept"),
     [("DEBUG", logging.WARNING), ("INFO", logging.WARNING), ("ERROR", logging.ERROR)],
 )
-def test_configure_keeps_out_the_addresses_that_httpx2_logs(
-    root_logger: logging.Logger, level: str, kept: int
+@pytest.mark.parametrize("library", CLIENT)
+def test_configure_keeps_out_what_the_http_client_logs(
+    root_logger: logging.Logger, level: str, kept: int, library: str
 ) -> None:
     configure_logging(LoggingSettings(level=level, format="json"))  # type: ignore[arg-type]
-    assert logging.getLogger("httpx2").level == kept
+    assert logging.getLogger(library).level == kept
+
+
+class Redirecting(http.server.BaseHTTPRequestHandler):
+    """A publisher that sends each request on to a signed address."""
+
+    def do_GET(self) -> None:
+        self.send_response(302)
+        self.send_header("Location", "/v1/stable.json?signature=secret")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *_: Any) -> None:
+        pass
+
+
+class Kept(logging.Handler):
+    """The records that reach it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+def test_no_record_of_the_http_client_holds_a_request(root_logger: logging.Logger) -> None:
+    """At DEBUG, the cloud's own records are kept, and none of the HTTP client's: neither the
+    publisher's address nor its answer's Location, which holds a signature."""
+    configure_logging(LoggingSettings(level="DEBUG", format="json"))
+    kept = Kept()
+    root_logger.addHandler(kept)
+    server = http.server.HTTPServer(("127.0.0.1", 0), Redirecting)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        logging.getLogger("ai_cloud.updates").debug("the cloud's own")
+        address = f"http://127.0.0.1:{server.server_port}/v1/stable.json"
+        answer = httpx2.get(address, trust_env=False)  # straight to it, past any proxy
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert answer.status_code == 302
+    assert [record.getMessage() for record in kept.records] == ["the cloud's own"]

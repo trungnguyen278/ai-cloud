@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
-"""The app API's examples of a home's devices and of the update requests
-(platform/protocols/app/examples/devices.json and update-requests.json), from beginning to
-end: the app's requests as it makes them, and a robot of the tests' own that connects to the
-control channel, is told when it is removed, and answers the update requests, where the
-examples say."""
+"""The app API's examples of a home's devices, of their updates and of the update requests
+(platform/protocols/app/examples/devices.json, updates.json and update-requests.json), from
+beginning to end: the app's requests as it makes them, and a robot of the tests' own that
+connects to the control channel, is told when it is removed or must update, and answers the
+update requests, where the examples say."""
 
 import asyncio
 import json
@@ -14,11 +14,14 @@ from typing import Any
 import pytest
 from app_api import Cloud, bearer
 from device import Device
-from link import Link, linked, served, token
+from link import Link, hello, linked, served, token
 from releases import publishing
 
 from ai_cloud.devices.adapters.redis import PRESENCE_PREFIX
+from ai_cloud.devices.api import LINK_VERSION
+from ai_cloud.shared.database import create_engine
 from ai_cloud.shared.protocols import platform_dir
+from ai_cloud.updates.api import Updates
 
 pytestmark = pytest.mark.anyio
 
@@ -26,6 +29,8 @@ pytestmark = pytest.mark.anyio
 ROBOT = uuid.UUID("4a4ce4bd-2853-43d8-98dc-3dc06daec6e5")
 SERVER = "https://cloud.example"
 HOME = "01a1a592-7000-71fb-9722-9e6fccd5bf7b"
+# The lowest of the updates example: nothing below 0.7.0 for a concept-v0 robot.
+LOWEST = ("robot", "concept-v0", "0.7.0")
 
 
 def matches(expected: Any, answered: Any) -> None:
@@ -149,14 +154,15 @@ REQUESTS = {
 
 
 class Updating:
-    """The example's robot, of the cloud link 3.9, which follows its updates: what it runs
-    and reports, and its connection when it has one."""
+    """The example's robot, of the version of the cloud link that the example names, which
+    follows its updates: what it runs and reports, and its connection when it has one."""
 
-    def __init__(self, cloud: Cloud, url: str, stack: AsyncExitStack) -> None:
+    def __init__(self, cloud: Cloud, url: str, stack: AsyncExitStack, protocol: str) -> None:
         self.device = Device(ROBOT)
         self._cloud = cloud
         self._url = url
         self._stack = stack
+        self._protocol = protocol
         self.link: Link | None = None
         self.software = "0.6.3"
         self.update: dict[str, Any] = {
@@ -171,8 +177,19 @@ class Updating:
         access_token = await token(self._cloud, self.device)
         self.link = await self._stack.enter_async_context(linked(self._url, access_token))
         self.seq = 0
+        await self.link.open(**self._hello())
+
+    async def refused(self) -> None:
+        """Say its hello, which the cloud refuses: it must update first."""
+        async with linked(self._url, await token(self._cloud, self.device)) as link:
+            await link.say(hello(**self._hello()))
+            assert await link.hear() == {"type": "bye", "reason": "update_required"}
+            assert await link.ended() == 1000
+
+    def _hello(self) -> dict[str, Any]:
+        """What its hello says that differs from the tests' own."""
         described = {"kind": "robot", "model": "concept-v0", "software": self.software}
-        await self.link.open(protocol="3.9", device=described, update=self.update)
+        return {"protocol": self._protocol, "device": described, "update": self.update}
 
     async def switch_off(self) -> None:
         assert self.link is not None
@@ -206,9 +223,60 @@ class Updating:
         await self.say({"type": "device.changed", "update": update, **fields})
 
 
-def reported(shown: dict[str, Any]) -> dict[str, Any]:
+def reported(update: dict[str, Any]) -> dict[str, Any]:
     """What the robot reports, of the updates that the app reads."""
-    return {name: value for name, value in shown.items() if name not in CLOUDS_OWN}
+    return {name: value for name, value in update.items() if name not in CLOUDS_OWN}
+
+
+def shown(messages: list[dict[str, Any]], start: int) -> dict[str, Any]:
+    """The device as the example's first read of it from ``start`` shows it."""
+    return next(
+        each["message"]
+        for each in messages[start:]
+        if each.get("status") == 200 and "software" in each.get("message", {})
+    )
+
+
+async def test_the_updates_example_runs_as_it_says(
+    make_cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cloud = await publishing(make_cloud, monkeypatch)
+    example = json.loads(
+        (platform_dir() / "app" / "examples" / "updates.json").read_text(encoding="utf-8")
+    )
+    linh = await cloud.sign_in("linh@example.com", "Linh")
+    home = await cloud.create_home(linh)
+    engine = create_engine(cloud.database, cloud.settings.database, "ai-cloud tests")
+    try:
+        # As an operator's ai-cloud lowest sets it.
+        await Updates(engine, link=LINK_VERSION).set_software(*LOWEST)
+    finally:
+        await engine.dispose()
+    robot_id = str(ROBOT)
+    etags: set[str] = set()
+    async with served(cloud) as url, AsyncExitStack() as stack:
+        robot = Updating(cloud, url, stack, example["cloud_link"][robot_id])
+        await cloud.add_device(linh, home, robot.device, name="Bi")
+        messages = example["messages"]
+        for position, message in enumerate(messages):
+            if "request" not in message:
+                continue
+            method, target = message["request"].split(" ", 1)
+            assert method == "GET" and robot_id in target
+            answer = messages[position + 1]
+            expected = dict(answer["message"])
+            # Its latest hello reports what the read shows, and the cloud refuses it until
+            # it runs a version that the cloud allows.
+            robot.software, robot.update = expected["software"], reported(expected["update"])
+            await (robot.connect() if expected["connected"] else robot.refused())
+            response = await cloud.http.get(target.replace(HOME, home["id"]), headers=bearer(linh))
+            assert response.status_code == answer["status"], response.text
+            # The device's etag does not change.
+            answered = response.json()
+            etags.add(answered.pop("etag"))
+            del expected["etag"]
+            matches(expected, answered)
+    assert len(etags) == 1
 
 
 async def test_the_update_requests_example_runs_as_it_says(
@@ -223,7 +291,7 @@ async def test_the_update_requests_example_runs_as_it_says(
     robot_id = str(ROBOT)
     etags: set[str] = set()
     async with served(cloud) as url, AsyncExitStack() as stack:
-        robot = Updating(cloud, url, stack)
+        robot = Updating(cloud, url, stack, example["cloud_link"][robot_id])
         await cloud.add_device(linh, home, robot.device, name="Bi")
         await robot.connect()
         # The cloud tells it of 0.8.0, which stable offers it: it reads stable.json, and
@@ -237,30 +305,34 @@ async def test_the_update_requests_example_runs_as_it_says(
             "version": "0.8.0",
         }
         await robot.report({**robot.update, "available": "0.8.0"})
-        restarts = False
-        messages = iter(example["messages"])
-        for message in messages:
+        # The requests that the robot did not answer in time, which it answers late.
+        unanswered: list[int] = []
+        messages = example["messages"]
+        position = 0
+        while position < len(messages):
+            message = messages[position]
+            position += 1
             if "note" in message:
-                restarts = restarts or "restarts into" in message["note"]
-                if "switched off" in message["note"]:
+                if any(said in message["note"] for said in ("switched off", "restarts into")):
                     await robot.switch_off()
                 continue
             method, target = message["request"].split(" ", 1)
             assert robot_id in target
-            answer = next(messages)
+            answer = messages[position]
+            position += 1
             expected = dict(answer.get("message", {}))
             code = expected.get("type", "").rsplit("/", 1)[-1]
-            if restarts:
-                # Into the version it installed, which it no longer reports as available.
-                await robot.switch_off()
-                robot.software, robot.update = expected["software"], reported(expected["update"])
-                await robot.connect()
-                restarts = False
-            elif robot.link is None and code != "device_not_connected":
+            if robot.link is None and code != "device_not_connected":
+                # It connects again, running what the example's next read of it shows: the
+                # version that it installed meanwhile, which it no longer reports as
+                # available.
+                again = shown(messages, position - 1)
+                robot.software, robot.update = again["software"], reported(again["update"])
                 await robot.connect()
             if method == "GET" and reported(expected["update"]) != robot.update:
-                # What the robot reported meanwhile.
-                await robot.report(reported(expected["update"]))
+                # What the robot reported meanwhile, or its late answer.
+                late = {"reply_to": unanswered.pop()} if unanswered else {}
+                await robot.report(reported(expected["update"]), **late)
             body = message.get("message")
             asking = asyncio.create_task(
                 cloud.http.request(
@@ -278,7 +350,9 @@ async def test_the_update_requests_example_runs_as_it_says(
                 elif answer["status"] == 409:
                     refusal = {"type": "error", "reply_to": heard["seq"], "code": code}
                     await robot.say(refusal | {"message": "the robot refuses"})
-                # Otherwise it does not answer in time.
+                else:
+                    # It does not answer in time.
+                    unanswered.append(heard["seq"])
             response = await asking
             assert response.status_code == answer["status"], (target, response.text)
             if "etag" in expected:
@@ -290,6 +364,8 @@ async def test_the_update_requests_example_runs_as_it_says(
                 answered.pop("etag", None)
                 matches(expected, answered)
     assert len(etags) == 1
+    # Each request that the robot did not answer in time, it answered late.
+    assert not unanswered
     # A check every interval may tell it of beta's release once it follows beta, before it
     # reports it.
     assert robot.noticed in ([], ["0.9.0-beta.2"])
