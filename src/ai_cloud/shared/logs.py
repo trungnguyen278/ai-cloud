@@ -24,10 +24,12 @@ TEXT_FORMAT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
 _RECORD = frozenset(vars(logging.makeLogRecord({}))) | {"message", "asctime"}
 # uvicorn's copy of each of its messages, with colours.
 _NOT_FIELDS = frozenset({"color_message"})
-# Libraries whose records below WARNING hold what no log may: httpx2 logs each request's
-# whole address at INFO (httpx2 2.16, _client.py, "HTTP Request: GET <url>"), a password or
-# a signed address's signature included (SEC-5).
-_QUIET = ("httpx2",)
+# Libraries whose records below WARNING hold what no log may (SEC-5): httpx2 logs each
+# request's whole address at INFO (httpx2 2.16, _client.py, "HTTP Request: GET <url>"), a
+# password or a signed address's signature included; httpcore2, below it, logs each step of
+# a request at DEBUG with what the step took and gave (httpcore2 2.16, _trace.py): the host,
+# and the answer's header fields, a redirect's Location and a Set-Cookie included.
+_QUIET = ("httpx2", "httpcore2")
 
 
 class LoggingSettings(Settings):
