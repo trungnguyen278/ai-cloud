@@ -196,7 +196,10 @@ async def test_a_file_that_the_cloud_does_not_take_changes_nothing(
     assert publisher.asked[-1] == (STABLE, '"1"')
 
 
-async def test_a_channel_s_failures_are_logged_when_they_start_and_end(
+CANNOT = "a channel's file cannot be read: the cloud keeps what it knew"
+
+
+async def test_a_channel_s_failures_are_logged_when_they_start_change_and_end(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     publisher = Publisher()
@@ -207,19 +210,35 @@ async def test_a_channel_s_failures_are_logged_when_they_start_and_end(
     with caplog.at_level(logging.INFO, "ai_cloud.updates"):
         await service.refresh()
         await service.refresh()
+        # Another failure: the publisher answers with another channel's file.
         publisher.failing.clear()
+        publisher.serve(STABLE, example("beta"))
+        await service.refresh()
+        await service.refresh()
+        # The first again, which is news once another came between.
+        publisher.failing.add(STABLE)
+        await service.refresh()
+        publisher.failing.clear()
+        publisher.serve(STABLE, example("stable"))
         await service.refresh()
         await service.refresh()
     said = [
-        (record.levelname, record.getMessage(), record.channel)  # type: ignore[attr-defined]
+        (
+            record.levelname,
+            record.getMessage(),
+            getattr(record, "channel", None),
+            getattr(record, "reason", None),
+        )
         for record in caplog.records
         if record.name.startswith("ai_cloud.updates")
     ]
     assert said == [
-        ("WARNING", "a channel's file cannot be read: the cloud keeps what it knew", "stable"),
-        ("INFO", "a channel's file was read", "beta"),
-        ("INFO", "a channel's file was read", "stable"),
-        ("INFO", "a channel's file can be read again", "stable"),
+        ("WARNING", CANNOT, "stable", "the read failed: ConnectError"),
+        ("INFO", "a channel's file was read", "beta", None),
+        ("WARNING", CANNOT, "stable", "the file is of another channel"),
+        ("WARNING", CANNOT, "stable", "the read failed: ConnectError"),
+        ("INFO", "a channel's file was read", "stable", None),
+        ("INFO", "a channel's file can be read again", "stable", None),
     ]
     # The other channel's file was read all along.
     assert service.announced("beta", "robot", "concept-v0", "0.8.0", None) == "0.9.0-beta.2"
@@ -289,6 +308,39 @@ async def test_a_failure_that_no_check_foresaw_stops_no_other_channel(
     assert failed.exc_info[0] is RuntimeError
     assert recovered.getMessage() == "a channel's file can be read again"
     assert service.announced("stable", "robot", "concept-v0", "0.6.3", None) == "0.8.0"
+
+
+async def test_failures_that_no_check_foresaw_are_told_apart_by_their_type(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class Raising(Publisher):
+        """Raises ``raising`` at the addresses in ``failing``, as no check foresaw."""
+
+        raising: type[Exception] = RuntimeError
+
+        async def read(self, address: str, etag: str | None) -> Fetched | None:
+            if address not in self.failing:
+                return await super().read(address, etag)
+            raise self.raising("a bug")
+
+    publisher = Raising()
+    publisher.serve(STABLE, example("stable"))
+    publisher.failing.add(STABLE)
+    service = channels(publisher, stable=STABLE)
+    with caplog.at_level(logging.INFO, "ai_cloud.updates"):
+        for raising in (RuntimeError, RuntimeError, LookupError, LookupError, RuntimeError):
+            publisher.raising = raising
+            await service.refresh()
+    logged = [
+        (record.reason, record.exc_info and record.exc_info[0])  # type: ignore[attr-defined]
+        for record in caplog.records
+        if record.name.startswith("ai_cloud.updates")
+    ]
+    assert logged == [
+        ("an unexpected failure: RuntimeError", RuntimeError),
+        ("an unexpected failure: LookupError", LookupError),
+        ("an unexpected failure: RuntimeError", RuntimeError),
+    ]
 
 
 # The configuration.
