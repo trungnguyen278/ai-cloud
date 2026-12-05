@@ -166,6 +166,40 @@ async def test_a_removed_device_is_refused_and_its_old_tokens_with_it(cloud) -> 
             await link.open()
 
 
+# The loggers of the test's own clients, which log at DEBUG what the cloud's may not.
+TEST_CLIENTS = ("websockets.client", "httpx2", "httpcore2")
+
+
+async def test_no_record_holds_a_token_or_what_a_device_says(
+    cloud, caplog: pytest.LogCaptureFixture
+) -> None:
+    """At DEBUG, as an operator would log to see why devices drop, no record holds a device's
+    access token, which websockets logs with each header of a handshake, nor what the device
+    says, which it logs with each frame, nor the app's token (SEC-5). The test's own device, a
+    websockets client, logs them, and its records are left out, with its HTTP client's."""
+    assert logging.getLogger("uvicorn.error").isEnabledFor(logging.DEBUG)
+    tokens, home, device = await registered(cloud)
+    access = await token(cloud, device)
+    async with running(cloud) as server:
+        async with linked(url(server), access) as link:
+            await link.open()
+            await link.say({"type": "bye", "reason": "stopping"})
+            assert await link.ended() == 1000
+        shown_at = f"http://127.0.0.1:{port(server)}/app/v1/homes/{home['id']}/devices/{device.id}"
+        async with httpx2.AsyncClient(trust_env=False) as app:
+            assert (await app.get(shown_at, headers=bearer(tokens))).status_code == 200
+    # The start of the device's hello, as a frame's line shows it.
+    said = json.dumps(hello())[:24]
+    tests, clouds = [], []
+    for each in caplog.records:
+        (tests if each.name.startswith(TEST_CLIENTS) else clouds).append(each.getMessage())
+    # The test's device logs its token and its hello as websockets would in the cloud.
+    for held in (access, said):
+        assert [line for line in tests if held in line]
+    for held in (access, tokens["access_token"], said):
+        assert not [line for line in clouds if held in line]
+
+
 # The hellos.
 
 
