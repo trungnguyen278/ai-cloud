@@ -197,7 +197,9 @@ devices_per_home = 300
 # the control channel, which may then last longer.
 access_lifetime = 600
 # Seconds the cloud waits for a device's answer to an update request that it relays, past
-# which the app gets 504 and reads the device again: the app API's starting point.
+# which the app gets 504 and reads the device again: 10 s, the most that the app API's limit
+# allows (platform/protocols/app/README.md, Limits), since the app follows a request for at
+# least that long. A deployment may wait less, never more: the cloud does not start past it.
 device_answer_timeout = 10
 
 [devices.challenge_rate]

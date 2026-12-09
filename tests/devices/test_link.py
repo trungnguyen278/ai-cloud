@@ -1701,6 +1701,26 @@ async def test_each_reply_reaches_the_app_as_the_app_api_names_it(
             problem(response, status, code)
 
 
+async def test_a_device_that_leaves_its_home_before_it_is_read_back_is_not_found(
+    cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Once the cloud has sent a request, it answers with the device's answer or a 5xx, but
+    for 404 when the device left the home before the cloud read it back, never
+    device_not_connected (the app API 1.13, Updating a device)."""
+    tokens, home, device = await registered(cloud)
+    path = f"/app/v1/homes/{home['id']}/devices/{device.id}"
+
+    async def answered_then_removed(*_: Any) -> Reply:
+        assert (await cloud.http.delete(path, headers=bearer(tokens))).status_code == 204
+        return Reply.CHANGED
+
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(protocol="3.9", device=ROBOT, update=FOLLOWS)
+        monkeypatch.setattr(Links, "ask", answered_then_removed)
+        response = await asked(cloud, tokens, path, "installUpdate", {"version": "0.8.0"})
+        problem(response, 404)
+
+
 async def test_update_requests_and_their_answers_cross_redis(cloud) -> None:
     client = redis.asyncio.Redis.from_url(cloud.redis_url)
     here, there = RedisRelay(client, uuid.uuid7()), RedisRelay(client, uuid.uuid7())

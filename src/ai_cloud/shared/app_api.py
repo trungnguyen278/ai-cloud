@@ -57,8 +57,8 @@ __all__ = [
 PROTOCOL = "app"
 API = "/app/v1"
 PROBLEMS = f"{API}/problems/"
-# The cloud's address: "A request's body holds up to 64 KiB, 65,536 bytes as sent", at every
-# endpoint, and a larger one gets 413.
+# Limits: "A request's body", "64 KiB, 65,536 bytes as sent", the largest that the cloud reads
+# at every endpoint; a larger one gets 413 (The cloud's address).
 MAX_BODY = 64 * 1024
 PAGE_SIZE_DEFAULT = 20  # Sessions
 PAGE_SIZE_MAX = 50
