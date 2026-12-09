@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 """The devices' table of the configuration: what the cloud answers stays within what the app
-API's schema allows."""
+API's schema allows, and how long it waits for a device within the app API's limit."""
 
+import math
 from typing import Any
 
 import pytest
@@ -19,6 +20,9 @@ from ai_cloud.shared.config import ConfigError
         ({"challenge_lifetime": 0}, "devices.challenge_lifetime"),
         ({"challenge_lifetime": 3601}, "devices.challenge_lifetime"),
         ({"devices_per_home": 0}, "devices.devices_per_home"),
+        ({"device_answer_timeout": 0}, "devices.device_answer_timeout"),
+        # Past the app API's limit, 10 s at most (its README, Limits), by the least a float can.
+        ({"device_answer_timeout": math.nextafter(10, math.inf)}, "devices.device_answer_timeout"),
         ({"link": {"resume_window": 0}}, "devices.link.resume_window"),
         ({"link": {"replay": 0}}, "devices.link.replay"),
         ({"link": {"takeover_timeout": 0}}, "devices.link.takeover_timeout"),
@@ -36,6 +40,12 @@ def test_the_devices_settings_are_checked(
 def test_the_longest_address_will_do(make_settings: Any) -> None:
     server = "https://" + "a" * 2040
     assert make_settings(devices={"server": server}).devices.server == server
+
+
+def test_the_cloud_may_wait_for_a_device_as_long_as_the_app_api_allows(make_settings: Any) -> None:
+    """The app API's limit on device_answer_timeout, 10 s, which the app follows a request
+    for at least (its README, Limits), will do."""
+    assert make_settings(devices={"device_answer_timeout": 10}).devices.device_answer_timeout == 10
 
 
 def test_how_long_a_session_is_kept_is_set_for_each_deployment() -> None:
