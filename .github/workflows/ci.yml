@@ -16,6 +16,10 @@ jobs:
   test:
     name: Lint and test
     runs-on: ubuntu-latest
+    # A hung step fails here, not at GitHub's 6-hour default. The slowest of the 35 passing jobs
+    # of the 40 latest runs (2026-11-21 to 2026-12-09) took 5.3 min; 20 min is twice that,
+    # rounded up to ten. A change that makes the job slower measures it again.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
         with:
