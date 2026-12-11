@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""The control channel's session, as the cloud link 3.10 has it, without I/O
+"""The control channel's session, as the cloud link 3.11 has it, without I/O
 (platform/protocols/cloud/README.md: The control channel, Staying connected, Resuming a
 session, Messages, The session, Errors, Updates, Update notices, Update requests, Update
 required).
@@ -35,7 +35,7 @@ from ai_cloud.shared.protocols import Schema, Unreadable, read_json
 
 # Fixed by the cloud link (platform/protocols/cloud/README.md).
 PROTOCOL = "cloud"  # its schema, platform/protocols/cloud/schema.json
-MAJOR, MINOR = 3, 10  # the version the cloud speaks
+MAJOR, MINOR = 3, 11  # the version the cloud speaks
 # Update required: the handshake of a major that the cloud no longer speaks gets 410 Gone.
 GONE = "This version of the cloud link is no longer spoken: update the device."
 
@@ -57,6 +57,9 @@ LARGEST_SEQ = 2**53 - 1  # $defs/seq: what a JSON number holds exactly
 # Staying connected, since 3.10: the cloud closes a connection "from which nothing has come for
 # three intervals", one and a half times the two within which the device sees a loss, so that
 # the device sees it first, as MQTT 5's server waits one and a half Keep Alives (§3.1.2.10).
+# Since 3.11, they are "timed from when it reads the device's `hello`", and "it waits its
+# `hello_timeout` longer for the first message after that `hello`, since the device pings only
+# once it reads the cloud's, which may take that long to reach it".
 SILENT_PINGS = 3
 # And one to which nothing could be sent for as long. A device whose pongs stop coming sees
 # that loss too, within two intervals of its first ping that gets none, while the cloud's wait

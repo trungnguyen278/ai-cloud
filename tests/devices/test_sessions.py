@@ -1945,7 +1945,9 @@ class Unclosed(Channel):
 async def test_a_silent_session_is_given_up_at_once_and_kept_to_resume() -> None:
     """Its connection is closed without a close, and without waiting (Staying connected)."""
     store, records = Store(), Records()
-    replica = links(store, records=records, ping_interval=0.05, close_timeout=30)
+    replica = links(
+        store, records=records, ping_interval=0.05, hello_timeout=0.05, close_timeout=30
+    )
     opening = held(store)
     channel = Unclosed()
     serving = await started(replica, opening, channel)
@@ -1954,6 +1956,38 @@ async def test_a_silent_session_is_given_up_at_once_and_kept_to_resume() -> None
     assert channel.closed is None
     assert replica._held() == []
     assert records.held[opening.device_id].owner is None
+
+
+async def test_the_first_message_after_the_hellos_may_come_hello_timeout_later() -> None:
+    """The device pings once it reads the cloud's hello, which may take hello_timeout to
+    reach it: the cloud waits that much longer for its first message (Staying connected,
+    since 3.11)."""
+    store = Store()
+    replica = links(store, ping_interval=0.2, hello_timeout=0.2)
+    serving = await started(replica, held(store), Channel())
+    loop = asyncio.get_running_loop()
+    started_at = loop.time()
+    async with asyncio.timeout(5):
+        await serving
+    # Three intervals and hello_timeout, from about when the cloud's hello left: neither three
+    # intervals alone nor four.
+    assert 0.8 - 0.05 <= loop.time() - started_at < 1
+
+
+async def test_after_its_first_message_three_intervals_of_silence_give_a_session_up() -> None:
+    """Without the first message's hello_timeout (Staying connected, since 3.11)."""
+    store = Store()
+    replica = links(store, ping_interval=0.2, hello_timeout=0.4)
+    channel = Channel()
+    serving = await started(replica, held(store), channel)
+    channel.say({"type": "ping", "received": 0})
+    assert (await channel.hear())["type"] == "pong"
+    loop = asyncio.get_running_loop()
+    started_at = loop.time()
+    async with asyncio.timeout(5):
+        await serving
+    # Three intervals, from about when the ping was read: not four.
+    assert 0.6 - 0.05 <= loop.time() - started_at < 0.8
 
 
 async def test_a_dropped_message_counts_as_handled() -> None:

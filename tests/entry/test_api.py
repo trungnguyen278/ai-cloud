@@ -84,7 +84,8 @@ def test_run_serves_as_the_settings_say(
     assert config.access_log is True
     assert config.forwarded_allow_ips == ["10.0.0.0/8"]
     assert config.log_config is None
-    # A control channel's message has 1 MiB at most, and the cloud link pings on its own.
+    # A control channel's message has 1 MiB at most, and the cloud link pings on its own: the
+    # cloud sends no Ping of WebSocket's (Frames, since 3.11).
     assert config.ws_max_size == 1 << 20
     assert config.ws_ping_interval is None
     # A connection that never closes holds the stop no longer than the configuration says.

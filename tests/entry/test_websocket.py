@@ -23,10 +23,10 @@ pytestmark = pytest.mark.anyio
 TIMEOUT = 0.01
 # Long enough for a cut that should not come, at Windows' timer resolution of some 16 ms.
 PAST = 10 * TIMEOUT
-# The link's ping interval, and the Pings that it lets through at once: twice as many,
-# rounded up.
+# The link's ping interval, and the Pings that it lets through at once: "9 at an interval
+# of 3.75 s" (Frames, since 3.11).
 PING_INTERVAL = 3.75
-ALLOWANCE = 8
+ALLOWANCE = 9
 # The smallest fragment that is not its message's last.
 KIB = b"a" * SMALLEST_FRAGMENT
 
@@ -101,7 +101,9 @@ async def nothing(scope: object, receive: object, send: object) -> None:
     pass
 
 
-def connected(transport: Transport, app: Any = nothing) -> WebSocketProtocol:
+def connected(
+    transport: Transport, app: Any = nothing, ping_interval: float = PING_INTERVAL
+) -> WebSocketProtocol:
     # The process's logging stays as it is.
     config = Config(app=app, ws_ping_interval=None, log_config=None)
     config.load()
@@ -110,14 +112,16 @@ def connected(transport: Transport, app: Any = nothing) -> WebSocketProtocol:
         server_state=ServerState(),
         app_state={},
         close_timeout=TIMEOUT,
-        link_ping_interval=PING_INTERVAL,
+        link_ping_interval=ping_interval,
     )
     protocol.connection_made(transport)  # type: ignore[arg-type]
     return protocol
 
 
-async def opened(transport: Transport, app: Application) -> WebSocketProtocol:
-    protocol = connected(transport, app)
+async def opened(
+    transport: Transport, app: Application, ping_interval: float = PING_INTERVAL
+) -> WebSocketProtocol:
+    protocol = connected(transport, app, ping_interval)
     protocol.data_received(HANDSHAKE)
     async with asyncio.timeout(5):
         while b"101" not in transport.written:
@@ -177,7 +181,7 @@ def server_errors(caplog: pytest.LogCaptureFixture) -> Iterator[Callable[[], lis
         pytest.param(frame(Opcode.PONG) * ALLOWANCE, frame(Opcode.PONG), id="pongs"),
         pytest.param(frame(Opcode.PING) * ALLOWANCE, frame(Opcode.PING), id="pings"),
         pytest.param(
-            (frame(Opcode.PING) + frame(Opcode.PONG)) * (ALLOWANCE // 2),
+            b"".join(frame(Opcode.PONG if n % 2 else Opcode.PING) for n in range(ALLOWANCE)),
             frame(Opcode.PONG),
             id="together",
         ),
@@ -210,6 +214,26 @@ async def test_the_pings_rate_comes_back(monkeypatch: pytest.MonkeyPatch) -> Non
     protocol.data_received(frame(Opcode.PONG))
     assert not transport.closed
     protocol.data_received(frame(Opcode.PONG))
+    assert transport.closed == 1
+
+
+@pytest.mark.parametrize(
+    ("ping_interval", "allowance"),
+    # Two intervals of them, each rounded up to a whole second, and one more: "41 at the
+    # starting point, the bound itself included, 9 at an interval of 3.75 s, and 3 at 0.2 s"
+    # (Frames, since 3.11). At 3.25 s and 0.5 s, the two intervals rounded up together would
+    # let one too few through, and at whole seconds, rounding up would change nothing.
+    [(20, 41), (3.75, 9), (3.25, 9), (1, 3), (0.5, 3), (0.2, 3)],
+)
+async def test_the_pings_allowance_follows_the_ping_interval(
+    monkeypatch: pytest.MonkeyPatch, ping_interval: float, allowance: int
+) -> None:
+    frozen(monkeypatch)
+    transport, app = Transport(), Application()
+    protocol = await opened(transport, app, ping_interval)
+    protocol.data_received(frame(Opcode.PING) * allowance)
+    assert not transport.closed
+    protocol.data_received(frame(Opcode.PING))
     assert transport.closed == 1
 
 

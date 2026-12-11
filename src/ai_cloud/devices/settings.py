@@ -28,8 +28,9 @@ class LinkSettings(Settings):
     # (hello_timeout).
     hello_timeout: Annotated[float, Field(gt=0)]
     # Seconds between a device's pings, which the cloud's hello gives (ping_interval). The
-    # cloud closes a connection from which nothing has come for three of them, or to which
-    # nothing could be sent for as long.
+    # cloud closes a connection from which nothing has come for three of them, timed from the
+    # hellos, with hello_timeout more for the first message after them, or to which nothing
+    # could be sent for as long.
     ping_interval: Annotated[float, Field(gt=0, le=_PING_INTERVAL_MAX)]
     # What the cloud takes from a device (SEC-15): messages a second, in bursts of up to
     # burst; up to backlog more wait their turn, and past them the cloud drops what comes.

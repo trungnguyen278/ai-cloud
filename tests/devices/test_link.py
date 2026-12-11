@@ -445,15 +445,19 @@ async def test_a_frame_the_cloud_cannot_answer_ends_the_session(cloud, frame: An
 
 
 async def test_a_silent_connection_is_given_up(make_cloud) -> None:
-    """After three intervals, without a Close frame (Staying connected, since 3.10)."""
-    cloud = await make_cloud(devices={"link": {"ping_interval": 0.2}})
+    """After three intervals, and hello_timeout more for the first message after the hellos,
+    without a Close frame (Staying connected, since 3.10 and 3.11)."""
+    cloud = await make_cloud(
+        devices={"link": {"ping_interval": 0.2, "hello_timeout": 0.4, "takeover_timeout": 0.2}}
+    )
     tokens, home, device = await registered(cloud)
     async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
         await link.open()
         started = time.monotonic()
         assert await link.ended() is None
-        # Three intervals, at least: not two.
-        assert time.monotonic() - started >= 0.55
+        # Three intervals and hello_timeout, from about when the cloud's hello left: neither
+        # three intervals alone nor four, and no Close frame waited for.
+        assert 1 - 0.05 <= time.monotonic() - started < 1 + 0.2
     await until(lambda: _disconnected(cloud, tokens, home, device))
 
 
@@ -1037,8 +1041,9 @@ async def test_a_connection_that_fails_to_open_is_answered_as_the_api_answers(
 async def test_frames_that_break_the_link_s_rules_close_the_connection(
     make_cloud, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
-    """Pings and unsolicited Pongs past twice the ping interval of them, and a fragment under
-    1 KiB that is not its message's last (Messages, Frames, since 3.4)."""
+    """Pings and unsolicited Pongs past two ping intervals of them, each rounded up to a whole
+    second, and one more (since 3.11), and a fragment under 1 KiB that is not its message's
+    last (Messages, Frames, since 3.4)."""
     caplog.set_level(logging.INFO)
     # The allowance comes back no faster than the test runs.
     monkeypatch.setattr(websocket, "PINGS_A_SECOND", 1e-3)
@@ -1049,7 +1054,8 @@ async def test_frames_that_break_the_link_s_rules_close_the_connection(
         match kind:
             case "pings" | "pongs":
                 send = link.ws.ping if kind == "pings" else link.ws.pong
-                for _ in range(4):
+                # 2 x 2 + 1 at an interval of 2 s.
+                for _ in range(5):
                     await send()
                 await link.say({"type": "ping", "received": 0})
                 assert (await link.hear())["type"] == "pong"

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 """The devices' control channels: each connection's session, from the device's hello to its
-end, and what a replica of the api does for the sessions it holds (the cloud link 3.10,
+end, and what a replica of the api does for the sessions it holds (the cloud link 3.11,
 platform/protocols/cloud/README.md; docs/decisions/0011-control-channels.md,
 docs/decisions/0013-resuming-sessions.md, docs/decisions/0014-updates.md and
 docs/decisions/0015-update-notices-and-requests.md).
@@ -1054,12 +1054,19 @@ class Session:
 
     async def _read(self) -> str:
         silence = link.SILENT_PINGS * self._settings.ping_interval
+        # The clock starts as the session is carried, once the device's hello is read and the
+        # cloud's own is on its way, and the device's first message after the hellos may come
+        # hello_timeout later (Staying connected, since 3.11). The time between the two hellos
+        # is the cloud's own work, such as a takeover's hand-over: counted, it would shorten
+        # the lead that the device has to see a loss first.
+        wait = self._settings.hello_timeout + silence
         while True:
             try:
-                async with asyncio.timeout(silence):
+                async with asyncio.timeout(wait):
                     frame = await self._channel.receive()
             except TimeoutError:
                 return SILENT
+            wait = silence
             if isinstance(frame, Closed):
                 return _closed(frame)
             await self._budget.take(frame)

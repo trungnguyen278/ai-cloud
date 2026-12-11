@@ -17,10 +17,21 @@ from ai_cloud.shared.rates import TokenBucket
 # The cloud link's Frames (Messages, since 3.4): "A side sends a message in one frame, or in
 # fragments of at least 1 KiB of payload each but the last, which may hold less, or nothing."
 SMALLEST_FRAGMENT = 1024
-# And its WebSocket Pings: "A side sends Pings and unsolicited Pongs together at most once a
-# second", and "lets twice `ping_interval` of them through at once".
+# And its WebSocket Pings: "The cloud counts a device's Pings and unsolicited Pongs at one a
+# second, and lets through at once at least two `ping_interval`s of them, each rounded up to
+# a whole second, and one more" (since 3.11): those that a stall holds back, for at most two
+# intervals of the device's running, which a freeze can part, and the next, on time after
+# them.
 PINGS_A_SECOND = 1
-PINGS_AT_ONCE = 2  # times ping_interval, in seconds
+HELD_INTERVALS = 2
+
+
+def pings_at_once(ping_interval: float) -> int:
+    """The Pings and unsolicited Pongs that a device may send at once, at ``ping_interval``:
+    41 at the link's starting point of 20 s, 9 at 3.75 s, and 3 at 0.2 s."""
+    return HELD_INTERVALS * math.ceil(ping_interval) + 1
+
+
 # Bytes that websockets' parser takes at once, after which the protocol looks again at whether
 # a message waits for the application, or the connection closes. A piece holds at most 170 of
 # the smallest frames, of 6 bytes (RFC 6455, 5.2), whose events uvicorn handles together; 1 MiB
@@ -37,14 +48,17 @@ class WebSocketProtocol(WebSocketsSansIOProtocol):
     application sees, nor counts, and uvicorn 0.54 handles each as it comes. The cloud link
     bounds them (Messages, Frames, since 3.4), and past its bounds the connection closes with
     1008, "policy violation" (RFC 6455, 7.4.1): on a fragment under 1 KiB that is not its
-    message's last, and on Pings and unsolicited Pongs past one a second, twice the link's
-    ``ping_interval`` of them at once. So Envoy closes an HTTP/2 connection flooded with
-    frames of its own, empty ones and Pings among them (its Http2ProtocolOptions, read
-    2026-11-22), the floods of CVE-2019-9512 and CVE-2019-9518 (Netflix's advisory 2019-002).
-    Fragments of 1 KiB or more are a message as it comes, which the session paces as it reads
-    them. What came is parsed a piece at a time, and no further than the application has
-    taken: uvicorn stops reading once a message waits for it, but would parse the rest of
-    what it has read already.
+    message's last, and on Pings and unsolicited Pongs past one a second, with two of the
+    link's ``ping_interval``, each rounded up to a whole second, and one more of them at once
+    (since 3.11). So Envoy closes an HTTP/2 connection flooded with frames of its own, empty
+    ones and Pings among them (its Http2ProtocolOptions, read 2026-11-22), the floods of
+    CVE-2019-9512 and CVE-2019-9518 (Netflix's advisory 2019-002). The cloud sends neither
+    Pings nor unsolicited Pongs (since 3.11), as an MQTT server only answers its client's
+    PINGREQ (MQTT 5.0, 3.12 and 3.13): uvicorn's own Pings are off. Fragments of 1 KiB or
+    more are a message as it comes, which the session paces as it reads them. What came is
+    parsed a piece at a time, and no further than the application has taken: uvicorn stops
+    reading once a message waits for it, but would parse the rest of what it has read
+    already.
 
     Pongs. websockets answers each Ping with a Pong, which uvicorn writes even while the
     transport takes no more: a peer that pings and reads nothing would grow the buffer for
@@ -93,7 +107,7 @@ class WebSocketProtocol(WebSocketsSansIOProtocol):
         # No header and no frame in the logs (Logs, above).
         self.conn.debug = False
         self.close_timeout = close_timeout
-        self._pings = TokenBucket(PINGS_A_SECOND, math.ceil(PINGS_AT_ONCE * link_ping_interval))
+        self._pings = TokenBucket(PINGS_A_SECOND, pings_at_once(link_ping_interval))
         # What came that is not parsed yet: some of one read of the transport, at most.
         self._unread = bytearray()
         # Whether the peer broke the link's rules for frames, and the connection closes.
