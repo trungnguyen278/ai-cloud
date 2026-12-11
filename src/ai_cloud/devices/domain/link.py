@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""The control channel's session, as the cloud link 3.9 has it, without I/O
+"""The control channel's session, as the cloud link 3.10 has it, without I/O
 (platform/protocols/cloud/README.md: The control channel, Staying connected, Resuming a
 session, Messages, The session, Errors, Updates, Update notices, Update requests, Update
 required).
@@ -23,6 +23,7 @@ how its updates go all the same (Update required; docs/decisions/0014-updates.md
 import hashlib
 import json
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum, IntEnum, StrEnum
@@ -34,7 +35,7 @@ from ai_cloud.shared.protocols import Schema, Unreadable, read_json
 
 # Fixed by the cloud link (platform/protocols/cloud/README.md).
 PROTOCOL = "cloud"  # its schema, platform/protocols/cloud/schema.json
-MAJOR, MINOR = 3, 9  # the version the cloud speaks
+MAJOR, MINOR = 3, 10  # the version the cloud speaks
 # Update required: the handshake of a major that the cloud no longer speaks gets 410 Gone.
 GONE = "This version of the cloud link is no longer spoken: update the device."
 
@@ -53,7 +54,15 @@ CHANNELS_MINOR = 9
 MAX_MESSAGE = 1 << 20  # Messages, Sizes: "A message holds up to 1 MiB of UTF-8"
 UNNUMBERED = frozenset({"hello", "ping", "pong", "reconnect", "bye"})  # Resuming, Numbers
 LARGEST_SEQ = 2**53 - 1  # $defs/seq: what a JSON number holds exactly
-SILENT_PINGS = 2  # Staying connected: closed after "nothing has come for two intervals"
+# Staying connected, since 3.10: the cloud closes a connection "from which nothing has come for
+# three intervals", one and a half times the two within which the device sees a loss, so that
+# the device sees it first, as MQTT 5's server waits one and a half Keep Alives (§3.1.2.10).
+SILENT_PINGS = 3
+# And one to which nothing could be sent for as long. A device whose pongs stop coming sees
+# that loss too, within two intervals of its first ping that gets none, while the cloud's wait
+# starts once a send cannot leave, no sooner than the device stopped taking: a wait of two
+# would tie with the device, as silence did before 3.10.
+STALLED_PINGS = SILENT_PINGS
 MAX_ERROR = 1024  # $defs/error, message
 MAX_BYE = 256  # $defs/bye, message: $defs/short_text
 # The versions that a session's notices named, which it keeps to send each once: as many as a
@@ -109,8 +118,6 @@ class Close(IntEnum):
 
     # After a bye, from either side.
     NORMAL = 1000
-    # Nothing came for two ping intervals: the device seems gone, and resumes if it is not.
-    GOING_AWAY = 1001
     # A frame that breaks WebSocket's own rules: "protocol error". The server closes with it
     # (RFC 6455, 5.1 to 5.5 and 7.4.1), and either side may; both then end the session
     # (Messages, Validation, since 3.6).
@@ -290,6 +297,22 @@ class Handing(Enum):
 def encode(message: dict[str, Any]) -> str:
     """``message`` as one text frame's JSON."""
     return json.dumps(message, separators=(",", ":"), allow_nan=False)
+
+
+def numbered(message: dict[str, Any], seq: int) -> str:
+    """``message`` of the cloud's as it sends it, numbered ``seq``: its type first, so that
+    what is kept of it tells its type from its beginning (``ended``)."""
+    return encode({"type": message["type"], "seq": seq, **message})
+
+
+_ENDING = encode({"type": "conversation.end"})[:-1]  # how a numbered conversation.end begins
+
+
+def ended(kept: Iterable[str]) -> set[UUID]:
+    """The conversations that the cloud's ``kept`` messages, as ``numbered`` wrote them, end.
+    Only a conversation.end is read whole: its beginning tells it, so that a resume does not
+    parse every large message it sends again."""
+    return {UUID(json.loads(text)["conversation"]) for text in kept if text.startswith(_ENDING)}
 
 
 def read_message(frame: str | bytes) -> Message | Unanswerable:

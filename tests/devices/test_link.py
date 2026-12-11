@@ -444,15 +444,16 @@ async def test_a_frame_the_cloud_cannot_answer_ends_the_session(cloud, frame: An
         assert await link.ended() == 1000
 
 
-async def test_a_silent_connection_is_closed(make_cloud) -> None:
+async def test_a_silent_connection_is_given_up(make_cloud) -> None:
+    """After three intervals, without a Close frame (Staying connected, since 3.10)."""
     cloud = await make_cloud(devices={"link": {"ping_interval": 0.2}})
     tokens, home, device = await registered(cloud)
     async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
         await link.open()
         started = time.monotonic()
-        assert await link.ended() == 1001
-        # Two intervals, at least.
-        assert time.monotonic() - started >= 0.35
+        assert await link.ended() is None
+        # Three intervals, at least: not two.
+        assert time.monotonic() - started >= 0.55
     await until(lambda: _disconnected(cloud, tokens, home, device))
 
 
@@ -1117,6 +1118,7 @@ async def test_a_frame_past_websockets_own_rules_closes_the_connection(
         (1007, "invalid_text"),
         (1008, "flooded"),
         (1009, "too_big"),
+        (1000, "closed"),
         (1001, "closed"),
     ],
 )

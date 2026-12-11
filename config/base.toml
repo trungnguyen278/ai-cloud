@@ -230,7 +230,7 @@ period = 60
 # Seconds the cloud waits for a device's hello: the cloud link's starting point.
 hello_timeout = 5
 # Seconds between a device's pings, which the cloud's hello gives: the cloud link's starting
-# point. The cloud closes a connection from which nothing has come for two of them, or to
+# point. The cloud closes a connection from which nothing has come for three of them, or to
 # which nothing could be sent for as long. A connection may send twice as many of
 # WebSocket's Pings at once, and one a second (the cloud link's Frames, since 3.4). It stays
 # well under the idle timeout of the Cloudflare edge in front of the cloud, about 100 s and

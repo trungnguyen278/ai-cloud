@@ -1,6 +1,6 @@
 # 0013 — Resuming a session: one record a device in Redis, written only by the connection that holds it
 
-- **Status:** Accepted, 2026-11-27: the owner left the choice to the coordinator.
+- **Status:** Accepted, 2026-11-27: the owner left the choice to the coordinator. Amended by the cloud link 3.10 (dev log, 2026-12-11): the cloud closes after three intervals of silence, not two, so that the device resumes first; decision 9's `lost` is not sent when the cloud's own `conversation.end` of that conversation is among what it sends again; and decision 11's last messages and close are not sent after silence or a stall, whose connection is given up without them.
 - **Date:** 2026-11-24, revised 2026-11-27 after the review of ai-cloud#37
 
 ## Context
