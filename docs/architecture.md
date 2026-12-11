@@ -245,3 +245,4 @@ Luni Cloud was the preview. What it taught, and what changes:
 | [0013](decisions/0013-resuming-sessions.md) | Resuming a session: one record a device in Redis, written only by the connection that holds it |
 | [0014](decisions/0014-updates.md) | Updates: the lowests in PostgreSQL, which an operator's command changes; the device's report kept with the device |
 | [0015](decisions/0015-update-notices-and-requests.md) | Update notices and requests: the channels' files read by each replica, and the owner's requests relayed over Redis to the session's replica |
+| [0016](decisions/0016-turns-and-channels.md) | Turns and channels: the voice module ends a turn with Smart Turn, and every channel reaches the conversation as text events (proposed) |
