@@ -236,7 +236,8 @@ def server_config(app: FastAPI, settings: CloudSettings, **changes: Any) -> uvic
             # offers none; Node's ws declines it by default (its README, read 2026-11-21).
             "ws_per_message_deflate": False,
             # The cloud link pings with messages of its own (Staying connected), which a proxy
-            # in between cannot answer for the device, as it may WebSocket's.
+            # in between cannot answer for the device, as it may WebSocket's, and the cloud
+            # sends no Ping of WebSocket's (Frames, since 3.11).
             "ws_ping_interval": None,
             # uvicorn's own protocol, but for the frames below the application that a
             # connection may send, whose Pings the link's ping_interval sets (Frames,
