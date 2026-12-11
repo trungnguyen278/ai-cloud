@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 """The devices' control channels: each connection's session, from the device's hello to its
-end, and what a replica of the api does for the sessions it holds (the cloud link 3.9,
+end, and what a replica of the api does for the sessions it holds (the cloud link 3.10,
 platform/protocols/cloud/README.md; docs/decisions/0011-control-channels.md,
 docs/decisions/0013-resuming-sessions.md, docs/decisions/0014-updates.md and
 docs/decisions/0015-update-notices-and-requests.md).
@@ -99,8 +99,8 @@ RECONNECT = "reconnect"  # the cloud went away, and asked the device to connect 
 CLOSED = "closed"  # the connection was lost, or the device closed it
 TOO_BIG = "too_big"  # a message too large closed the connection, as invalid_message would
 DEVICE_BYE = "bye"  # the device ended the session
-SILENT = "silent"  # nothing came for two ping intervals
-STALLED = "stalled"  # nothing the cloud sent could leave for two ping intervals
+SILENT = "silent"  # nothing came for three ping intervals
+STALLED = "stalled"  # nothing the cloud sent could leave for three ping intervals
 FLOODED = "flooded"  # frames below the session broke the link's rules for them, and closed it
 INVALID_TEXT = "invalid_text"  # text that was no UTF-8 closed the connection
 INVALID_FRAME = "invalid_frame"  # a frame past WebSocket's own rules closed the connection
@@ -643,7 +643,7 @@ class Session:
     message, the hello and pings included, and the characters of its text, before it is
     read: reading costs as much as the text is long. It is the device's, which its sessions
     on this replica share. Up to the backlog wait their turn, past which the cloud drops what
-    comes. A device that takes nothing for two ping intervals seems gone, as one that sends
+    comes. A device that takes nothing for three ping intervals seems gone, as one that sends
     nothing does: what waits for it is then bounded by the rate.
 
     The connection holds its session, a new one or the one its hello resumes, until it ends:
@@ -874,8 +874,9 @@ class Session:
         # What the device did not receive, again, in order and with its numbers.
         for text in self._kept:
             self._outbox.put_nowait(text)
-        if hello.conversation is not None:
-            # The cloud holds none: the device ends it.
+        if hello.conversation is not None and hello.conversation not in link.ended(self._kept):
+            # The cloud holds none: the device ends it, unless the cloud's own end of it is
+            # among what it sends again (The session, hello: The conversation).
             ended = {"type": "conversation.end", "conversation": str(hello.conversation)}
             self._send({**ended, "reason": "lost"})
         self._open = True
@@ -971,7 +972,7 @@ class Session:
         reading = asyncio.create_task(self._read())
         ending = asyncio.create_task(self._ended.wait())
         tasks = {writing, handling, reading, ending}
-        close = Close.NORMAL
+        close: Close | None = Close.NORMAL
         try:
             await asyncio.wait({reading, ending}, return_when=asyncio.FIRST_COMPLETED)
             # The message in hand, giving the session up and the close, all within it.
@@ -1003,14 +1004,19 @@ class Session:
             if ended == RECONNECT:
                 close = Close.RESTART
                 self._outbox.put_nowait(link.encode({"type": "reconnect"}))
+            elif ended in (STALLED, SILENT):
+                # Given up, the connection is closed without a close frame and without waiting
+                # (Staying connected): what waits would not leave, or the device seems gone, so
+                # neither would reach it (RFC 6455 §7.1.7). The server drops the connection as
+                # the session returns, as ws's terminate() does; what was not sent is kept for
+                # the session's next connection.
+                close = None
+                return ended
             elif ended == TAKEN_OVER:
                 # The newer connection sends again what this one did not.
                 close = Close.TAKEN_OVER
                 while not self._outbox.empty():
                     self._outbox.get_nowait()
-            elif ended in (STALLED, SILENT):
-                # What waits would not leave, or the device seems gone.
-                close = Close.GOING_AWAY
             elif bye is not None:
                 self._outbox.put_nowait(link.encode(link.bye(bye, self._farewell)))
             self._outbox.put_nowait(close)
@@ -1025,14 +1031,15 @@ class Session:
             await asyncio.gather(*tasks, return_exceptions=True)
             # Closed already, unless what waited did not leave: a device that reads nothing
             # would hold this close too.
-            with contextlib.suppress(TimeoutError):
-                async with asyncio.timeout_at(self.closing_by()):
-                    await self._channel.close(close)
+            if close is not None:
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout_at(self.closing_by()):
+                        await self._channel.close(close)
 
     # The three tasks.
 
     async def _write(self) -> None:
-        patience = link.SILENT_PINGS * self._settings.ping_interval
+        patience = link.STALLED_PINGS * self._settings.ping_interval
         while True:
             item = await self._outbox.get()
             if isinstance(item, Close):
@@ -1232,7 +1239,7 @@ class Session:
         """Number ``message``, and send it after what was sent before, keeping it until the
         device says it received it."""
         self.sent += 1
-        text = link.encode({"type": message["type"], "seq": self.sent, **message})
+        text = link.numbered(message, self.sent)
         self._kept.append(text)
         self._outbox.put_nowait(text)
 

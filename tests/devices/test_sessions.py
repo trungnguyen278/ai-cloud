@@ -397,12 +397,15 @@ class Deaf(Channel):
 
 
 async def test_a_session_whose_device_reads_nothing_ends(caplog: pytest.LogCaptureFixture) -> None:
-    """It stalls, and is kept for the device to resume (Resuming a session)."""
+    """It stalls after three ping intervals, as silence ends one (Staying connected), and is
+    kept for the device to resume (Resuming a session). Given up, its connection is closed
+    without a close, which would wait as long as close_timeout."""
     store, records = Store(), Records()
-    replica = links(store, records=records, ping_interval=0.1)
+    replica = links(store, records=records, ping_interval=0.1, close_timeout=30)
     channel = Deaf()
     opening = held(store)
     serving = asyncio.create_task(replica.serve(channel, opening))  # type: ignore[arg-type]
+    started_at = asyncio.get_running_loop().time()
     channel.say(hello())
     # It keeps sending, so that it is not silent: it only takes nothing.
     async with asyncio.timeout(5):
@@ -410,7 +413,9 @@ async def test_a_session_whose_device_reads_nothing_ends(caplog: pytest.LogCaptu
             channel.say({"type": "ping", "received": 0})
             await asyncio.sleep(0.02)
     await serving
-    assert channel.closed == 1001
+    # Three intervals from the first send that could not leave, the hello's answer: not two.
+    assert asyncio.get_running_loop().time() - started_at >= 0.25
+    assert channel.closed is None
     assert replica._held() == []
     [closed] = [
         each for each in caplog.records if each.getMessage() == "a device's control channel closed"
@@ -900,6 +905,23 @@ async def test_what_comes_after_a_leave_is_not_handled() -> None:
     assert await channel.hear() == {"type": "bye", "reason": "left"}
     await serving
     assert store.homes_held == [HOME]
+
+
+@pytest.mark.parametrize(
+    ("protocol", "session"),
+    [("3.9", "3.9"), ("3.10", "3.10"), (f"3.{MINOR + 1}", f"3.{MINOR}")],
+)
+async def test_a_session_s_version_is_the_lower_of_two_compared_as_numbers(
+    protocol: str, session: str
+) -> None:
+    """3.10 follows 3.9 (The session, hello: protocol)."""
+    store = Store()
+    replica = links(store)
+    channel = Channel()
+    serving, answer = await opened(replica, held(store), channel, hello(protocol=protocol))
+    assert answer["protocol"] == session
+    channel.gone()
+    await serving
 
 
 async def test_a_session_of_3_1_ignores_leave(caplog: pytest.LogCaptureFixture) -> None:
@@ -1911,14 +1933,26 @@ async def test_a_session_whose_record_a_newer_one_replaced_ends_at_the_next_chec
     assert records.held[opening.device_id] is newer
 
 
-async def test_a_silent_session_is_kept_to_resume() -> None:
+class Unclosed(Channel):
+    """A connection whose close waits for ever, as uvicorn's for a Close from a device that is
+    gone."""
+
+    async def close(self, code: int) -> None:
+        self.closed = code
+        await asyncio.Event().wait()
+
+
+async def test_a_silent_session_is_given_up_at_once_and_kept_to_resume() -> None:
+    """Its connection is closed without a close, and without waiting (Staying connected)."""
     store, records = Store(), Records()
-    replica = links(store, records=records, ping_interval=0.05)
+    replica = links(store, records=records, ping_interval=0.05, close_timeout=30)
     opening = held(store)
-    channel = Channel()
+    channel = Unclosed()
     serving = await started(replica, opening, channel)
-    await serving
-    assert channel.closed == 1001
+    async with asyncio.timeout(5):
+        await serving
+    assert channel.closed is None
+    assert replica._held() == []
     assert records.held[opening.device_id].owner is None
 
 
@@ -2028,6 +2062,44 @@ async def test_a_resumed_session_takes_what_its_hello_says_now() -> None:
     session = session_of(replica, second)
     assert (session.hello.time_zone, session.hello.languages) == ("Europe/Paris", ("en",))
     assert session.hello.allowed_classes == ("informational",)
+    second.gone()
+    await newer
+
+
+@pytest.mark.parametrize(
+    ("received", "again", "lost"),
+    [
+        pytest.param(0, True, False, id="its end sent again"),
+        pytest.param(0, False, True, id="another named"),
+        pytest.param(1, True, True, id="its end received"),
+    ],
+)
+async def test_a_resume_sends_no_lost_after_the_clouds_own_end(
+    received: int, again: bool, lost: bool
+) -> None:
+    """The cloud's conversation.end of the conversation that the hello names, among what it
+    sends again, is the only one it sends (Resuming a session, since 3.10)."""
+    store = Store()
+    replica = links(store)
+    opening = held(store)
+    first, second = Channel(), Channel()
+    conversation = str(uuid.uuid7())
+    older, answer = await opened(replica, opening, first, hello(conversation=conversation))
+    end = {"type": "conversation.end", "seq": 1, "conversation": conversation, "reason": "lost"}
+    assert await first.hear() == end
+    first.gone()
+    await older
+    named = conversation if again else str(uuid.uuid7())
+    newer, _ = await opened(
+        replica, opening, second, resuming(answer["session"], received, conversation=named)
+    )
+    if received == 0:
+        assert await second.hear() == end
+    if lost:
+        assert await second.hear() == {**end, "seq": 2, "conversation": named}
+    # Nothing more before the answer to what the device sends next.
+    second.say({"type": "ping", "received": 1})
+    assert (await second.hear())["type"] == "pong"
     second.gone()
     await newer
 
