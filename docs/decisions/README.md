@@ -3,7 +3,7 @@
 Each significant decision is a short file: context, decision, alternatives considered and consequences — so that years from now we still know **why**.
 
 - Template: [0000-template.md](0000-template.md). How to write one: the `adr` checklist (`.claude/skills/adr/SKILL.md`).
-- Never edit an old ADR to change a decision; write a new one and mark the old one "Superseded by …".
+- Never rewrite an accepted ADR's text. To change or reverse a decision, write a new one and mark the old one "Superseded by …", naming the decisions it replaces. A decision that still stands, but whose details change, such as a value that a protocol's new minor changes, or a refinement accepted after a review, is amended in its Status line, which names what changes, the version or the review, and the dev log's date; its row below names the amendment.
 - These are the cloud's own decisions. A decision that spans repositories, such as a protocol, is recorded in [ai-platform's decisions](https://github.com/trungnguyen278/ai-platform/tree/main/docs/decisions); cite it as "ai-platform ADR-NNNN".
 
 | # | Decision | Status | Date |
@@ -16,7 +16,7 @@ Each significant decision is a short file: context, decision, alternatives consi
 | [0008](0008-data-and-tokens.md) | Data and tokens: SQLAlchemy Core on asyncpg, Alembic, Redis, and PyJWT | Accepted | 2026-11-01 |
 | [0009](0009-domain-events.md) | Domain events: an outbox in each module, relayed by the worker to Redis Streams | Accepted | 2026-11-05 |
 | [0010](0010-device-registrations.md) | Registering devices: challenges in PostgreSQL, used in the registration's transaction | Accepted | 2026-11-05 |
-| [0011](0011-control-channels.md) | The devices' control channels: sessions in the replica that holds them, presence and hints in Redis, and checks against the registry | Accepted, amended by the cloud link 3.1, 3.10 and 3.11 | 2026-11-11 |
+| [0011](0011-control-channels.md) | The devices' control channels: sessions in the replica that holds them, presence and hints in Redis, and checks against the registry | Accepted, amended by the cloud link 3.1, 3.2, 3.3, 3.10 and 3.11, and by 0012 and 0013 (3.7) | 2026-11-11 |
 | [0012](0012-what-one-device-can-exhaust.md) | What one device can exhaust: frames bounded below the session, connections cut once closed, handshakes counted once their token verifies, and reading bounded by length | Accepted, amended by the cloud link 3.11 | 2026-11-21 |
 | [0013](0013-resuming-sessions.md) | Resuming a session: one record a device in Redis, written only by the connection that holds it | Accepted, amended by the cloud link 3.10 | 2026-11-24 |
 | [0014](0014-updates.md) | Updates: the lowests in PostgreSQL, which an operator's command changes; the device's report kept with the device; releases, rollouts, announcements and the owner's requests in the same module | Accepted; decisions 10 to 13 superseded by 0015 | 2026-12-01 |
