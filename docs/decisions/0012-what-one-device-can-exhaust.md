@@ -1,7 +1,9 @@
 # 0012 — What one device can exhaust: frames bounded below the session, connections cut once closed, handshakes counted once their token verifies, and reading bounded by length
 
-- **Status:** Accepted, 2026-11-23: the owner left the choice to the assistant. The values are starting points, in `config/base.toml`. Decision 1 is amended by the cloud link 3.11 (dev log, 2026-12-12): the Pings and unsolicited Pongs let through at once are two of `ping_interval`, each rounded up to a whole second, and one more, 41 at the starting point, not twice `ping_interval`, 40, which refused the next Ping, on time, after a stall that the device survives; and the api sends neither Pings nor unsolicited Pongs, which it never did.
+- **Status:** Accepted, 2026-11-23: the owner left the choice to the assistant. The values are starting points, in `config/base.toml`.
 - **Date:** 2026-11-21, revised 2026-11-22 after the two reviews of ai-cloud#32, and as the cloud link 3.4 bounds the frames; 2026-11-23, as the cloud link 3.6 ends a session over 1002
+- **Amends:** [ADR-0011](0011-control-channels.md): it bounds what one device can exhaust of a control channel, cutting decision 7's connection whose device reads nothing once it is closed, limiting decision 2's handshake, and bounding the frames below the messages
+- **Revised:** 2026-12-12, for the cloud link 3.11: in decision 1, the Pings and unsolicited Pongs let through at once are two of `ping_interval`, each rounded up to a whole second, and one more, 41 at the starting point, not twice `ping_interval`, 40, which refused the next Ping, on time, after a stall that the device survives; and the api sends neither Pings nor unsolicited Pongs, which it never did.
 
 ## Context
 
