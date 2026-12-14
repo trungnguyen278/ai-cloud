@@ -832,6 +832,8 @@ class Session:
         first = await self._first()
         if isinstance(first, str):
             return first
+        # The silence is timed from here (Staying connected).
+        heard = asyncio.get_running_loop().time()
         if first.type == "bye":
             await self._close(Close.NORMAL)
             return DEVICE_BYE
@@ -881,7 +883,7 @@ class Session:
             self._send({**ended, "reason": "lost"})
         self._open = True
         self.notice()
-        return await self._carry()
+        return await self._carry(heard)
 
     @property
     def _sending(self) -> bool:
@@ -962,14 +964,15 @@ class Session:
         await self._close(Close.NORMAL, link.bye(reason, message))
         return str(reason)
 
-    async def _carry(self) -> str:
+    async def _carry(self, heard: float) -> str:
         """Carry the session until one side ends it, or its connection is lost or falls
-        silent; how it ended. The session is given up before the close: one taken over closes
-        with 4000 only once its newer connection has it, and with ``bye`` ``replaced``
-        otherwise, for that one then gets a new session."""
+        silent, its silence timed from ``heard``, when the device's hello was read; how it
+        ended. The session is given up before the close: one taken over closes with 4000 only
+        once its newer connection has it, and with ``bye`` ``replaced`` otherwise, for that
+        one then gets a new session."""
         writing = asyncio.create_task(self._write())
         handling = asyncio.create_task(self._handle_all())
-        reading = asyncio.create_task(self._read())
+        reading = asyncio.create_task(self._read(heard))
         ending = asyncio.create_task(self._ended.wait())
         tasks = {writing, handling, reading, ending}
         close: Close | None = Close.NORMAL
@@ -1052,27 +1055,28 @@ class Session:
                 self.end(STALLED)
                 return
 
-    async def _read(self) -> str:
+    async def _read(self, heard: float) -> str:
         silence = link.SILENT_PINGS * self._settings.ping_interval
-        # The clock starts as the session is carried, once the device's hello is read and the
-        # cloud's own is on its way, and the device's first message after the hellos may come
-        # hello_timeout later (Staying connected, since 3.11). The time between the two hellos
-        # is the cloud's own work, such as a takeover's hand-over: counted, it would shorten
-        # the lead that the device has to see a loss first.
-        wait = self._settings.hello_timeout + silence
+        # The clock starts when the device's hello is read, ``heard``, whatever the cloud does
+        # before its own, such as a takeover's hand-over, and the device's first message after
+        # the hellos may come hello_timeout later, since it pings only once it reads the
+        # cloud's hello, which may take that long to reach it (Staying connected, since 3.11).
+        # That hello_timeout holds the cloud's own delay: a device whose hello_timeout is not
+        # above the cloud's gives up on a later hello, and so still sees a loss first.
+        by = heard + self._settings.hello_timeout + silence
         while True:
             try:
-                async with asyncio.timeout(wait):
+                async with asyncio.timeout_at(by):
                     frame = await self._channel.receive()
             except TimeoutError:
                 return SILENT
-            wait = silence
             if isinstance(frame, Closed):
                 return _closed(frame)
             await self._budget.take(frame)
             ended = self._take(frame)
             if ended is not None:
                 return ended
+            by = asyncio.get_running_loop().time() + silence
 
     async def _handle_all(self) -> None:
         # What waits once the session ends is not handled: after a leave, for one, or once it

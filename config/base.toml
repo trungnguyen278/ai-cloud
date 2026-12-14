@@ -231,12 +231,12 @@ period = 60
 hello_timeout = 5
 # Seconds between a device's pings, which the cloud's hello gives: the cloud link's starting
 # point. The cloud closes a connection from which nothing has come for three of them, timed
-# from the hellos, with hello_timeout more for the first message after them, or to which
-# nothing could be sent for as long. A device may send WebSocket's Pings one a second, and
-# at once two of these intervals of them, each rounded up to a whole second, and one more:
-# 41 here (the cloud link's Frames, since 3.11). The cloud sends none. It stays
-# well under the idle timeout of the Cloudflare edge in front of the cloud, about 100 s and
-# unconfirmed (docs/architecture.md, Deployment).
+# from when it reads the device's hello, with hello_timeout more for the first message after
+# the hellos, or to which nothing could be sent for as long. A device may send WebSocket's
+# Pings one a second, and at once two of these intervals of them, each rounded up to a whole
+# second, and one more: 41 here (the cloud link's Frames, since 3.11). The cloud sends none.
+# It stays well under the idle timeout of the Cloudflare edge in front of the cloud, about
+# 100 s and unconfirmed (docs/architecture.md, Deployment).
 ping_interval = 20
 # What the cloud takes from a device: 50 messages a second, in bursts of 100, and 500 more
 # waiting their turn. The cloud link's starting points for what a device takes from the

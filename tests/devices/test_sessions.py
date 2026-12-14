@@ -1958,20 +1958,56 @@ async def test_a_silent_session_is_given_up_at_once_and_kept_to_resume() -> None
     assert records.held[opening.device_id].owner is None
 
 
-async def test_the_first_message_after_the_hellos_may_come_hello_timeout_later() -> None:
+class Slow(Store):
+    """A registry that takes ``delay`` to keep a hello, as a slow one would, or as a takeover
+    waits for a hand-over."""
+
+    def __init__(self, delay: float) -> None:
+        super().__init__()
+        self.delay = delay
+
+    async def describe(self, *args: Any) -> bool:
+        await asyncio.sleep(self.delay)
+        return await super().describe(*args)
+
+
+# Established at once, later than hello_timeout, and later than the whole window.
+@pytest.mark.parametrize("establishing", [0, 0.3, 0.6, 1])
+async def test_the_first_message_after_the_hellos_may_come_hello_timeout_later(
+    establishing: float,
+) -> None:
     """The device pings once it reads the cloud's hello, which may take hello_timeout to
-    reach it: the cloud waits that much longer for its first message (Staying connected,
-    since 3.11)."""
-    store = Store()
+    reach it: the cloud waits that much longer for its first message. The silence is timed
+    from when the cloud reads the device's hello, since that hello_timeout holds whatever the
+    cloud does before its own (Staying connected, since 3.11)."""
+    store = Slow(establishing)
     replica = links(store, ping_interval=0.2, hello_timeout=0.2)
-    serving = await started(replica, held(store), Channel())
     loop = asyncio.get_running_loop()
-    started_at = loop.time()
+    said = loop.time()
+    serving = await started(replica, held(store), Channel())
     async with asyncio.timeout(5):
         await serving
-    # Three intervals and hello_timeout, from about when the cloud's hello left: neither three
-    # intervals alone nor four.
-    assert 0.8 - 0.05 <= loop.time() - started_at < 1
+    # hello_timeout and three intervals from the device's hello, neither three intervals
+    # alone nor four, and once the session is established, if that took longer.
+    given_up = max(0.2 + 3 * 0.2, establishing)
+    assert given_up - 0.05 <= loop.time() - said < given_up + 0.2
+
+
+async def test_the_silence_is_timed_from_the_device_s_hello_however_late_it_comes() -> None:
+    """Within hello_timeout, its own wait (Staying connected)."""
+    store = Store()
+    replica = links(store, ping_interval=0.2, hello_timeout=0.4)
+    channel = Channel()
+    serving = asyncio.create_task(replica.serve(channel, held(store)))  # type: ignore[arg-type]
+    await asyncio.sleep(0.3)
+    loop = asyncio.get_running_loop()
+    said = loop.time()
+    channel.say(hello())
+    assert (await channel.hear())["type"] == "hello"
+    async with asyncio.timeout(5):
+        await serving
+    # hello_timeout and three intervals from the hello, not from the connection.
+    assert 1 - 0.05 <= loop.time() - said < 1 + 0.2
 
 
 async def test_after_its_first_message_three_intervals_of_silence_give_a_session_up() -> None:

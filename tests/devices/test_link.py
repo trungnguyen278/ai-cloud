@@ -452,12 +452,12 @@ async def test_a_silent_connection_is_given_up(make_cloud) -> None:
     )
     tokens, home, device = await registered(cloud)
     async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        said = time.monotonic()
         await link.open()
-        started = time.monotonic()
         assert await link.ended() is None
-        # Three intervals and hello_timeout, from about when the cloud's hello left: neither
-        # three intervals alone nor four, and no Close frame waited for.
-        assert 1 - 0.05 <= time.monotonic() - started < 1 + 0.2
+        # Three intervals and hello_timeout, from when the cloud read the device's hello:
+        # neither three intervals alone nor four, and no Close frame waited for.
+        assert 1 - 0.05 <= time.monotonic() - said < 1 + 0.2
     await until(lambda: _disconnected(cloud, tokens, home, device))
 
 
