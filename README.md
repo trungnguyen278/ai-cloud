@@ -21,6 +21,7 @@ The device ⇄ cloud link and its requirements are defined in [ai-platform](http
 ai-cloud/
 ├── src/ai_cloud/  The package: shared, then the modules, then the process roles' entry points
 ├── config/        base.toml, and a file per environment
+├── locales/       The texts that people read: a catalog per language, English the source
 ├── tests/         The tests, by package
 ├── deploy/        Compose files: PostgreSQL and Redis for development
 ├── docs/          The architecture, decision records (ADRs) and the dev log

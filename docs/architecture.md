@@ -56,7 +56,7 @@ The same package runs as three processes, each started by its own entry point:
 | `updates` | The lowest versions that devices and the cloud link must be, which an operator changes with `ai-cloud lowest` ([ADR-0014](decisions/0014-updates.md)); the update channels' files, which each replica of the api reads, and the release that each offers a device ([ADR-0015](decisions/0015-update-notices-and-requests.md)) |
 | `operations` | Health and metrics from devices, usage and cost metering, quotas, administration |
 | `notifications` | Push to the app, and email |
-| `shared` | Configuration, identifiers, errors, JOSE, the protocols' schemas read from `platform/`, the app API's conventions, domain events' outboxes and their delivery, observability |
+| `shared` | Configuration, identifiers, errors, JOSE, the protocols' schemas read from `platform/`, the catalogs of the texts that people read, the app API's conventions, domain events' outboxes and their delivery, observability |
 
 Each module has the same shape:
 
@@ -134,6 +134,13 @@ All are defined in ai-platform, which the cloud pins at `platform/`:
 | The app | The app API over HTTPS (`platform/protocols/app/`; 1.6 signs people in, keeps their homes, and registers and names their devices), and push |
 | Set-up | The registration that the app relays (the set-up protocol), through the app API's devices |
 
+## Texts that people read
+
+A page or an e-mail takes its texts from the catalogs in `locales/`, by message ID, along the person's languages, then in English ([ai-platform ADR-0007](https://github.com/trungnguyen278/ai-platform/blob/main/docs/decisions/0007-catalogs.md) and [ADR-0020](https://github.com/trungnguyen278/ai-platform/blob/main/docs/decisions/0020-python-messageformat.md)):
+- `shared/catalog.py` alone uses the MessageFormat library and its locale data, which an import contract keeps. Both are pinned exactly: another release may format otherwise.
+- `Catalog(catalogs, preferred)` takes the languages that a person prefers, in order. `text` isolates the values, for a screen or an e-mail; `plain_text` does not, for data, logs and speech.
+- A message that is missing falls back to the next language. One that fails does too, and the log names the message, the language and the error's type, never the values.
+
 ## Security
 
 - **Devices** prove themselves with keys in their TPMs, which buy short-lived tokens for their control channel (ai-robot ADR-0010). Each conversation's room has a token of its own. The cloud acts within the safety classes they enforce.
@@ -208,6 +215,7 @@ ai-cloud/
 │   ├── skills/  updates/  operations/  notifications/
 │   └── entry/           api.py · websocket.py · migrate.py · lowests.py · agent.py · worker.py
 ├── config/              base.toml, and one file per environment
+├── locales/             the texts that people read, one catalog per language
 ├── tests/               per module, and end to end against a simulated device
 ├── deploy/              Compose files and container images
 └── docs/
