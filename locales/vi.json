@@ -1,1 +1,11 @@
-{}
+{
+  "accounts.join.title": "Bạn có một lời mời",
+  "accounts.join.lead": "Hãy mở lời mời trong {$app} để xem bạn được mời vào nhà nào, và tham gia.",
+  "accounts.join.open": "Mở {$app}",
+  "accounts.join.get": "Bạn chưa có {$app}? Hãy cài đặt, rồi mở lại đường liên kết mời.",
+  "accounts.join.store.google_play": "Google Play",
+  "accounts.join.store.app_store": "App Store",
+  "accounts.join.ask": "Bạn chưa có {$app}? Hãy hỏi người mời bạn cách cài đặt, rồi mở lại đường liên kết mời.",
+  "accounts.join.no_code.title": "Đường liên kết này không có lời mời",
+  "accounts.join.no_code": "Có thể đường liên kết bị thiếu một phần. Hãy xin người mời bạn một đường liên kết mới."
+}

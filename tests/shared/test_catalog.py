@@ -6,9 +6,11 @@ import json
 import logging
 import re
 from datetime import UTC, datetime
+from itertools import product
 from pathlib import Path
 
 import pytest
+from babel import localedata
 
 from ai_cloud.shared.catalog import (
     LOCALES_DIR_ENV,
@@ -54,6 +56,23 @@ def test_the_languages_of_a_person(
     assert Catalog({tag: {} for tag in available}, preferred).languages == languages
 
 
+def test_one_tag_is_not_a_list_of_them() -> None:
+    with pytest.raises(TypeError, match="not one tag"):
+        Catalog(CATALOGS, "vi")
+
+
+def test_made_up_tags_leave_nothing_in_memory() -> None:
+    letters = "abcdefghijklmnopqrstuvwxyz"
+    made_up = [f"en-q{''.join(rest)}-GB" for rest in product(letters, repeat=3)]
+    made_up.remove("en-qaag-GB")  # Zawgyi, the one script in Q that has a name
+    made_up += [f"en-Latn-{number}" for number in range(420, 1000)]  # past the last of the UN's
+    Catalog(CATALOGS, ["en", "vi"])
+    held = localedata.exists.cache_info().currsize
+    for tag in made_up:
+        assert Catalog(CATALOGS, [tag]).languages == ("en",)
+    assert localedata.exists.cache_info().currsize == held
+
+
 def test_a_text_comes_in_the_first_language_that_has_it(caplog: pytest.LogCaptureFixture) -> None:
     vietnamese = Catalog(CATALOGS, ["vi"])
     assert vietnamese.plain_text("home.title", name="Linh") == "Nhà của Linh"
@@ -77,6 +96,7 @@ def test_a_text_to_read_isolates_its_values_and_one_for_data_does_not() -> None:
         (["en"], "Until November 6, 8:10 AM"),
         (["vi-VN", "en-gb", "en-US"], "Until 6 November, 08:10"),  # the first that chose it
         (["en-Latn-GB"], "Until 6 November, 08:10"),
+        (["en-latn-gb"], "Until 6 November, 08:10"),
         (["en-150"], "Until 6 November, 08:10"),  # Europe
         (["en-XX"], "Until November 6, 8:10 AM"),  # no such region: the language's own
         (["en-GBR"], "Until November 6, 8:10 AM"),

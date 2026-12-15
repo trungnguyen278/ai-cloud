@@ -24,7 +24,7 @@ from ai_cloud.__main__ import ENVIRONMENT_ENV
 from ai_cloud.entry.api import ApiSecrets, create_app
 from ai_cloud.entry.migrate import MODULES, migrate
 from ai_cloud.entry.settings import CloudSettings
-from ai_cloud.shared.catalog import LOCALES_DIR_ENV
+from ai_cloud.shared.catalog import LOCALES_DIR_ENV, read_catalogs
 from ai_cloud.shared.config import CONFIG_DIR_ENV, deep_merge, load_config
 from ai_cloud.shared.database import DATABASE_URL_ENV, create_engine
 from ai_cloud.shared.jose import SIGNING_KEYS_ENV, SigningKeys, new_signing_key
@@ -149,7 +149,7 @@ async def make_cloud(
     async def make(*, keys: SigningKeys | None = None, **changes: Any) -> Cloud:
         keys = keys or SigningKeys.from_jwk_set(jwk_set(1))
         settings = make_settings(**changes)
-        app = create_app(settings, ApiSecrets(database, redis_url, keys))
+        app = create_app(settings, ApiSecrets(database, redis_url, keys), read_catalogs())
         lifespan = app.router.lifespan_context(app)
         await lifespan.__aenter__()
         transport = httpx2.ASGITransport(app=app, client=(ADDRESS, 50000))

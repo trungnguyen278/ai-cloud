@@ -9,6 +9,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from ai_cloud.entry.api import ApiSecrets, ApiServer, create_app, run
+from ai_cloud.shared.catalog import read_catalogs
 from ai_cloud.shared.config import ConfigError
 from ai_cloud.shared.jose import SigningKeys
 from ai_cloud.updates import api as updates_api
@@ -26,7 +27,7 @@ def secrets(jwk_set: Callable[[int], str]) -> ApiSecrets:
 
 @pytest.fixture
 def client(make_settings: Any, secrets: ApiSecrets) -> TestClient:
-    return TestClient(create_app(make_settings(), secrets))
+    return TestClient(create_app(make_settings(), secrets, read_catalogs()))
 
 
 def test_health(client: TestClient) -> None:
@@ -43,7 +44,7 @@ def test_fastapi_s_description_is_not_served(client: TestClient, path: str) -> N
 
 
 def test_an_error_is_a_problem(make_settings: Any, secrets: ApiSecrets) -> None:
-    app = create_app(make_settings(), secrets)
+    app = create_app(make_settings(), secrets, read_catalogs())
 
     @app.get("/broken")
     async def broken() -> None:
@@ -61,9 +62,11 @@ def test_an_error_is_a_problem(make_settings: Any, secrets: ApiSecrets) -> None:
 def test_the_development_provider_is_on_where_it_is_configured(
     make_settings: Any, secrets: ApiSecrets, caplog: pytest.LogCaptureFixture
 ) -> None:
-    create_app(make_settings(accounts={"development": {"enabled": False}}), secrets)
+    create_app(
+        make_settings(accounts={"development": {"enabled": False}}), secrets, read_catalogs()
+    )
     assert "development provider" not in caplog.text
-    create_app(make_settings(), secrets)
+    create_app(make_settings(), secrets, read_catalogs())
     assert "the development provider is on" in caplog.text
 
 
@@ -75,7 +78,7 @@ def test_run_serves_as_the_settings_say(
     settings = make_settings(
         api={"host": "192.0.2.1", "forwarded_allow_ips": ["10.0.0.0/8"], "shutdown_timeout": 7}
     )
-    run(settings, secrets)
+    run(settings, secrets, read_catalogs())
     [server] = served
     config = server.config
     assert isinstance(config.app, FastAPI)
@@ -125,6 +128,7 @@ def test_a_redis_url_is_checked(make_settings: Any, secrets: ApiSecrets) -> None
         create_app(
             make_settings(),
             ApiSecrets(DATABASE, "http://:hunter2@cache", secrets.signing_keys),
+            read_catalogs(),
         )
     assert "hunter2" not in str(caught.value)
 
@@ -161,7 +165,9 @@ async def test_a_stop_does_not_wait_for_a_channel_s_file(
     channels = {"stable": "https://updates.example/v1/stable.json"}
     settings = make_settings(updates={"channels": channels, "channel_timeout": 60})
     app = create_app(
-        settings, ApiSecrets(database, redis_url, SigningKeys.from_jwk_set(jwk_set(1)))
+        settings,
+        ApiSecrets(database, redis_url, SigningKeys.from_jwk_set(jwk_set(1))),
+        read_catalogs(),
     )
     lifespan = app.router.lifespan_context(app)
     await lifespan.__aenter__()

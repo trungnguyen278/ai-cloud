@@ -12,6 +12,7 @@ The device ⇄ cloud link and its requirements are defined in [ai-platform](http
 - **Capabilities.** It drives what each device offers, such as a robot's expressions, scenes and motion, through the MCP tools the device declares, within the safety classes its owner allows (SEC-8, SEC-9).
 - **Identity.** It knows each device's public key. A device that proves itself gets a token for its control channel, and a room for each conversation.
 - **Set-up and ownership.** It accepts the registration that the owner's app relays during set-up, and binds the device to the owner's account.
+- **Invitations.** It serves the page that an invitation's link opens in a browser, which opens the app, or says how to get it.
 - **Updates.** It tells devices of the releases that their channels offer, relays their owners' requests to install them, and refuses software too old to work with it.
 - **Operations.** It sees each device's health and update state, without audio, images or conversations (OPS-1, PRIV-5).
 
@@ -33,7 +34,7 @@ The code's layout is set in the [architecture](docs/architecture.md#repository-l
 
 ## Development
 
-It needs [uv](https://docs.astral.sh/uv/), which installs the Python that `.python-version` names, and Docker, running, for PostgreSQL and Redis.
+It needs [uv](https://docs.astral.sh/uv/), which installs the Python that `.python-version` names, Docker, running, for PostgreSQL and Redis, and Google Chrome, which some tests open the cloud's pages in.
 
 ```sh
 uv sync                                                    # the dependencies, as uv.lock has them

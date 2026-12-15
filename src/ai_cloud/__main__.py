@@ -20,6 +20,7 @@ from pathlib import Path
 from ai_cloud import software_version
 from ai_cloud.entry import api, lowests, migrate, worker
 from ai_cloud.entry.settings import CloudSettings
+from ai_cloud.shared.catalog import CatalogError, read_catalogs
 from ai_cloud.shared.config import CONFIG_DIR_ENV, ConfigError, load_config
 from ai_cloud.shared.database import DATABASE_URL_ENV, database_url
 from ai_cloud.shared.jose import SIGNING_KEYS_ENV, new_signing_key
@@ -34,7 +35,7 @@ log = logging.getLogger("ai_cloud")
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run a command; return the exit status (0: done, or stopped normally; 1: no such lowest
-    to clear; 2: bad configuration, or a lowest that the cloud cannot hold devices to).
+    to clear; 2: a bad configuration or catalog, or a lowest that the cloud cannot hold devices to).
     uvicorn exits with 3 itself when the api cannot start serving."""
     args = _parse_args(argv)
     if args.command == "signing-key":
@@ -44,12 +45,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings = CloudSettings.from_config(load_config(args.environment, args.config_dir))
         if args.command == "api":
             secrets = api.ApiSecrets.read()
+            catalogs = read_catalogs()
         elif args.command == "worker":
             worker_secrets = worker.WorkerSecrets.read()
         else:
             url = read_secret(DATABASE_URL_ENV)
             database_url(url)
-    except ConfigError as error:
+    except (ConfigError, CatalogError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
     configure_logging(settings.logging)
@@ -61,7 +63,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         extra={"version": software_version(), "environment": args.environment},
     )
     if args.command == "api":
-        api.run(settings, secrets)
+        api.run(settings, secrets, catalogs)
     elif args.command == "worker":
         worker.run(settings, worker_secrets)
     elif args.revision is not None:

@@ -168,6 +168,25 @@ default_max_age = 3600
 # until the project has its Google Cloud project, and nobody signs in with Google.
 client_ids = []
 
+[accounts.join]
+# The page at /join, which an invitation's link opens in a browser (the app API, Invitations).
+#
+# The app's name, as people see it on their phone: ai-app's [app] name.
+app_name = "AI App"
+# The app's own link to where a person joins a home, to which the page adds "#" and the
+# invitation's code: ai-app's [app] scheme, and its screen.
+app_link = "aiapp://join"
+# The app's pages in the stores, as https:// addresses: none until the app is in them, and the
+# page then says to ask the person who sent the invitation.
+google_play = ""
+app_store = ""
+# How many of the languages that a browser asks for are read, in the order that it writes them.
+max_languages = 10
+# How long one of them may be, in characters: a longer one is skipped, never cut. RFC 5646,
+# section 4.4.1, asks that a limit let 35 through: a language, a script, a region and two
+# variants, each the longest.
+max_language_length = 35
+
 [accounts.development]
 # The development provider, which signs test people in without Google or Apple (the app
 # API's Development). Whoever reaches the api can then sign in as anyone: on in the

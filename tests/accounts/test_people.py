@@ -11,6 +11,7 @@ from app_api import bearer, conforms, once, problem
 from sqlalchemy import text
 
 from ai_cloud.accounts.api import Accounts, Membership, Role
+from ai_cloud.shared.catalog import read_catalogs
 from ai_cloud.shared.database import create_engine
 from ai_cloud.shared.redis import create_redis
 
@@ -455,6 +456,7 @@ async def test_another_module_learns_what_an_account_is_in_a_home(cloud) -> None
                 settings.accounts,
                 settings.tokens,
                 settings.app_api,
+                catalogs=read_catalogs(),
                 keys=cloud.keys,
                 engine=engine,
                 redis=redis,

@@ -29,6 +29,7 @@ from ai_cloud.accounts.routes import router
 from ai_cloud.accounts.service import AccountsService, HomesService, SignIns
 from ai_cloud.accounts.settings import AccountsSettings
 from ai_cloud.shared.app_api import AppApiSettings
+from ai_cloud.shared.catalog import Catalogs
 from ai_cloud.shared.jose import SigningKeys, TokenSettings
 from ai_cloud.shared.rates import RedisRateLimiter
 
@@ -59,6 +60,7 @@ class Accounts:
         tokens: TokenSettings,
         app_api: AppApiSettings,
         *,
+        catalogs: Catalogs,
         keys: SigningKeys,
         engine: AsyncEngine,
         redis: Redis,
@@ -101,7 +103,9 @@ class Accounts:
                 redis, INVITATION_RATE_PREFIX, settings.invitation_rate
             ),
         )
-        self.router = router(self._service, self._homes, development=self.development)
+        self.router = router(
+            self._service, self._homes, settings.join, catalogs, development=self.development
+        )
 
     async def authenticate(self, access_token: str) -> Principal:
         """The account and session ``access_token`` speaks for; ``Unauthenticated`` if

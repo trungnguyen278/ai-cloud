@@ -1,1 +1,11 @@
-{}
+{
+  "accounts.join.title": "You have an invitation",
+  "accounts.join.lead": "Open it in {$app} to see which home it is for, and to join it.",
+  "accounts.join.open": "Open {$app}",
+  "accounts.join.get": "Don't have {$app} yet? Install it, then open the invitation's link again.",
+  "accounts.join.store.google_play": "Google Play",
+  "accounts.join.store.app_store": "App Store",
+  "accounts.join.ask": "Don't have {$app} yet? Ask the person who invited you how to get it, then open the invitation's link again.",
+  "accounts.join.no_code.title": "This link has no invitation",
+  "accounts.join.no_code": "Part of it may be missing. Ask the person who invited you for a new link."
+}

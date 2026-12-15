@@ -24,6 +24,7 @@ from ai_cloud.accounts.api import OUTBOX, HomeDeleted
 from ai_cloud.entry import api, migrate, worker
 from ai_cloud.entry.settings import ApiSettings
 from ai_cloud.entry.worker import WorkerSecrets
+from ai_cloud.shared.catalog import LOCALES_DIR_ENV
 from ai_cloud.shared.config import default_config_dir
 from ai_cloud.shared.database import create_engine
 from ai_cloud.shared.jose import SigningKeys
@@ -58,7 +59,9 @@ def served(monkeypatch: pytest.MonkeyPatch) -> list[ApiSettings]:
     """What the api would have been served with. Nothing is served in the tests' own
     process, even when a test reaches it by mistake."""
     calls: list[ApiSettings] = []
-    monkeypatch.setattr(api, "run", lambda settings, _secrets: calls.append(settings.api))
+    monkeypatch.setattr(
+        api, "run", lambda settings, _secrets, _catalogs: calls.append(settings.api)
+    )
     return calls
 
 
@@ -129,6 +132,20 @@ def test_the_api_stops_without_its_secrets(
     error = capsys.readouterr().err
     assert missing in error
     assert "hunter2" not in error
+    assert served == []
+
+
+def test_the_api_stops_at_a_broken_catalog(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    secrets: dict[str, str],
+    served: list[ApiSettings],
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "en.json").write_text('{"accounts.join.title": 1}', encoding="utf-8")
+    monkeypatch.setenv(LOCALES_DIR_ENV, str(tmp_path))
+    assert main(["api", "--environment", "development"]) == 2
+    assert "en.json: not an object of messages" in capsys.readouterr().err
     assert served == []
 
 

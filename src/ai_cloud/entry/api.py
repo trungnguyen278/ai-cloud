@@ -27,6 +27,7 @@ from ai_cloud.entry.settings import CloudSettings
 from ai_cloud.entry.websocket import WebSocketProtocol
 from ai_cloud.shared import problems
 from ai_cloud.shared.app_api import MAX_BODY
+from ai_cloud.shared.catalog import Catalogs
 from ai_cloud.shared.database import DATABASE_URL_ENV, create_engine, database_url
 from ai_cloud.shared.jose import SIGNING_KEYS_ENV, SigningKeys
 from ai_cloud.shared.limits import BodyLimit
@@ -59,10 +60,11 @@ class ApiSecrets:
         )
 
 
-def create_app(settings: CloudSettings, secrets: ApiSecrets) -> FastAPI:
-    """The api process's application. Its connections open as they are first used, and
-    close when it stops. ``app.state.going_away`` is what to call before the server closes
-    the devices' control channels."""
+def create_app(settings: CloudSettings, secrets: ApiSecrets, catalogs: Catalogs) -> FastAPI:
+    """The api process's application, its pages in the languages of ``catalogs``. Its
+    connections open as they are first used, and close when it stops.
+    ``app.state.going_away`` is what to call before the server closes the devices' control
+    channels."""
     engine = create_engine(secrets.database_url, settings.database, APPLICATION_NAME)
     redis = create_redis(secrets.redis_url, settings.redis)
     http = httpx2.AsyncClient()
@@ -71,6 +73,7 @@ def create_app(settings: CloudSettings, secrets: ApiSecrets) -> FastAPI:
         settings.accounts,
         settings.tokens,
         settings.app_api,
+        catalogs=catalogs,
         keys=secrets.signing_keys,
         engine=engine,
         redis=redis,
@@ -256,7 +259,7 @@ def server_config(app: FastAPI, settings: CloudSettings, **changes: Any) -> uvic
     )
 
 
-def run(settings: CloudSettings, secrets: ApiSecrets) -> None:
+def run(settings: CloudSettings, secrets: ApiSecrets, catalogs: Catalogs) -> None:
     """Serve the api until the process is told to stop (SIGINT or SIGTERM)."""
-    app = create_app(settings, secrets)
+    app = create_app(settings, secrets, catalogs)
     ApiServer(server_config(app, settings), app.state.going_away).run()

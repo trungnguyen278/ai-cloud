@@ -140,6 +140,16 @@ A page or an e-mail takes its texts from the catalogs in `locales/`, by message 
 - `shared/catalog.py` alone uses the MessageFormat library and its locale data, which an import contract keeps. Both are pinned exactly: another release may format otherwise.
 - `Catalog(catalogs, preferred)` takes the languages that a person prefers, in order. `text` isolates the values, for a screen or an e-mail; `plain_text` does not, for data, logs and speech.
 - A message that is missing falls back to the next language. One that fails does too, and the log names the message, the language and the error's type, never the values.
+- A request's languages are its `Accept-Language`, by weight, which `shared/languages.py` reads: the first `max_languages` of them, and none longer than `max_language_length`, which is passed over before it is parsed, as anyone can write anything there. Babel is asked for the scripts and regions that CLDR knows only, since it keeps every name that it was asked for.
+- The api reads the catalogs before it serves, and a catalog that cannot be read stops its start, as a wrong configuration does.
+
+## Pages
+
+The api serves one page to a browser, `/join`, which an invitation's link opens (the app API, Invitations; [ai-platform ADR-0009](https://github.com/trungnguyen278/ai-platform/blob/main/docs/decisions/0009-people-in-a-home.md)). It opens the invitation in the app, or says how to get the app:
+- It belongs to `accounts`, whose `routes/pages/` holds its template, script and style. Jinja2 escapes every value that goes into it.
+- **The invitation's code is the link's fragment,** which a browser sends to nobody. So the cloud answers everyone alike, says nothing of the home, and has no code to log. The page's own script puts the code in the app's link, which opens when the person presses the button.
+- **It loads nothing.** The script and the style are written into the page, and its Content Security Policy names their hashes and allows nothing else. No cache keeps it, and no search engine lists it.
+- The app's name, its link, its pages in the stores and the number of languages read are `[accounts.join]`'s.
 
 ## Security
 
