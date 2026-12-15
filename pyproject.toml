@@ -17,6 +17,8 @@ dependencies = [
   "fastapi>=0.162,<1",  # the api process (docs/decisions/0002-stack.md)
   "httptools>=0.9,<1",  # uvicorn's HTTP parser, whose errors the api's log tells apart
   "httpx2>=2.16,<3",  # the providers' published keys; Starlette's test client
+  "jinja2>=3.1.6,<4",  # the pages that people see, each value escaped
+  "markupsafe>=3.0.3,<4",  # marks the text that goes into a page as it is
   "jsonschema>=4.26,<5",  # checking bodies against the protocols' schemas (SEC-14)
   "messageformat2==1.1.0",  # the catalogs' messages; exact, as ai-platform's ADR-0020 asks
   "pydantic>=2.14,<3",  # the configuration's checks, and FastAPI's
@@ -34,6 +36,7 @@ ai-cloud = "ai_cloud.__main__:main"
 [dependency-groups]
 dev = [
   "import-linter>=2.15,<3",  # the modules' boundaries (docs/decisions/0001-architecture.md)
+  "playwright>=1.66,<2",  # drives the machine's Chrome, for what a page does in a browser
   "pytest>=9.2,<10",
   "pyyaml>=6.0.3,<7",  # the tests read the images to run from the development Compose file
   "ruff>=0.17,<0.18",  # its rules change with each minor version

@@ -1,0 +1,33 @@
+{# SPDX-License-Identifier: MIT #}
+<!doctype html>
+<html lang="{{ language }}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ text("accounts.join.title") }}</title>
+<style>{{ style }}</style>
+</head>
+<body>
+{# Without the script, the page still says what to do: only the button needs the code. #}
+<main id="invitation">
+<h1>{{ text("accounts.join.title") }}</h1>
+<p>{{ text("accounts.join.lead", app=app) }}</p>
+<p><a id="open" class="button" data-app-link="{{ app_link }}" hidden>{{ text("accounts.join.open", app=app) }}</a></p>
+{% if stores %}
+<p>{{ text("accounts.join.get", app=app) }}</p>
+<ul>
+{% for store, address in stores.items() %}
+<li><a href="{{ address }}">{{ text("accounts.join.store." + store) }}</a></li>
+{% endfor %}
+</ul>
+{% else %}
+<p>{{ text("accounts.join.ask", app=app) }}</p>
+{% endif %}
+</main>
+<main id="no-invitation" hidden>
+<h1>{{ text("accounts.join.no_code.title") }}</h1>
+<p>{{ text("accounts.join.no_code") }}</p>
+</main>
+<script>{{ script }}</script>
+</body>
+</html>

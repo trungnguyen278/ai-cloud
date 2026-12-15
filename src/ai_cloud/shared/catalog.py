@@ -37,6 +37,12 @@ _SUBTAGS = re.compile(
     r"([a-z]{2,3})(?:-([a-z]{4}))?(?:-([a-z]{2}|[0-9]{3}))?(?:-|\Z)", re.IGNORECASE
 )
 
+# The scripts and the regions that Babel has a name for. It remembers every locale that it is asked
+# for, the ones that it does not have too, so it is never asked for another: a request could make up
+# any number of them.
+_SCRIPTS = frozenset(Locale(SOURCE).scripts)
+_REGIONS = frozenset(Locale(SOURCE).territories)
+
 
 class CatalogError(Exception):
     """The catalogs are missing or malformed."""
@@ -79,7 +85,10 @@ def babel_locale(tag: str) -> Locale:
     found = _SUBTAGS.match(tag)
     if found is None:
         raise UnknownLocaleError(tag)
-    return Locale.parse("_".join(subtag for subtag in found.groups() if subtag))
+    language, script, region = found.groups()
+    if (script and script.title() not in _SCRIPTS) or (region and region.upper() not in _REGIONS):
+        raise UnknownLocaleError(tag)
+    return Locale.parse("_".join(subtag for subtag in (language, script, region) if subtag))
 
 
 def _look_up(wanted: str, available: Iterable[str]) -> str | None:
@@ -100,6 +109,8 @@ class Catalog:
     """
 
     def __init__(self, catalogs: Catalogs, preferred: Iterable[str]) -> None:
+        if isinstance(preferred, str):  # whose letters would each be a tag, and none a language
+            raise TypeError("the preferred languages are a list of tags, not one tag")
         self._catalogs = catalogs
         # Each language, with the locale that its values are formatted in: that of the tag that
         # chose it, so that an ``en`` message has British dates for ``en-GB``.

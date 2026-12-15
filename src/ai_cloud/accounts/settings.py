@@ -7,6 +7,7 @@ from pydantic import Field, model_validator
 
 from ai_cloud.shared.config import Settings
 from ai_cloud.shared.jose import JwksSettings
+from ai_cloud.shared.languages import SHORTEST_LIMIT
 from ai_cloud.shared.rates import AddressRateSettings, RateSettings
 
 # Bounds the app API sets on what the cloud answers (platform/protocols/app/schema.json).
@@ -14,6 +15,7 @@ _NONCE_RESPONSE_MAX = 3600  # $defs/nonce_response, expires_in
 _TOKEN_RESPONSE_MAX = 86400  # $defs/token_response, expires_in
 
 Text = Annotated[str, Field(min_length=1)]
+StorePage = Annotated[str, Field(pattern=r"^(https://\S+)?$")]
 
 
 class GoogleSettings(Settings):
@@ -33,6 +35,22 @@ class DevelopmentSettings(Settings):
     client_id: Text
     # Seconds its ID tokens are valid.
     id_token_lifetime: Annotated[int, Field(ge=1)]
+
+
+class JoinSettings(Settings):
+    # The app's name, as people see it on their phone.
+    app_name: Text
+    # The app's own link to the screen where a person joins a home, to which the page adds "#" and
+    # the invitation's code.
+    app_link: Annotated[str, Field(pattern=r"^[a-z][a-z0-9+.-]*://[^\s#]+$")]
+    # The app's pages in the stores, as https:// addresses; "" where it is not in that store.
+    google_play: StorePage
+    app_store: StorePage
+    # How many of the languages that a request prefers are read (SEC-15).
+    max_languages: Annotated[int, Field(ge=1)]
+    # How long a tag of theirs may be, in characters: a longer one is skipped (SEC-15). RFC 5646,
+    # 4.4.1, asks that a limit let 35 through.
+    max_language_length: Annotated[int, Field(ge=SHORTEST_LIMIT)]
 
 
 class AccountsSettings(Settings):
@@ -65,6 +83,8 @@ class AccountsSettings(Settings):
     # Fetching the providers' published keys.
     jwks: JwksSettings
     google: GoogleSettings
+    # The page that an invitation's link opens.
+    join: JoinSettings
     development: DevelopmentSettings
 
     @model_validator(mode="after")

@@ -68,6 +68,10 @@ The linters and the tests the README lists, as CI runs them. A failing check is 
 - A value that a peer sends and the cloud sends back, such as a channel file's `ETag` in `If-None-Match`, is one that the client can send: RFC 9110 lets a tag hold obs-text, which httpx2 decodes from an answer and cannot encode in a request (`UnicodeEncodeError`). Keep only what matches the grammar that can be sent.
 - A streamed answer is closed whether its body was read or not, a redirect's and a refusal's included, and its bound is checked as each chunk arrives, not once the body is whole. A test counts the closes, and the bytes sent before the refusal.
 - A loop over independent items, such as the channels' reads, ends each item's unexpected failure with that item: a tag that httpx2 could not send stopped every channel's reading.
+- A library's cache keyed on text that a request chose, such as Babel's `localedata.exists`, which keeps every name that it was asked for, grows with what anyone sends: the text is held to a known set before the library sees it. A test sends many made-up values, and compares the cache's size.
+- A header that a browser writes, such as `Accept-Language`, is anyone's to write: settings bound how many of its elements are read and how long one may be, a longer one being passed over before it is parsed, and a malformed one counts for nothing. A test looks at what reaches the parser, not at the clock: a bound on the number alone let one tag of 10 MB through, and a test that allowed it 0.5 s passed.
+- A page's focus ring shows in both themes: `outline: 3px solid` takes the element's own colour, which was white on the white page around a white-lettered button. A test measures the ring against the page's background in light and dark, by WCAG 2.2's 3:1 (1.4.11). A page for phones is opened as one, where only its viewport tag makes it as wide as the screen.
+- A parameter that takes a list of text refuses a bare `str`, which is a list of its characters, and passes the type checker: `Catalog(catalogs, "vi")` read `v` and `i`, and answered in English.
 
 ### Security and privacy
 
@@ -78,6 +82,7 @@ The linters and the tests the README lists, as CI runs them. A failing check is 
 - A log record's fields (`extra`) never take a name of `LogRecord`'s own, such as `module` or `name`: logging raises when the record is made, at a level the tests might not reach. The tests make every record, whatever its level.
 - An operator's command reads each value as text, and checks it before anything uses it: argparse's `type=int` let a number too large for its column reach PostgreSQL, whose error named it and the statement, and echoed a word that was not one.
 - What is kept about an owner can be found and deleted (PRIV-4). Each of the accounts' events, a home deleted, a person removed, an account deleted, has a consumer in every module that keeps something of it: a person who leaves a home takes along what they asked for there. What is removed by more than one path, such as a device removed in the app, by its own leave or with its home, has what is kept of it deleted on each, whatever holds it: a session parked to resume outlived its device's removal by up to `resume_window`.
+- A page's inline script and style are named by their hashes in its Content Security Policy, computed from the text that goes into the page, and a test opens it in a real browser, where a hash that does not match shows as an error on the console. What a browser keeps to itself, such as a link's fragment, is tested at the server: a test reads all that its requests said.
 
 ### Concurrency
 

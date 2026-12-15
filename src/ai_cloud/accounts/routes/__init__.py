@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-"""The accounts' part of the app API, over HTTP (platform/protocols/app/README.md).
+"""The accounts' part of the app API, over HTTP (platform/protocols/app/README.md), and the page
+that an invitation's link opens.
 
 Each body is read and checked against the protocol's schema here (SEC-14); the services do
 the rest. The OAuth endpoints answer errors as OAuth does (RFC 6749, 5.2), and the API with
@@ -14,11 +15,21 @@ from ai_cloud.accounts.domain.model import Principal
 from ai_cloud.accounts.routes.accounts import account_routes
 from ai_cloud.accounts.routes.homes import home_routes
 from ai_cloud.accounts.routes.http import call
+from ai_cloud.accounts.routes.join import join_routes
 from ai_cloud.accounts.service import AccountsService, HomesService
+from ai_cloud.accounts.settings import JoinSettings
 from ai_cloud.shared.app_api import bearer_token
+from ai_cloud.shared.catalog import Catalogs
 
 
-def router(accounts: AccountsService, homes: HomesService, *, development: bool) -> APIRouter:
+def router(
+    accounts: AccountsService,
+    homes: HomesService,
+    join: JoinSettings,
+    catalogs: Catalogs,
+    *,
+    development: bool,
+) -> APIRouter:
     """The accounts' routes; the development provider's too, if ``development``."""
 
     async def principal(request: Request) -> Principal:
@@ -28,4 +39,5 @@ def router(accounts: AccountsService, homes: HomesService, *, development: bool)
     routes = APIRouter()
     routes.include_router(account_routes(accounts, authenticated, development=development))
     routes.include_router(home_routes(homes, authenticated))
+    routes.include_router(join_routes(join, catalogs))
     return routes
