@@ -1999,7 +1999,9 @@ async def test_the_silence_is_timed_from_the_device_s_hello_however_late_it_come
     replica = links(store, ping_interval=0.2, hello_timeout=0.4)
     channel = Channel()
     serving = asyncio.create_task(replica.serve(channel, held(store)))  # type: ignore[arg-type]
-    await asyncio.sleep(0.3)
+    # Late, with 0.2 s of hello_timeout to spare, as the other tests leave: a clock started at
+    # the connection would end 0.8 s after the hello.
+    await asyncio.sleep(0.2)
     loop = asyncio.get_running_loop()
     said = loop.time()
     channel.say(hello())

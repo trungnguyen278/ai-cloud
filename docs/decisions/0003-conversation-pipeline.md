@@ -1,8 +1,7 @@
 # 0003 — The conversation pipeline: Gemini Live first, a chain of free tiers behind it
 
 - **Status:** Accepted
-- **Date:** 2026-10-28
-- **Revised:** 2026-10-28: the free tier's limits, and no rotating keys or projects to pass them; then the owner's choice on privacy, with the terms it accepts.
+- **Date:** 2026-10-28, revised the same day: before its acceptance, the free tier's limits, and no rotating keys or projects to pass them; with its acceptance, the owner's choice on privacy, with the terms it accepts
 
 ## Context
 

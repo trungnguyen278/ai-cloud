@@ -57,7 +57,7 @@
    - the token endpoint and the channel would then disagree: a device with a token that its channel refuses tries again and again, or, told `revoked` while the registry holds its key, offers set-up only to be `device_taken` elsewhere;
    - it would cover only connections opened within the lag, while devices stay connected, and every module's data of the home lags by the same delivery (ADR-0009), which the worker's retries bound;
    - it would make each connection read another module's tables, which can move to a database of their own (ADR-0001).
-10. **Each hello opens a new session** (`resumed: false`) in this step. Resuming one, with its numbers and what it sent kept in Redis for `resume_window` so that another replica can take it, is the next step ([ADR-0013](0013-resuming-sessions.md)). Its first answer to an oversized message comes with it, as the robot gives its own.
+10. **Each hello opens a new session** (`resumed: false`) in this step. Resuming one, with its numbers and what it sent kept in Redis for `resume_window` so that another replica can take it, is the next step. Its first answer to an oversized message comes with it, as the robot gives its own.
 
 ## Alternatives considered
 
@@ -90,7 +90,7 @@
   - a stop takes up to `close_timeout` and `shutdown_timeout`, 8 s, within the 10 s that Docker Compose waits by default; a connection cut then gets no close of its own;
   - a device cannot have JSON nested deeper than `[devices.link] max_json_depth`, 64, read: the cloud link names no depth yet, and 64 is .NET's System.Text.Json default (`JsonReaderOptions.MaxDepth`, learn.microsoft.com, read 2026-05-27).
 - Follow-up:
-  - resuming sessions, decision 10: [ADR-0013](0013-resuming-sessions.md);
+  - resuming sessions, decision 10;
   - `update_required`, and 410 for a major version retired, with `updates`;
   - a channel of hints for each device, once one is too busy.
 
