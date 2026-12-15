@@ -23,7 +23,7 @@ This repository is one of the project's ([README](README.md#related-repositories
   - a value a protocol fixes (a version, a code, a field's limit) lives in ai-platform and, once, in the code that speaks the protocol, named and pointing to the spec;
   - a fact (a constant, a published formula) stays in the code, named, with its source;
   - a value for one deployment or one machine (an address, a credential, a key) is never committed: `config/local.toml`, which git ignores, for a setting; environment variables or the deployment's secret store for a secret.
-- No text that people see is written in code: it comes from a catalog, in the language asked for (ai-platform ADR-0002).
+- No text that people see is written in code: it comes from a catalog in `locales/`, in the language asked for, through `shared/catalog.py` (ai-platform ADR-0002 and ADR-0007).
 
 ## Task checklists
 

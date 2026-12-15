@@ -24,6 +24,7 @@ from ai_cloud.__main__ import ENVIRONMENT_ENV
 from ai_cloud.entry.api import ApiSecrets, create_app
 from ai_cloud.entry.migrate import MODULES, migrate
 from ai_cloud.entry.settings import CloudSettings
+from ai_cloud.shared.catalog import LOCALES_DIR_ENV
 from ai_cloud.shared.config import CONFIG_DIR_ENV, deep_merge, load_config
 from ai_cloud.shared.database import DATABASE_URL_ENV, create_engine
 from ai_cloud.shared.jose import SIGNING_KEYS_ENV, SigningKeys, new_signing_key
@@ -41,7 +42,7 @@ type MakeCloud = Callable[..., Awaitable[Cloud]]
 @pytest.fixture(autouse=True)
 def _clean_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     """A developer's own variables never change what the tests see."""
-    names = (CONFIG_DIR_ENV, ENVIRONMENT_ENV, PLATFORM_DIR_ENV, *SECRETS)
+    names = (CONFIG_DIR_ENV, ENVIRONMENT_ENV, LOCALES_DIR_ENV, PLATFORM_DIR_ENV, *SECRETS)
     for name in (*names, *(secret + FILE_SUFFIX for secret in SECRETS)):
         monkeypatch.delenv(name, raising=False)
 
