@@ -22,9 +22,9 @@ from typing import Any
 from uuid import UUID
 
 from ai_cloud.shared.etags import weak_etag
+from ai_cloud.shared.names import cleaned
 
 # Fixed by the app API (platform/protocols/app/schema.json).
-DISPLAY_NAME_MAX = 100  # $defs/display_name, maxLength
 MAX_IDENTITIES = 16  # $defs/account, identities' maxItems
 
 # Random bytes in a nonce (the app API's $defs/nonce), in a refresh token
@@ -266,18 +266,25 @@ def token_hash(token: str) -> bytes:
 
 
 def has_control_characters(text: str) -> bool:
-    """Whether ``text`` holds control characters, which have no place in a name and
+    """Whether ``text`` holds control characters, which have no place in an email and
     which PostgreSQL refuses in part (NUL)."""
     return any(unicodedata.category(character) == "Cc" for character in text)
 
 
 def display_name_for(sign_in: SignIn) -> str | None:
-    """The name an account starts with: the one the provider gave, or else its email
-    before the @. ``None`` if the provider gave neither."""
-    name = "".join(c for c in sign_in.name or "" if unicodedata.category(c) != "Cc").strip()
-    if not name and sign_in.email:
-        name = sign_in.email.partition("@")[0].strip()
-    return name[:DISPLAY_NAME_MAX] or None
+    """The name an account starts with: the one the provider gave, or else its email before
+    the @. ``None`` if neither shows anything, and the sign-in fails."""
+    return account_name(sign_in.name, sign_in.email)
+
+
+def account_name(name: str | None, email: str | None) -> str | None:
+    """An account's name as the cloud keeps one that it did not check: ``name``, or else
+    ``email`` before the @, each cleaned (the app API's Names). ``None`` if neither shows
+    anything."""
+    kept = cleaned(name or "")
+    if kept is None and email:
+        kept = cleaned(email.partition("@")[0])
+    return kept
 
 
 def may_manage(member: Member) -> bool:

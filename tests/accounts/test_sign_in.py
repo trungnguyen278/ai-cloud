@@ -241,9 +241,38 @@ async def test_the_token_endpoint_takes_a_form(cloud) -> None:
     assert "application/x-www-form-urlencoded" in oauth_error(response, "invalid_request")
 
 
-async def test_a_session_label_with_control_characters_is_refused(cloud) -> None:
-    response = await cloud.exchange(await cloud.id_token(), label="Pixel\u00008")
+@pytest.mark.parametrize(
+    "label",
+    ["Pixel\u00008", "\u200b ", "\ufe0fPixel", "Pixel\U000e0041", "P" * 101],
+    ids=["control", "blank", "selector-first", "tag", "long"],
+)
+async def test_a_session_label_that_breaks_the_rules_of_names_is_refused(cloud, label) -> None:
+    """Each of the app API's four rules of names, and its length."""
+    response = await cloud.exchange(await cloud.id_token(), label=label)
     assert "session_label" in oauth_error(response, "invalid_request")
+
+
+@pytest.mark.parametrize(
+    ("name", "email", "display_name"),
+    [
+        ("\u202eLinh\u2069\r\n", "linh@example.com", "Linh "),
+        ("\u200b", "minh\u202e.anh@example.com", "minh.anh"),
+        ("\ufe0f\U000e0041", None, None),
+        ("\u3164", "\u200b@example.com", None),
+    ],
+)
+async def test_an_account_starts_with_the_provider_s_name_cleaned(
+    cloud, name: str, email: str | None, display_name: str | None
+) -> None:
+    """Or else the email's before the @, or else the sign-in fails (the app API's Names)."""
+    response = await cloud.exchange(await cloud.id_token(email, name))
+    if display_name is None:
+        assert "name" in oauth_error(response, "invalid_grant")
+        [[accounts]] = await cloud.sql("SELECT count(*) FROM accounts.accounts")
+        assert accounts == 0
+        return
+    assert response.status_code == 200, response.text
+    assert (await cloud.account(response.json()))["display_name"] == display_name
 
 
 async def test_the_development_provider_is_absent_elsewhere(make_cloud) -> None:

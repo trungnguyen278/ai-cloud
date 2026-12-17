@@ -6,7 +6,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from app_api import bearer, conforms, problem
+from app_api import BREAKING_NAMES, bearer, conforms, problem
 
 from ai_cloud.accounts.adapters import development
 from ai_cloud.accounts.domain.model import MAX_IDENTITIES
@@ -63,6 +63,7 @@ async def test_if_match_changes_only_what_was_read(cloud) -> None:
         {"display_name": ""},
         {"display_name": "x" * 101},
         {"display_name": "Linh\nNguyễn"},
+        *({"display_name": name} for name in BREAKING_NAMES),
         {"languages": "vi"},
         {"languages": ["vi", "vi"]},
         {"languages": ["not a tag"]},

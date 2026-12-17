@@ -7,5 +7,7 @@
   "accounts.join.store.app_store": "App Store",
   "accounts.join.ask": "Bạn chưa có {$app}? Hãy hỏi người mời bạn cách cài đặt, rồi mở lại đường liên kết mời.",
   "accounts.join.no_code.title": "Đường liên kết này không có lời mời",
-  "accounts.join.no_code": "Có thể đường liên kết bị thiếu một phần. Hãy xin người mời bạn một đường liên kết mới."
+  "accounts.join.no_code": "Có thể đường liên kết bị thiếu một phần. Hãy xin người mời bạn một đường liên kết mới.",
+  "accounts.unnamed.home": "Nhà",
+  "accounts.unnamed.person": "Người"
 }

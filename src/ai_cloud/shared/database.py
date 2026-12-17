@@ -7,12 +7,13 @@ Alembic environment in ``migrations/``. Queries are SQL expressions, written whe
 run. There are no ORM sessions.
 """
 
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 from pydantic import Field
-from sqlalchemy import MetaData
+from sqlalchemy import ColumnElement, Connection, MetaData, Row, Select, tuple_
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
@@ -26,6 +27,11 @@ DRIVER = "postgresql+asyncpg"
 
 # Alembic's environment, which runs every module's migrations.
 MIGRATIONS_ENVIRONMENT = Path(__file__).parent / "migrations"
+
+# How many rows a migration that changes data reads at a time: one statement each, well within
+# the command timeout, whatever the table's size. A migration runs alike on every deployment, so
+# it is part of the migration, not a setting.
+MIGRATION_BATCH = 1000
 
 # Names for constraints and indexes, so that a migration names them alike on every
 # database (SQLAlchemy, "Configuring Constraint Naming Conventions").
@@ -96,3 +102,23 @@ def create_engine(url: str, settings: DatabaseSettings, application_name: str) -
             "server_settings": {"application_name": application_name},
         },
     )
+
+
+def each_row(
+    connection: Connection, query: Select[Any], *key: ColumnElement[Any]
+) -> Iterator[Row[Any]]:
+    """Each row that ``query`` selects, for a migration to change, in the order of ``key``: columns
+    that ``query`` selects, unique together and indexed. ``MIGRATION_BATCH`` rows a statement, each
+    batch those after the last row read (keyset pagination), which the index finds without reading
+    those before."""
+    after: Sequence[Any] | None = None
+    while True:
+        batch = query.order_by(*key).limit(MIGRATION_BATCH)
+        if after is not None:
+            batch = batch.where(tuple_(*key) > tuple_(*after))
+        rows = connection.execute(batch).all()
+        yield from rows
+        if len(rows) < MIGRATION_BATCH:
+            return
+        last = rows[-1]._mapping
+        after = [last[column] for column in key]

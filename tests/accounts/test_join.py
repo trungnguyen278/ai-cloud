@@ -200,6 +200,8 @@ def test_head_answers_as_get_without_the_page(client: Client) -> None:
     "join",
     [
         {"app_name": ""},
+        {"app_name": "AI\u202e App"},
+        {"app_name": "\u200b\u3000"},
         {"app_link": "join"},
         {"app_link": "aiapp://join#"},
         {"app_link": ""},

@@ -14,7 +14,6 @@ from ai_cloud.accounts.domain.model import (
     Identity,
     Session,
     Tokens,
-    has_control_characters,
 )
 from ai_cloud.accounts.routes.http import call
 from ai_cloud.accounts.service import AccountsService
@@ -30,7 +29,6 @@ from ai_cloud.shared.app_api import (
     page_request,
 )
 from ai_cloud.shared.oauth import OAuthError
-from ai_cloud.shared.problems import Problem
 from ai_cloud.shared.protocols import Schema, protocol_schema
 
 # Fixed by the app API (platform/protocols/app/README.md, and schema.json).
@@ -75,8 +73,6 @@ def account_routes(service: AccountsService, Authenticated: Any, *, development:
             if grant == TOKEN_EXCHANGE:
                 _check_form(schemas["token_exchange_request"], form)
                 label = form.get("session_label")
-                if label is not None and has_control_characters(label):
-                    raise OAuthError("invalid_request", "session_label: control characters")
                 tokens = await service.exchange(form["subject_token"], form["client_id"], label)
                 return _tokens(tokens, exchanged=True)
             if grant == REFRESH:
@@ -118,11 +114,10 @@ def account_routes(service: AccountsService, Authenticated: Any, *, development:
     @routes.patch(f"{API}/account")
     async def change_account(request: Request, principal: Authenticated) -> Response:
         body = await json_body(request, schemas["account_update"])
-        name = body.get("display_name")
-        if name is not None and has_control_characters(name):
-            raise Problem(400, "display_name: control characters")
         languages = body.get("languages")
-        changes = AccountChanges(name, None if languages is None else tuple(languages))
+        changes = AccountChanges(
+            body.get("display_name"), None if languages is None else tuple(languages)
+        )
         return _account(
             await call(service.update_account(principal, changes, condition(request, body)))
         )
@@ -169,11 +164,11 @@ def account_routes(service: AccountsService, Authenticated: Any, *, development:
 
         @routes.post(f"{API}/development/id-tokens")
         async def development_id_token(request: Request) -> Response:
+            # It takes a name as a provider gives one, which the sign-in then cleans.
             body = await json_body(request, schemas["development_id_token_request"])
-            name, email = body["display_name"], body.get("email")
-            if has_control_characters(name) or (email and has_control_characters(email)):
-                raise Problem(400, "display_name or email: control characters")
-            id_token = service.development_id_token(body["nonce"], name, email)
+            id_token = service.development_id_token(
+                body["nonce"], body["display_name"], body.get("email")
+            )
             return JSONResponse({"id_token": id_token}, 201, headers=NO_STORE)
 
     return routes
