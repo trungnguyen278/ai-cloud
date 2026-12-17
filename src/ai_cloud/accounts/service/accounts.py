@@ -115,7 +115,9 @@ class AccountsService:
                     if owner is None:
                         display_name = display_name_for(sign_in)
                         if display_name is None:
-                            raise InvalidGrant("the ID token gives neither a name nor an email")
+                            raise InvalidGrant(
+                                "the ID token gives no name or email that shows something"
+                            )
                         account_id = uuid.uuid7()
                         identity = Identity(
                             uuid.uuid7(), sign_in.provider, sign_in.subject, email, moment

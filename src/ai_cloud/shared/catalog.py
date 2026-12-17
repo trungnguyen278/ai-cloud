@@ -18,6 +18,7 @@ from typing import Any
 from babel import Locale, UnknownLocaleError
 from messageformat2 import Message
 
+from ai_cloud.shared.names import shown
 from ai_cloud.shared.protocols import Unreadable, read_json
 
 log = logging.getLogger(__name__)
@@ -139,6 +140,7 @@ class Catalog:
         return self._format(message_id, values, isolated=False)
 
     def _format(self, message_id: str, values: dict[str, Any], *, isolated: bool) -> str:
+        values = _shown(values)
         for language, locale in self._locales.items():
             source = self._catalogs[language].get(message_id)
             if source is None:
@@ -153,6 +155,18 @@ class Catalog:
         # The catalogs' checks keep a message from being missing in English, or wrong there.
         log.error("no language gives a message", extra={"message_id": message_id})
         return message_id
+
+
+def _shown(values: dict[str, Any]) -> dict[str, Any]:
+    """``values``, each string as every side shows one, isolated or not (ai-platform's ADR-0021,
+    which amends ADR-0020's decision 2): a line break as a space, and without the characters that
+    could end its isolation or turn the message around. A caller gives a name that shows something,
+    its kind's fallback if need be (the app API's Names): one that shows nothing is left out, as a
+    missing value is."""
+    shows = {
+        key: shown(value) if isinstance(value, str) else value for key, value in values.items()
+    }
+    return {key: value for key, value in shows.items() if value is not None}
 
 
 @cache  # as many as the catalogs' messages

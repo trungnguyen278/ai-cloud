@@ -8,7 +8,7 @@ import uuid
 from typing import Any
 
 import pytest
-from app_api import DEVICE_NAME, Cloud, bearer, conforms, once, problem
+from app_api import BREAKING_NAMES, DEVICE_NAME, Cloud, bearer, conforms, once, problem
 from device import Device
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -757,6 +757,7 @@ async def test_renaming_what_the_home_does_not_hold_finds_nothing(cloud) -> None
         {"name": "Bi\n"},
         {"name": "Bi\u0085"},
         {"name": "\u0000"},
+        *({"name": name} for name in BREAKING_NAMES),
     ],
 )
 async def test_a_name_is_checked(cloud, body: dict[str, Any]) -> None:

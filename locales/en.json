@@ -7,5 +7,7 @@
   "accounts.join.store.app_store": "App Store",
   "accounts.join.ask": "Don't have {$app} yet? Ask the person who invited you how to get it, then open the invitation's link again.",
   "accounts.join.no_code.title": "This link has no invitation",
-  "accounts.join.no_code": "Part of it may be missing. Ask the person who invited you for a new link."
+  "accounts.join.no_code": "Part of it may be missing. Ask the person who invited you for a new link.",
+  "accounts.unnamed.home": "Home",
+  "accounts.unnamed.person": "Person"
 }

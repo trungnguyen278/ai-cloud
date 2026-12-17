@@ -7,7 +7,7 @@ import uuid
 
 import httpx2
 import pytest
-from app_api import bearer, conforms, once, problem
+from app_api import BREAKING_NAMES, bearer, conforms, once, problem
 from sqlalchemy import text
 
 from ai_cloud.accounts.api import Accounts, Membership, Role
@@ -36,7 +36,14 @@ async def test_a_profile_has_a_name_and_no_role(cloud) -> None:
 
 
 @pytest.mark.parametrize(
-    "body", [{}, {"display_name": ""}, {"display_name": "x" * 101}, {"display_name": "Bà\n"}]
+    "body",
+    [
+        {},
+        {"display_name": ""},
+        {"display_name": "x" * 101},
+        {"display_name": "Bà\n"},
+        *({"display_name": name} for name in BREAKING_NAMES),
+    ],
 )
 async def test_a_profile_is_checked(cloud, body: dict[str, str]) -> None:
     tokens = await cloud.sign_in()
@@ -268,6 +275,7 @@ async def test_if_match_changes_only_the_person_who_was_read(cloud) -> None:
         {},
         {"display_name": ""},
         {"display_name": "x\n"},
+        *({"display_name": name} for name in BREAKING_NAMES),
         {"role": "owner"},
         {"role": "root"},
         {"role": None},

@@ -103,14 +103,15 @@ class OidcProvider:
             provider=self.name,
             subject=subject,
             email=email if _text(email) and verified else None,
-            name=name if _text(name) else None,
+            # Cleaned as the name that the account starts with (the app API's Names).
+            name=name if isinstance(name, str) else None,
             issue_time=datetime.fromtimestamp(issued, UTC),
             nonce=nonce,
         )
 
 
 def _text(value: Any) -> bool:
-    """Whether a claim is text the cloud keeps: a string, without control characters."""
+    """Whether an email is text the cloud keeps: a string, without control characters."""
     return isinstance(value, str) and bool(value) and not has_control_characters(value)
 
 

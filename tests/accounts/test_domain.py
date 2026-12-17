@@ -6,7 +6,6 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from ai_cloud.accounts.domain.model import (
-    DISPLAY_NAME_MAX,
     Invitation,
     Member,
     Role,
@@ -21,6 +20,7 @@ from ai_cloud.accounts.domain.model import (
     new_refresh_token,
     token_hash,
 )
+from ai_cloud.shared.names import NAME_MAX
 from ai_cloud.shared.protocols import protocol_schema
 
 
@@ -32,13 +32,20 @@ def sign_in(name: str | None, email: str | None) -> SignIn:
     ("name", "email", "display_name"),
     [
         ("Linh", "linh@example.com", "Linh"),
-        ("  Linh Nguyễn \n", None, "Linh Nguyễn"),
+        # Cleaned as the app API's Names say: each line break shows as a space, and spaces stay.
+        ("  Linh Nguy\u1ec5n \n", None, "  Linh Nguy\u1ec5n  "),
         ("Li\u0000nh", None, "Linh"),
+        ("\u202eLinh\u2069", None, "Linh"),
+        ("\ufe0fLinh\U000e0041", None, "Linh"),
+        ("x" * 150, None, "x" * NAME_MAX),
+        # A name that shows nothing is the email's before the @, cleaned alike.
         (None, "minh.anh@example.com", "minh.anh"),
         ("\u0007 ", "minh.anh@example.com", "minh.anh"),
-        ("x" * 150, None, "x" * DISPLAY_NAME_MAX),
+        ("\u200b", "minh\u202e.anh@example.com", "minh.anh"),
+        ("", "y" * 150 + "@example.com", "y" * NAME_MAX),
         (None, None, None),
         ("", "@example.com", None),
+        ("\u3164", "\u200b\u2800@example.com", None),
     ],
 )
 def test_the_name_an_account_starts_with(

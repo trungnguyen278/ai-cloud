@@ -2,10 +2,12 @@
 """The migrations, each test on a new database beside the tests' own."""
 
 import asyncio
+import json
 import shutil
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +20,7 @@ from sqlalchemy import Column, Connection, Text, inspect, text
 from ai_cloud.accounts.db.tables import MIGRATIONS as ACCOUNTS
 from ai_cloud.devices.db.tables import MIGRATIONS as DEVICES
 from ai_cloud.entry.migrate import MODULES, alembic_config, migrate, revise
+from ai_cloud.shared import database
 from ai_cloud.shared.database import (
     DatabaseSettings,
     Migrations,
@@ -107,11 +110,11 @@ NEWEST = {
             "refresh_tokens",
             "sessions",
         ],
-        "accounts_0004",
+        "accounts_0005",
     ),
     DEVICES.schema: (
         ["alembic_version", "challenges", "devices", "idempotency_keys", "keys"],
-        "devices_0004",
+        "devices_0005",
     ),
     UPDATES.schema: (["alembic_version", "link_lowests", "software_lowests"], "updates_0001"),
 }
@@ -187,6 +190,227 @@ def test_a_device_registered_before_names_has_no_name(
     assert version["default"] is None
 
 
+RLO, PDI, LS = chr(0x202E), chr(0x2069), chr(0x2028)  # an override, an isolate's end, a break
+ZWSP, FILLER, BRAILLE = chr(0x200B), chr(0x3164), chr(0x2800)  # each shows nothing
+VS16 = chr(0xFE0F)  # a variation selector
+TAG_X = chr(0xE0078)  # a tag, outside a flag
+
+
+def _insert(connection: Connection, table: str, **row: Any) -> None:
+    columns = ", ".join(row)
+    values = ", ".join(f":{column}" for column in row)
+    connection.execute(text(f"INSERT INTO {table} ({columns}) VALUES ({values})"), row)
+
+
+def test_the_names_kept_before_their_rules_are_cleaned(
+    fresh: str, settings: DatabaseSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each name and label that breaks the app API's rules of names, cleaned as its Names say,
+    with a new version; and each that meets them, as it was (ai-platform's ADR-0021, decision 2).
+    Two rows a batch, so that each table takes several.
+    """
+    monkeypatch.setattr(database, "MIGRATION_BATCH", 2)
+    ids = {name: uuid.uuid4() for name in ("linh", "minh", "an", "nameless", "mailless")}
+    homes = {name: uuid.uuid4() for name in ("kept", "broken", "blank", "german")}
+    people = {name: uuid.uuid4() for name in ("linh", "minh", "ba", "blank", "tagged")}
+    sessions = {name: uuid.uuid4() for name in ("kept", "broken", "blank", "none")}
+    devices = {name: uuid.uuid4() for name in ("kept", "broken", "blank", "none")}
+    keys = {name: uuid.uuid4() for name in ("home", "blank-home", "kept", "person", "blank")}
+    moment = datetime.now(UTC)
+
+    def accounts(connection: Connection) -> None:
+        for name, display_name, email, languages, version in [
+            ("linh", "Linh", "linh@example.com", ["vi"], 3),
+            ("minh", RLO + "Minh\n", "minh@example.com", ["vi"], 1),
+            ("an", ZWSP, "an.nguyen@example.com", ["en"], 1),
+            ("nameless", ZWSP, None, ["vi"], 1),
+            ("mailless", " ", ZWSP + "@example.com", ["fr", "en"], 1),
+        ]:
+            _insert(
+                connection,
+                "accounts.accounts",
+                id=ids[name],
+                display_name=display_name,
+                email=email,
+                languages=languages,
+                version=version,
+                create_time=moment,
+            )
+        for name, home_name, languages in [
+            ("kept", "Nhà Linh", ["vi"]),
+            ("broken", "Nhà" + LS + "Minh", ["vi"]),
+            ("blank", FILLER, ["vi", "en"]),
+            ("german", ZWSP, ["de"]),
+        ]:
+            _insert(
+                connection,
+                "accounts.homes",
+                id=homes[name],
+                name=home_name,
+                time_zone="Asia/Ho_Chi_Minh",
+                languages=languages,
+                version=1,
+                create_time=moment,
+            )
+        for name, home, account, display_name, role in [
+            ("linh", "kept", "linh", "Linh", "owner"),
+            ("minh", "kept", "minh", ZWSP, "member"),
+            ("ba", "kept", None, VS16 + VS16 + "Bà", None),
+            ("blank", "blank", None, BRAILLE, None),
+            ("tagged", "broken", "nameless", "Bi" + TAG_X, "owner"),
+        ]:
+            _insert(
+                connection,
+                "accounts.members",
+                id=people[name],
+                home_id=homes[home],
+                account_id=account and ids[account],
+                display_name=display_name,
+                role=role,
+                version=1,
+                create_time=moment,
+            )
+        for name, label in [
+            ("kept", "Pixel 8"),
+            ("broken", "Pixel" + RLO + " 8"),
+            ("blank", ZWSP),
+            ("none", None),
+        ]:
+            _insert(
+                connection,
+                "accounts.sessions",
+                id=sessions[name],
+                account_id=ids["linh"],
+                client_id="ai-app",
+                label=label,
+                create_time=moment,
+                last_use_time=moment,
+            )
+        # The first answers to a home's creation and a profile's, kept for retries.
+        for name, person, answer in [
+            ("home", "tagged", {"id": str(homes["broken"]), "name": "Nhà" + LS + "Minh"}),
+            ("blank-home", "blank", {"id": str(homes["blank"]), "name": FILLER}),
+            ("kept", "linh", {"id": str(homes["kept"]), "name": "Nhà Linh"}),
+            ("person", "ba", {"id": str(people["ba"]), "display_name": VS16 + "Bà"}),
+            ("blank", "blank", {"id": str(people["blank"]), "display_name": BRAILLE}),
+        ]:
+            _insert(
+                connection,
+                "accounts.idempotency_keys",
+                account_id=ids["linh"],
+                key=keys[name],
+                fingerprint=b"f",
+                member_id=people[person],
+                answer=json.dumps(answer),
+                create_time=moment,
+            )
+
+    def devices_of(connection: Connection) -> None:
+        for name, device_name, version in [
+            ("kept", "Robot", 1),
+            ("broken", "Ro" + RLO + "bot", 4),
+            ("blank", ZWSP, 1),
+            ("none", None, 1),
+        ]:
+            _insert(
+                connection,
+                "devices.devices",
+                id=devices[name],
+                home_id=homes["kept"],
+                create_time=moment,
+                name=device_name,
+                version=version,
+            )
+        for name, device_name in [("broken", "Ro" + RLO + "bot"), ("blank", ZWSP)]:
+            _insert(
+                connection,
+                "devices.idempotency_keys",
+                account_id=ids["linh"],
+                key=uuid.uuid4(),
+                fingerprint=b"f",
+                home_id=homes["kept"],
+                device_id=devices[name],
+                status=201,
+                answer=json.dumps({"id": str(devices[name]), "name": device_name, "version": 1}),
+                create_time=moment,
+            )
+
+    async def before() -> None:
+        engine = create_engine(fresh, settings, "ai-cloud tests")
+        try:
+            async with engine.begin() as connection:
+                for module, revision, rows in [
+                    (ACCOUNTS, "accounts_0004", accounts),
+                    (DEVICES, "devices_0004", devices_of),
+                ]:
+                    await connection.run_sync(
+                        lambda sync, module=module, revision=revision: command.upgrade(
+                            alembic_config(module, sync, MODULES), revision
+                        )
+                    )
+                    await connection.run_sync(rows)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(before())
+    asyncio.run(migrate(fresh, settings))
+
+    def rows(query: str) -> dict[Any, tuple[Any, ...]]:
+        found = _on(fresh, settings, lambda connection: connection.execute(text(query)).all())
+        return {uuid.UUID(str(row[0])): tuple(row[1:]) for row in found}
+
+    assert rows("SELECT id, display_name, version FROM accounts.accounts") == {
+        ids["linh"]: ("Linh", 3),
+        ids["minh"]: ("Minh ", 2),
+        # Without a name that shows, the email's before the @, or else the word for a person.
+        ids["an"]: ("an.nguyen", 2),
+        ids["nameless"]: ("Người", 2),
+        ids["mailless"]: ("Person", 2),
+    }
+    assert rows("SELECT id, name, version FROM accounts.homes") == {
+        homes["kept"]: ("Nhà Linh", 1),
+        homes["broken"]: ("Nhà Minh", 2),
+        # The word for a home, in the first of its languages that the catalogs have.
+        homes["blank"]: ("Nhà", 2),
+        homes["german"]: ("Home", 2),
+    }
+    assert rows("SELECT id, display_name, version FROM accounts.members") == {
+        people["linh"]: ("Linh", 1),
+        # A person's name is their account's, a profile's the word for a person.
+        people["minh"]: ("Minh ", 2),
+        people["ba"]: ("Bà", 2),
+        people["blank"]: ("Người", 2),
+        people["tagged"]: ("Bi", 2),
+    }
+    assert rows("SELECT id, label FROM accounts.sessions") == {
+        sessions["kept"]: ("Pixel 8",),
+        sessions["broken"]: ("Pixel 8",),
+        sessions["blank"]: (None,),
+        sessions["none"]: (None,),
+    }
+    answers = rows("SELECT key, answer FROM accounts.idempotency_keys")
+    assert {key: answer for key, (answer,) in answers.items()} == {
+        keys["home"]: {"id": str(homes["broken"]), "name": "Nhà Minh"},
+        # One that shows nothing is what it names, as it is now.
+        keys["blank-home"]: {"id": str(homes["blank"]), "name": "Nhà"},
+        keys["kept"]: {"id": str(homes["kept"]), "name": "Nhà Linh"},
+        keys["person"]: {"id": str(people["ba"]), "display_name": "Bà"},
+        keys["blank"]: {"id": str(people["blank"]), "display_name": "Người"},
+    }
+    assert rows("SELECT id, name, version FROM devices.devices") == {
+        devices["kept"]: ("Robot", 1),
+        devices["broken"]: ("Robot", 5),
+        # A device without a name, which the app names for its kind.
+        devices["blank"]: (None, 2),
+        devices["none"]: (None, 1),
+    }
+    answers = rows("SELECT device_id, answer FROM devices.idempotency_keys")
+    assert {key: answer for key, (answer,) in answers.items()} == {
+        devices["broken"]: {"id": str(devices["broken"]), "name": "Robot", "version": 1},
+        devices["blank"]: {"id": str(devices["blank"]), "version": 1},
+    }
+
+
 def test_a_revision_is_written_from_what_the_tables_lack(
     fresh: str, settings: DatabaseSettings, tmp_path: Path
 ) -> None:
@@ -199,9 +423,9 @@ def test_a_revision_is_written_from_what_the_tables_lack(
     module = replace(ACCOUNTS, metadata=tables, directory=directory)
     written = asyncio.run(revise(fresh, settings, module, "Add pronouns", modules=[module]))
     assert written.parent == directory
-    assert written.name.startswith("accounts_0005_")
+    assert written.name.startswith("accounts_0006_")
     source = written.read_text(encoding="utf-8")
     assert source.startswith("# SPDX-License-Identifier: MIT\n")
-    assert "revision = 'accounts_0005'" in source
-    assert "down_revision = 'accounts_0004'" in source
+    assert "revision = 'accounts_0006'" in source
+    assert "down_revision = 'accounts_0005'" in source
     assert "op.add_column('accounts', sa.Column('pronouns'" in source

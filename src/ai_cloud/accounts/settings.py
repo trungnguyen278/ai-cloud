@@ -3,11 +3,12 @@
 
 from typing import Annotated, Self
 
-from pydantic import Field, model_validator
+from pydantic import AfterValidator, Field, model_validator
 
 from ai_cloud.shared.config import Settings
 from ai_cloud.shared.jose import JwksSettings
 from ai_cloud.shared.languages import SHORTEST_LIMIT
+from ai_cloud.shared.protocols import protocol_schema
 from ai_cloud.shared.rates import AddressRateSettings, RateSettings
 
 # Bounds the app API sets on what the cloud answers (platform/protocols/app/schema.json).
@@ -16,6 +17,16 @@ _TOKEN_RESPONSE_MAX = 86400  # $defs/token_response, expires_in
 
 Text = Annotated[str, Field(min_length=1)]
 StorePage = Annotated[str, Field(pattern=r"^(https://\S+)?$")]
+
+
+def _name(value: str) -> str:
+    if protocol_schema("app", "name").problem(value) is not None:
+        raise ValueError("breaks the rules of a name (the app API's Names)")
+    return value
+
+
+# A name that people see, which follows the rules of every name (the app API's Names).
+Name = Annotated[str, AfterValidator(_name)]
 
 
 class GoogleSettings(Settings):
@@ -39,7 +50,7 @@ class DevelopmentSettings(Settings):
 
 class JoinSettings(Settings):
     # The app's name, as people see it on their phone.
-    app_name: Text
+    app_name: Name
     # The app's own link to the screen where a person joins a home, to which the page adds "#" and
     # the invitation's code.
     app_link: Annotated[str, Field(pattern=r"^[a-z][a-z0-9+.-]*://[^\s#]+$")]

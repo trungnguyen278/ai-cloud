@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from app_api import Cloud, bearer, conforms, once, problem
+from app_api import BREAKING_NAMES, Cloud, bearer, conforms, once, problem
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
@@ -58,6 +58,7 @@ async def test_creating_a_home(cloud) -> None:
         {**HOME, "name": "Nhà\nLinh"},
         {**HOME, "name": "Nhà Linh\n"},
         {**HOME, "name": "Nhà\u0085Linh"},
+        *({**HOME, "name": name} for name in BREAKING_NAMES),
         {**HOME, "time_zone": "../etc/passwd"},
         {**HOME, "time_zone": "Mars/Olympus_Mons"},
         {**HOME, "time_zone": "localtime"},
@@ -382,6 +383,7 @@ async def test_if_match_changes_only_the_home_that_was_read(cloud) -> None:
         {"name": ""},
         {"name": "x\ny"},
         {"name": "x\n"},
+        *({"name": name} for name in BREAKING_NAMES),
         {"time_zone": "Mars/Olympus_Mons"},
         {"languages": []},
     ],

@@ -23,6 +23,9 @@ EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange"
 ID_TOKEN = "urn:ietf:params:oauth:token-type:id_token"
 # The name a device gives itself at set-up, which the app relays with its registration.
 DEVICE_NAME = "Robot"
+# Names that each break one of the app API's four rules of names (README.md, Names), which every
+# request refuses: an override, characters that show nothing alone, a selector first, a stray tag.
+BREAKING_NAMES = ["Bi\u202e", "\u200b\u3000", "\ufe0fBi", "Bi\U000e0041"]
 
 
 def conforms(response: httpx2.Response, definition: str) -> dict[str, Any]:

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 """ai-platform's test vectors (``platform/vectors/``, its README says how to run them): texts
 that every side's JSON reader takes or refuses alike, messages that every side's schema
-checks find valid or invalid alike, and versions that every side orders alike, each within
-the file's ``seconds``."""
+checks find valid or invalid alike, versions that every side orders alike, and values that every
+side shows alike, each within the file's ``seconds``."""
 
 import json
 import time
@@ -12,6 +12,8 @@ from typing import Any
 
 import pytest
 
+from ai_cloud.shared.catalog import Catalog
+from ai_cloud.shared.names import shown
 from ai_cloud.shared.protocols import Unreadable, platform_dir, protocol_schema, read_json
 from ai_cloud.updates.domain.lowests import Lowests
 from ai_cloud.updates.domain.versions import Version, read_version
@@ -27,6 +29,7 @@ def _file(name: str) -> dict[str, Any]:
 READING = _file("reading")
 VALIDATING = _file("validating")
 VERSIONS = _file("versions")
+SHOWING = _file("showing")
 
 
 def _bytes(vector: dict[str, Any]) -> bytes:
@@ -100,6 +103,26 @@ def test_each_message_is_checked_as_every_side_checks_it(vector: dict[str, Any])
         # names the only one that the vector breaks (its README, Running them).
         assert problem is not None
         assert vector["keyword"] in problem, problem
+
+
+@pytest.mark.parametrize("vector", _ids(SHOWING))
+def test_each_value_is_shown_as_every_side_shows_it(vector: dict[str, Any]) -> None:
+    """Alone, and as a value of a message, isolated or not; one that shows nothing as a missing
+    value, which a message shows as its id."""
+    catalog = Catalog({"en": {"a.value": "{$value}"}}, [])
+    value, shows = vector["text"], vector["shows"]
+    started = time.perf_counter()
+    alone = shown(value)
+    plain = catalog.plain_text("a.value", value=value)
+    isolated = catalog.text("a.value", value=value)
+    assert time.perf_counter() - started <= SHOWING["seconds"]
+    assert alone == shows
+    if shows is None:
+        assert plain == isolated == catalog.text("a.value") == "a.value"
+    else:
+        assert plain == shows
+        # First strong isolate, then pop directional isolate (UAX #9, 2.7), around it alone.
+        assert isolated == chr(0x2068) + shows + chr(0x2069)
 
 
 @pytest.mark.parametrize("vector", _ids(VERSIONS))
