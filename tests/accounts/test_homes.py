@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from app_api import BREAKING_NAMES, Cloud, bearer, conforms, once, problem
+from app_api import BREAKING_NAMES, Cloud, bearer, conforms, once, problem, spaced
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
@@ -825,3 +825,41 @@ async def test_the_example_runs_as_it_says(make_cloud) -> None:
         assert response.status_code == answer["status"], (target, response.text)
         if "message" in answer:
             learn(answer["message"], response.json())
+
+
+async def test_a_name_is_kept_trimmed(cloud) -> None:
+    tokens = await cloud.sign_in()
+    home = await cloud.create_home(tokens, name=spaced("Nhà Linh"))
+    assert home["name"] == "Nhà Linh"
+    assert (await cloud.home(tokens, home))["name"] == "Nhà Linh"
+    response = await cloud.http.patch(
+        f"/app/v1/homes/{home['id']}", json={"name": spaced("Nhà")}, headers=bearer(tokens)
+    )
+    assert conforms(response, "home")["name"] == "Nhà"
+    assert (await cloud.home(tokens, home))["name"] == "Nhà"
+
+
+async def test_the_names_example_runs_as_it_says(cloud) -> None:
+    """The cloud trims the names that it keeps (the app API 1.15, examples/names.json)."""
+    example = json.loads(
+        (platform_dir() / "app" / "examples" / "names.json").read_text(encoding="utf-8")
+    )
+    tokens = await cloud.sign_in("linh@example.com", "Linh")
+    # As its first note says, Linh has set her languages.
+    languages = await cloud.http.patch(
+        "/app/v1/account", json={"languages": ["vi", "en"]}, headers=bearer(tokens)
+    )
+    assert languages.json()["etag"] == 'W/"2"'
+    # What the cloud makes up, and the identity of the example's provider, aside.
+    made_up = {"id", "member_id", "create_time", "identities"}
+    messages = [message for message in example["messages"] if "note" not in message]
+    for request, answer in zip(messages[::2], messages[1::2], strict=True):
+        method, target = request["request"].split(" ", 1)
+        headers = {**bearer(tokens), **request.get("headers", {})}
+        response = await cloud.http.request(
+            method, target, json=request["message"], headers=headers
+        )
+        assert response.status_code == answer["status"], response.text
+        answered = {key: value for key, value in response.json().items() if key not in made_up}
+        expected = {key: value for key, value in answer["message"].items() if key not in made_up}
+        assert answered == expected

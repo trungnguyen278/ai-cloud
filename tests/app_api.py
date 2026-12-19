@@ -28,6 +28,13 @@ DEVICE_NAME = "Robot"
 BREAKING_NAMES = ["Bi\u202e", "\u200b\u3000", "\ufe0fBi", "Bi\U000e0041"]
 
 
+def spaced(name: str) -> str:
+    """``name`` with white space and a selector at its start and white space at its end,
+    which meet the rules of names, and which the cloud does not keep: it keeps ``name``
+    (the app API 1.15, Names)."""
+    return "\u3000\ufe0f " + name + " \u00a0"
+
+
 def conforms(response: httpx2.Response, definition: str) -> dict[str, Any]:
     """The response's body, once it matches ``definition`` of the app API's schema, and
     what the schema tells apart of the cloud's bodies."""

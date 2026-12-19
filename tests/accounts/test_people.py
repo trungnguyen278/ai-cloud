@@ -7,7 +7,7 @@ import uuid
 
 import httpx2
 import pytest
-from app_api import BREAKING_NAMES, bearer, conforms, once, problem
+from app_api import BREAKING_NAMES, bearer, conforms, once, problem, spaced
 from sqlalchemy import text
 
 from ai_cloud.accounts.api import Accounts, Membership, Role
@@ -487,3 +487,21 @@ async def test_another_module_learns_what_an_account_is_in_a_home(cloud) -> None
     finally:
         await redis.aclose()
         await engine.dispose()
+
+
+async def test_a_name_is_kept_trimmed(cloud) -> None:
+    family = await cloud.family()
+    profile = await cloud.add_profile(family.owner, family.home, spaced("Bà Ngoại"))
+    assert profile["display_name"] == "Bà Ngoại"
+    response = await cloud.http.patch(
+        f"{family.path}/members/{family.ids['member']}",
+        json={"display_name": spaced("Minh")},
+        headers=bearer(family.owner),
+    )
+    assert conforms(response, "member")["display_name"] == "Minh"
+    names = {
+        person["id"]: person["display_name"]
+        for person in await cloud.members(family.owner, family.home)
+    }
+    assert names[profile["id"]] == "Bà Ngoại"
+    assert names[family.ids["member"]] == "Minh"

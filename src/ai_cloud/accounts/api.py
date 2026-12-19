@@ -93,6 +93,7 @@ class Accounts:
             nonce_rate=RedisRateLimiter(redis, NONCE_RATE_PREFIX, settings.nonce_rate),
             sign_ins=sign_ins,
             development=development,
+            catalogs=catalogs,
         )
         self._homes = HomesService(
             settings=settings,

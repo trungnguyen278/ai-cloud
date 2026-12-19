@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: MIT
-"""Values that people write: what the cloud shows of one, and how it cleans a name that it did not
-check (ai-platform's ADR-0021; the app API's Names, platform/protocols/app/README.md).
+"""Values that people write: what the cloud shows of one, how it trims a name that it keeps, and
+how it cleans a name that it did not check (ai-platform's ADR-0021; the app API's Names,
+platform/protocols/app/README.md).
 
 A name that a request sets is checked by the app API's schema, whose ``$defs/name`` writes four
 rules as four patterns. Their characters are written here once more, as code points, for what a
-schema cannot do: show a value, and clean a name. tests/shared/test_names.py holds them to the
-patterns of the pinned schema, at every code point.
+schema cannot do: show a value, trim a name, and clean one. tests/shared/test_names.py holds them
+to the patterns of the pinned schema, at every code point.
 """
 
 import re
@@ -80,9 +81,27 @@ BLANK = _code_points(
     )
 )
 
+# White space, which a kept name loses at its ends: Unicode 18.0's White_Space (PropList.txt,
+# PropList-18.0.0.txt of 2026-08-07, read on 2026-12-20). All of it shows nothing (rule 2).
+WHITE_SPACE = _code_points(
+    (
+        (0x0009, 0x000D),
+        (0x0020, 0x0020),
+        (0x0085, 0x0085),
+        (0x00A0, 0x00A0),
+        (0x1680, 0x1680),
+        (0x2000, 0x200A),
+        (0x2028, 0x2029),
+        (0x202F, 0x202F),
+        (0x205F, 0x205F),
+        (0x3000, 0x3000),
+    )
+)
+
 # Rule 3, $defs/name's third pattern: the variation selectors (PropList.txt, Variation_Selector),
 # one at most after a character, and none first.
-SELECTORS = _code_points(((0x180B, 0x180D), (0x180F, 0x180F), (0xFE00, 0xFE0F), (0xE0100, 0xE01EF)))
+_SELECTORS: _Ranges = ((0x180B, 0x180D), (0x180F, 0x180F), (0xFE00, 0xFE0F), (0xE0100, 0xE01EF))
+SELECTORS = _code_points(_SELECTORS)
 
 # Rule 4, $defs/name's fourth pattern: the tag characters come only in a flag, U+1F3F4, then 3 to 7
 # tags of digits and small letters, then U+E007F (UTS #51, Annex C.1).
@@ -104,6 +123,12 @@ _FLAGS_AND_TAGS = re.compile(
     f"({re.escape(chr(FLAG))}{_class(_FLAG_TAGS)}{{{FLAG_TAGS_MIN},{FLAG_TAGS_MAX}}}"
     f"{re.escape(chr(CANCEL_TAG))})|{_class(_TAGS)}"
 )
+# What a trim removes from the start of a name, and from its end.
+_STARTING = "".join(map(chr, sorted(WHITE_SPACE | SELECTORS)))
+_ENDING = "".join(map(chr, sorted(WHITE_SPACE)))
+# A selector, then the selectors that follow it, which go. A run of selectors is matched whole, and
+# the match fails at once anywhere else: the time is linear in the text.
+_SELECTOR_RUNS = re.compile(f"({_class(_SELECTORS)}){_class(_SELECTORS)}+")
 
 
 def shown(value: str) -> str | None:
@@ -116,18 +141,23 @@ def shown(value: str) -> str | None:
     return shows if shows.translate(_UNSEEN) else None
 
 
+def trimmed(name: str) -> str:
+    """``name`` as the cloud keeps every name and label: without the white space and the variation
+    selectors that start it, before its first other character, and without the white space that
+    ends it (the app API 1.15's Names; ADR-0021, decision 2, revised on 2026-12-18). A name that
+    meets ``$defs/name`` still does: the trim removes only characters that show nothing, leaves no
+    selector first, and moves none of the others."""
+    return name.lstrip(_STARTING).rstrip(_ENDING)
+
+
 def cleaned(name: str) -> str | None:
     """``name`` as the cloud keeps a name that it did not check: cut to ``NAME_MAX`` characters,
-    shown, then without the tags outside a flag, and then without each selector that starts it or
+    shown, then without the tags outside a flag, trimmed, and then without each selector that
     follows another selector, so that it meets ``$defs/name``. ``None`` when it shows nothing, for
     which the caller takes what a missing name of its kind takes (ADR-0021, decision 2)."""
     shows = shown(name[:NAME_MAX])
     if shows is None:
         return None
-    kept: list[str] = []
-    for character in _FLAGS_AND_TAGS.sub(lambda found: found[1] or "", shows):
-        if ord(character) in SELECTORS and (not kept or ord(kept[-1]) in SELECTORS):
-            continue
-        kept.append(character)
-    # Tags and selectors show nothing, so what showed something still does.
-    return "".join(kept)
+    untagged = _FLAGS_AND_TAGS.sub(lambda found: found[1] or "", shows)
+    # Tags, white space and selectors show nothing, so what showed something still does.
+    return _SELECTOR_RUNS.sub(lambda found: found[1], trimmed(untagged))

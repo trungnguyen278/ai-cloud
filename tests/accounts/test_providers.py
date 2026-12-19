@@ -3,6 +3,7 @@
 
 import json
 import time
+from collections.abc import Callable
 from typing import Any
 
 import httpx2
@@ -37,9 +38,10 @@ def provider(handler: Any = google_keys) -> OidcProvider:
     return google.google(http, [CLIENT_ID], JWKS, leeway=30)
 
 
-def token(key: Any = KEY, algorithm: str = "RS256", kid: str = KID, **changes: Any) -> str:
+def claims(**changes: Any) -> dict[str, Any]:
+    """A Google ID token's claims, with ``changes``; a claim changed to ``None`` is left out."""
     now = int(time.time())
-    claims = {
+    given = {
         "iss": "https://accounts.google.com",
         "aud": CLIENT_ID,
         "sub": "100000000000000000001",
@@ -51,9 +53,11 @@ def token(key: Any = KEY, algorithm: str = "RS256", kid: str = KID, **changes: A
         "exp": now + 3600,
         **changes,
     }
-    return jwt.encode(
-        {k: v for k, v in claims.items() if v is not None}, key, algorithm, {"kid": kid}
-    )
+    return {k: v for k, v in given.items() if v is not None}
+
+
+def token(key: Any = KEY, algorithm: str = "RS256", kid: str = KID, **changes: Any) -> str:
+    return jwt.encode(claims(**changes), key, algorithm, {"kid": kid})
 
 
 async def test_a_google_id_token() -> None:
@@ -76,6 +80,10 @@ async def test_a_google_id_token() -> None:
         ({"sub": 100}, "refused"),
         ({"nonce": 7}, "malformed"),
         ({"iat": "yesterday"}, "refused"),
+        # What no side holds, read as every body is (ai-platform's ADR-0014).
+        ({"name": "Linh\ud800"}, "malformed"),
+        ({"email": "x\u0000@example.com"}, "malformed"),
+        ({"extra": json.loads("[" * 64 + "]" * 64)}, "malformed"),
     ],
 )
 async def test_what_a_google_id_token_must_be(changes: dict[str, Any], says: str) -> None:
@@ -83,11 +91,26 @@ async def test_what_a_google_id_token_must_be(changes: dict[str, Any], says: str
         await provider().verify(token(**changes))
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param(lambda: json.dumps(claims())[:-1] + ', "name": "Bi"}', id="repeated"),
+        pytest.param(lambda: json.dumps([claims()]), id="array"),
+    ],
+)
+async def test_claims_that_are_no_json_object_are_refused(payload: Callable[[], str]) -> None:
+    """Claims that ``json`` reads, but not as one object of distinct names (RFC 7519, section 4),
+    signed as Google signs its tokens."""
+    signed = jwt.api_jws.encode(payload().encode(), KEY, "RS256", {"kid": KID})
+    with pytest.raises(InvalidGrant, match="malformed"):
+        await provider().verify(signed)
+
+
 async def test_an_email_counts_once_google_has_checked_it() -> None:
     for verified in (False, "false", None):
         assert (await provider().verify(token(email_verified=verified))).email is None
     assert (await provider().verify(token(email_verified="true"))).email == "linh@example.com"
-    assert (await provider().verify(token(email="x\u0000@example.com"))).email is None
+    assert (await provider().verify(token(email="x\u0007@example.com"))).email is None
 
 
 async def test_a_token_google_did_not_sign_is_refused() -> None:
@@ -97,9 +120,8 @@ async def test_a_token_google_did_not_sign_is_refused() -> None:
     with pytest.raises(InvalidGrant, match="unknown key"):
         await provider().verify(token(other, kid="other"))
     # Google's public key, used as a shared secret (RFC 8725, 2.1).
-    claims = jwt.decode(token(), options={"verify_signature": False})
     with pytest.raises(InvalidGrant, match="wrong algorithm"):
-        await provider().verify(hs256(claims, public_pem(KEY), kid=KID))
+        await provider().verify(hs256(claims(), public_pem(KEY), kid=KID))
     with pytest.raises(InvalidGrant, match="wrong algorithm"):
         await provider().verify(token(None, "none"))
 

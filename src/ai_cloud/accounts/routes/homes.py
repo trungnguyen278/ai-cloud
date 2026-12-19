@@ -27,8 +27,10 @@ from ai_cloud.shared.app_api import (
     instant,
     item_id,
     json_body,
+    kept_name,
     page_request,
 )
+from ai_cloud.shared.names import trimmed
 from ai_cloud.shared.protocols import protocol_schema
 
 _ACCOUNT = "account"  # $defs/member's kind, for a person with an account
@@ -66,7 +68,7 @@ def home_routes(service: HomesService, Authenticated: Any) -> APIRouter:
     @routes.post(f"{API}/homes")
     async def create_home(request: Request, principal: Authenticated) -> Response:
         body = await json_body(request, schemas["home_create"])
-        new = NewHome(body["name"], body["time_zone"], tuple(body["languages"]))
+        new = NewHome(trimmed(body["name"]), body["time_zone"], tuple(body["languages"]))
         key = await idempotency_key(request)
         return _one(await call(service.create_home(principal, new, key, _home)), 201)
 
@@ -79,7 +81,7 @@ def home_routes(service: HomesService, Authenticated: Any) -> APIRouter:
         body = await json_body(request, schemas["home_update"])
         languages = body.get("languages")
         changes = HomeChanges(
-            body.get("name"),
+            kept_name(body, "name"),
             body.get("time_zone"),
             None if languages is None else tuple(languages),
         )
@@ -127,7 +129,7 @@ def home_routes(service: HomesService, Authenticated: Any) -> APIRouter:
             service.add_profile(
                 principal,
                 item_id(home_id),
-                body["display_name"],
+                trimmed(body["display_name"]),
                 key,
                 lambda profile: _member(profile, False),
             )
@@ -140,7 +142,9 @@ def home_routes(service: HomesService, Authenticated: Any) -> APIRouter:
     ) -> Response:
         body = await json_body(request, schemas["member_update"])
         role = body.get("role")
-        changes = MemberChanges(body.get("display_name"), None if role is None else Role(role))
+        changes = MemberChanges(
+            kept_name(body, "display_name"), None if role is None else Role(role)
+        )
         member = await call(
             service.update_member(
                 principal, item_id(home_id), item_id(member_id), changes, condition(request, body)

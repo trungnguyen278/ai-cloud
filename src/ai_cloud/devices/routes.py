@@ -35,11 +35,13 @@ from ai_cloud.shared.app_api import (
     instant,
     item_id,
     json_body,
+    kept_name,
     over_the_rate,
     page_request,
     problem_of,
     retry_after_header,
 )
+from ai_cloud.shared.names import trimmed
 from ai_cloud.shared.oauth import CHALLENGE, OAuthError, bearer, form
 from ai_cloud.shared.problems import MEDIA_TYPE, Problem
 from ai_cloud.shared.protocols import protocol_schema
@@ -102,7 +104,12 @@ def router(service: DevicesService, tokens: DeviceTokens, links: Links) -> APIRo
         key = await idempotency_key(request)
         given = await call(
             service.register(
-                account, item_id(home_id), body["registration"], body.get("name"), key, _answer
+                account,
+                item_id(home_id),
+                body["registration"],
+                kept_name(body, "name"),
+                key,
+                _answer,
             )
         )
         return _response(given)
@@ -132,7 +139,7 @@ def router(service: DevicesService, tokens: DeviceTokens, links: Links) -> APIRo
                 account,
                 item_id(home_id),
                 item_id(device_id),
-                body["name"],
+                trimmed(body["name"]),
                 condition(request, body),
             )
         )

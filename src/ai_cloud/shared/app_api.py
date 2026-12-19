@@ -23,6 +23,7 @@ from pydantic import Field
 
 from ai_cloud.shared.config import Settings
 from ai_cloud.shared.etags import Condition
+from ai_cloud.shared.names import trimmed
 from ai_cloud.shared.oauth import CHALLENGE, NO_STORE, bearer, media_type
 from ai_cloud.shared.problems import Problem
 from ai_cloud.shared.protocols import Schema, Unreadable, read_json
@@ -152,6 +153,14 @@ def condition(request: Request, body: Mapping[str, Any]) -> Condition:
     """What the change that ``request`` asks, with ``body``, is made on: the etag that its
     body brings, and the ``If-Match`` of apps of 1.6 (the app API, Requests, ``etag``)."""
     return Condition(body.get("etag"), request.headers.get("if-match"))
+
+
+def kept_name(body: Mapping[str, Any], field: str) -> str | None:
+    """The name or label ``field`` of a request's ``body``, which its schema checked, as the cloud
+    keeps it: trimmed, so that it still meets ``$defs/name`` (the app API 1.15, Names). ``None``
+    if the body gives none."""
+    name = body.get(field)
+    return None if name is None else trimmed(name)
 
 
 def item_id(text: str) -> UUID:

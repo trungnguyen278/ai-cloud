@@ -6,7 +6,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from app_api import BREAKING_NAMES, bearer, conforms, problem
+from app_api import BREAKING_NAMES, bearer, conforms, problem, spaced
 
 from ai_cloud.accounts.adapters import development
 from ai_cloud.accounts.domain.model import MAX_IDENTITIES
@@ -295,3 +295,12 @@ async def test_deleting_needs_a_fresh_sign_in_with_one_of_its_identities(
 async def test_unknown_paths_and_methods_answer_problems(cloud) -> None:
     problem(await cloud.http.get("/app/v1/nothing"), 404)
     problem(await cloud.http.put("/app/v1/account"), 405)
+
+
+async def test_a_name_is_kept_trimmed(cloud) -> None:
+    tokens = await cloud.sign_in()
+    response = await cloud.http.patch(
+        "/app/v1/account", json={"display_name": spaced("Linh Nguyễn")}, headers=bearer(tokens)
+    )
+    assert conforms(response, "account")["display_name"] == "Linh Nguyễn"
+    assert (await cloud.account(tokens))["display_name"] == "Linh Nguyễn"

@@ -1,10 +1,25 @@
 # SPDX-License-Identifier: MIT
+from collections.abc import Callable
+from typing import Any
+
 import pytest
-from sqlalchemy import Column, Integer, MetaData, Table, Text, create_engine, event, insert, select
+from sqlalchemy import (
+    Column,
+    Integer,
+    MetaData,
+    Table,
+    Text,
+    create_engine,
+    event,
+    insert,
+    select,
+    text,
+)
+from sqlalchemy.exc import DBAPIError
 
 from ai_cloud.shared import database
 from ai_cloud.shared.config import ConfigError
-from ai_cloud.shared.database import database_url, each_row
+from ai_cloud.shared.database import DatabaseSettings, database_url, each_row
 
 
 @pytest.mark.parametrize("scheme", ["postgresql", "postgres", "postgresql+asyncpg"])
@@ -58,3 +73,24 @@ def test_a_migration_reads_each_row_once_in_batches(
     expected = sorted(kept, key=lambda row: (row["a"], row["b"]))
     assert [row._asdict() for row in found] == expected
     assert len(statements) == rows // 2 + 1
+
+
+@pytest.mark.anyio
+async def test_a_statement_s_values_stay_out_of_its_errors(
+    postgres_url: str, make_settings: Callable[[], Any]
+) -> None:
+    """A failed statement's error, which a log may hold, shows none of its values: names, emails,
+    hashes of tokens (create_engine's hide_parameters)."""
+    settings: DatabaseSettings = make_settings().database
+    engine = database.create_engine(postgres_url, settings, "ai-cloud tests")
+    try:
+        async with engine.connect() as connection:
+            with pytest.raises(DBAPIError) as raised:
+                await connection.execute(
+                    text("SELECT 1 / 0 WHERE CAST(:value AS text) IS NOT NULL"),
+                    {"value": "Marker"},
+                )
+    finally:
+        await engine.dispose()
+    assert "division by zero" in str(raised.value)
+    assert "Marker" not in str(raised.value)
