@@ -4,6 +4,7 @@ registration must be (platform/protocols/setup/README.md, The registration)."""
 
 import hashlib
 import json
+import time
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -12,8 +13,8 @@ import pytest
 from device import Device, b64url_json
 from forge import hs256, public_pem
 
-from ai_cloud.devices.domain import link
-from ai_cloud.devices.domain.errors import RegistrationInvalid
+from ai_cloud.devices.domain import assertion, link
+from ai_cloud.devices.domain.errors import AssertionInvalid, RegistrationInvalid
 from ai_cloud.devices.domain.model import (
     Binding,
     Choices,
@@ -156,6 +157,54 @@ def test_a_registration_s_challenge_is_read_before_it_is_verified() -> None:
 )
 def test_a_registration_without_a_challenge_names_none(registration: str) -> None:
     assert challenge_of(registration) is None
+
+
+# Claims that no side holds, which the cloud reads in no body (ai-platform's ADR-0014).
+HELD_BY_NO_SIDE = [
+    pytest.param({"extra": 10**400}, id="past a double"),
+    pytest.param({"extra": "\ud800"}, id="surrogate"),
+    pytest.param({"extra": "\u0000"}, id="nul"),
+    pytest.param({"extra": json.loads("[" * 64 + "]" * 64)}, id="deep"),
+]
+
+
+@pytest.mark.parametrize("claims", HELD_BY_NO_SIDE)
+def test_a_registration_s_claims_are_read_as_every_body_is(claims: dict[str, Any]) -> None:
+    registration = Device().registration(new_challenge(), SERVER, claims=claims)
+    assert challenge_of(registration) is None
+    with pytest.raises(RegistrationInvalid, match=r"^malformed$"):
+        verify(registration, audience=SERVER)
+
+
+@pytest.mark.parametrize(
+    "claims",
+    [
+        *HELD_BY_NO_SIDE,
+        pytest.param({"exp": 10**400}, id="exp"),
+        pytest.param({"iat": -(10**400)}, id="iat"),
+    ],
+)
+def test_an_assertion_s_claims_are_read_as_every_body_is(claims: dict[str, Any]) -> None:
+    device = Device()
+    with pytest.raises(AssertionInvalid, match=r"^malformed$"):
+        assertion.verify(
+            device.assertion(SERVER, claims=claims),
+            device.jwk,
+            device.id,
+            audience=SERVER,
+            leeway=0,
+        )
+
+
+def test_an_assertion_says_who_until_when() -> None:
+    device = Device()
+    now = int(time.time())
+    # As deep as every side reads, and more precise than a double holds.
+    claims = {"exp": now + 60, "extra": json.loads("[" * 63 + "]" * 63), "count": 2**64 + 1}
+    said = assertion.verify(
+        device.assertion(SERVER, claims=claims), device.jwk, device.id, audience=SERVER, leeway=5
+    )
+    assert (said.device_id, said.expire_time) == (device.id, datetime.fromtimestamp(now + 60, UTC))
 
 
 def forged(**changes: Any) -> str:

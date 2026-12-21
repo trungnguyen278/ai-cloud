@@ -12,9 +12,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any
 
+import asyncpg
 from pydantic import Field
-from sqlalchemy import ColumnElement, Connection, MetaData, Row, Select, tuple_
-from sqlalchemy.engine import URL, make_url
+from sqlalchemy import ColumnElement, Connection, MetaData, Row, Select, event, tuple_
+from sqlalchemy.engine import URL, ExceptionContext, make_url
 from sqlalchemy.exc import ArgumentError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
@@ -88,7 +89,7 @@ def database_url(url: str) -> URL:
 def create_engine(url: str, settings: DatabaseSettings, application_name: str) -> AsyncEngine:
     """An engine for the database at ``url``. It connects when it is first used, and
     ``application_name`` names its connections in PostgreSQL's own views."""
-    return create_async_engine(
+    engine = create_async_engine(
         database_url(url),
         pool_size=settings.pool_size,
         max_overflow=settings.max_overflow,
@@ -106,6 +107,21 @@ def create_engine(url: str, settings: DatabaseSettings, application_name: str) -
             "server_settings": {"application_name": application_name},
         },
     )
+    event.listen(engine.sync_engine, "handle_error", _hide_detail)
+    return engine
+
+
+def _hide_detail(context: ExceptionContext) -> None:
+    """Keep the values that PostgreSQL itself quotes out of a failed statement's error, as
+    ``hide_parameters`` keeps SQLAlchemy's. The DETAIL of a constraint that fails holds the whole
+    row, or the key: asyncpg writes it into its error's text, which SQLAlchemy's errors are
+    raised from, so that a traceback shows it (asyncpg 0.32, SQLAlchemy 2.1.6). What the cloud
+    reads of an error, its SQLSTATE and its constraint's name, stays."""
+    error: BaseException | None = context.original_exception
+    while error is not None:
+        if isinstance(error, asyncpg.PostgresError):
+            error.detail = None
+        error = error.__cause__
 
 
 def each_row(

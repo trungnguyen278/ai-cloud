@@ -4,6 +4,7 @@ every component (its checks 1 to 3), and the checks themselves, on catalogs that
 
 import dataclasses
 import json
+import re
 import warnings
 from collections.abc import Iterator, Mapping
 from typing import Any
@@ -20,6 +21,12 @@ SCHEMA = Schema(
     "a catalog",
     json.loads((platform_dir().parent / "catalogs" / "schema.json").read_text(encoding="utf-8")),
 )
+
+
+# The MF2 option ``timeZone``, its name then ``=``, with what MF2 allows between them: spaces, and
+# the marks and isolates of direction (UTS #35, MessageFormat, Whitespace, CLDR 49). As
+# ai-platform's tools/check.py has it: not ``timeZoneStyle``, which names the value's zone.
+TIME_ZONE_OPTION = re.compile(r"\btimeZone[\s\u061c\u200e\u200f\u2066-\u2069]*=")
 
 
 def _nodes(node: Any) -> Iterator[Any]:
@@ -53,6 +60,8 @@ def problems(catalogs: Mapping[str, Mapping[str, str]]) -> list[str]:
                 given[tag][message_id] = variables(message)
             except MessageFormatError as error:
                 found.append(f"{tag}.json, {message_id}: {error}")
+            if TIME_ZONE_OPTION.search(message):
+                found.append(f"{tag}.json, {message_id}: sets timeZone, which the code gives")
     for tag, messages in given.items():
         for message_id, names in messages.items():
             if message_id not in catalogs[SOURCE]:
@@ -98,11 +107,32 @@ ENGLISH = {"home.title": "{$name}'s home", "home.hello": ".input {$relation :str
         ({"en": ENGLISH, "vi": {"home.title": "Nhà của {$nmae}"}}, "['nmae'] not in en.json"),
         ({"en": ENGLISH, "vi": {"home.title": "{$name :number style=$by}"}}, "['by'] not in"),
         ({"en": ENGLISH, "vi": {"home.hello": ".input {$age :number}\n{{x}}"}}, "['age'] not in"),
+        ({"en": {"home.at": "{$at :time timeZone=UTC}"}}, "en.json, home.at: sets timeZone"),
+        (
+            {"en": {"home.at": "{$at :time}"}, "vi": {"home.at": "{$at :time timeZone = |UTC|}"}},
+            "vi.json, home.at: sets timeZone",
+        ),
+        *(
+            ({"en": {"home.at": f"{{$at :time timeZone {chr(mark)} =|UTC|}}"}}, "sets timeZone")
+            for mark in (0x061C, 0x200E, 0x200F, *range(0x2066, 0x206A))
+        ),
     ],
 )
 def test_the_checks_refuse(catalogs: dict[str, dict[str, str]], says: str) -> None:
     [problem] = problems(catalogs)
     assert says in problem
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "At {$at :time timeZoneStyle=long}",  # the zone of the value, which the code gave
+        "At {$at :time timeZoneStyle = short}",
+        "Set timeZone in the code.",
+    ],
+)
+def test_the_checks_accept_a_message_that_sets_no_zone(message: str) -> None:
+    assert problems({"en": {"home.at": message}}) == []
 
 
 def test_the_checks_accept_a_translation_that_lacks_a_message() -> None:

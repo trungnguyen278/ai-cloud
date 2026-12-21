@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+import secrets
+import traceback
 from collections.abc import Callable
 from typing import Any
 
@@ -15,7 +17,7 @@ from sqlalchemy import (
     select,
     text,
 )
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from ai_cloud.shared import database
 from ai_cloud.shared.config import ConfigError
@@ -94,3 +96,56 @@ async def test_a_statement_s_values_stay_out_of_its_errors(
         await engine.dispose()
     assert "division by zero" in str(raised.value)
     assert "Marker" not in str(raised.value)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("row", "code", "constraint"),
+    [
+        ({"name": "", "email": "{}"}, "23514", "named"),
+        ({"name": None, "email": "{}"}, "23502", None),
+        ({"name": "{}", "email": "kept"}, "23505", "one_email"),
+        ({"name": "{}", "email": "{}", "home": "{}"}, "23503", "in_home"),
+    ],
+    ids=["check", "not null", "unique", "foreign key"],
+)
+async def test_what_postgresql_says_of_a_row_stays_out_of_its_error(
+    postgres_url: str,
+    make_settings: Callable[[], Any],
+    row: dict[str, str | None],
+    code: str,
+    constraint: str | None,
+) -> None:
+    """The DETAIL of a constraint that fails holds the row, or its key: none of the errors that a
+    log writes, each raised from the one before, shows it (ai-cloud#58's review, F1). The code
+    still learns which constraint it was."""
+    value = secrets.token_hex(8)  # in no line of the source, which a traceback quotes
+    values = {"home": "kept", **row}
+    given = {name: text and text.format(value) for name, text in values.items()}
+    engine = database.create_engine(postgres_url, make_settings().database, "ai-cloud tests")
+    try:
+        async with engine.connect() as connection:
+            for statement in (
+                "CREATE TEMPORARY TABLE homes (name text PRIMARY KEY)",
+                "CREATE TEMPORARY TABLE people (name text NOT NULL CONSTRAINT named"
+                " CHECK (name <> ''), email text CONSTRAINT one_email UNIQUE,"
+                " home text CONSTRAINT in_home REFERENCES homes)",
+                "INSERT INTO homes VALUES ('kept')",
+                "INSERT INTO people VALUES ('kept', 'kept', 'kept')",
+            ):
+                await connection.execute(text(statement))
+            with pytest.raises(IntegrityError) as raised:
+                await connection.execute(
+                    text("INSERT INTO people (name, email, home) VALUES (:name, :email, :home)"),
+                    given,
+                )
+    finally:
+        await engine.dispose()
+    written = "".join(traceback.format_exception(raised.value))
+    assert "asyncpg.exceptions." in written  # PostgreSQL's own error, at the chain's start
+    assert value not in written
+    assert "DETAIL" not in written
+    original = raised.value.orig
+    assert original is not None
+    assert getattr(original, "sqlstate", None) == code
+    assert getattr(original.__cause__, "constraint_name", None) == constraint

@@ -17,39 +17,13 @@ import jwt
 
 from ai_cloud.accounts.domain.errors import InvalidGrant, ProviderUnavailable
 from ai_cloud.accounts.domain.model import SignIn, has_control_characters
-from ai_cloud.shared.jose import KeysUnavailable, failure
-from ai_cloud.shared.protocols import Unreadable, read_json
+from ai_cloud.shared.jose import JWT, KeysUnavailable, failure
 
 log = logging.getLogger(__name__)
 
 # What an ID token must hold (OpenID Connect Core 1.0, 2), and the nonce the cloud asks
 # for (the app API, The exchange).
 _REQUIRED = ("iss", "sub", "aud", "exp", "iat", "nonce")
-
-
-class _Claims(jwt.PyJWT):
-    """PyJWT, but for its reading of a token's claims, which ``read_json`` reads as every body
-    that the cloud reads (ai-platform's ADR-0014): ``json`` turns the escape of a lone surrogate
-    into one, which no side holds and PostgreSQL cannot store, so that a provider's name or email
-    would reach an INSERT that fails, and a log that quotes it. It refuses repeated claim names
-    too, as RFC 7519 lets a parser (section 4).
-
-    PyJWT reads the claims in ``_decode_payload``, which "is intended to be overridden by
-    subclasses that need to decode the payload in a different way" (its docstring, PyJWT
-    2.15.1), after the signature is verified and before the claims are checked.
-    """
-
-    def _decode_payload(self, decoded: dict[str, Any]) -> dict[str, Any]:
-        try:
-            payload = read_json(decoded["payload"])
-        except Unreadable as why:
-            raise jwt.DecodeError(f"the claims are not JSON that the cloud reads: {why}") from None
-        if not isinstance(payload, dict):
-            raise jwt.DecodeError("the claims are not a JSON object")
-        return payload
-
-
-_JWT = _Claims()
 
 
 class Keys(Protocol):
@@ -103,7 +77,7 @@ class OidcProvider:
         if key is None:
             raise InvalidGrant(f"the {self.name} ID token names an unknown key")
         try:
-            claims = _JWT.decode(
+            claims = JWT.decode(
                 token,
                 key,
                 algorithms=self._algorithms,
