@@ -4,13 +4,23 @@
 import asyncio
 import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from types import SimpleNamespace
+from typing import Any
 from urllib.parse import quote_plus, urlencode
 
 import jwt
 import pytest
-from app_api import ADDRESS, CLIENT, EXCHANGE, ID_TOKEN, bearer, oauth_error, problem
+from app_api import (
+    ADDRESS,
+    CLIENT,
+    EXCHANGE,
+    ID_TOKEN,
+    bearer,
+    oauth_error,
+    problem,
+    spaced,
+)
 
 from ai_cloud.accounts.adapters import development
 from ai_cloud.shared.protocols import platform_dir
@@ -255,24 +265,84 @@ async def test_a_session_label_that_breaks_the_rules_of_names_is_refused(cloud, 
 @pytest.mark.parametrize(
     ("name", "email", "display_name"),
     [
-        ("\u202eLinh\u2069\r\n", "linh@example.com", "Linh "),
+        ("\u202eLinh\u2069\r\n", "linh@example.com", "Linh"),
+        ("\u3000\ufe0fLinh Nguy\u1ec5n\u00a0", None, "Linh Nguy\u1ec5n"),
         ("\u200b", "minh\u202e.anh@example.com", "minh.anh"),
-        ("\ufe0f\U000e0041", None, None),
-        ("\u3164", "\u200b@example.com", None),
+        ("\ufe0f\U000e0041", None, "Person"),
+        ("\u3164", "\u200b@example.com", "Person"),
     ],
+    ids=["cleaned", "trimmed", "email", "neither", "email-shows-nothing"],
 )
 async def test_an_account_starts_with_the_provider_s_name_cleaned(
-    cloud, name: str, email: str | None, display_name: str | None
+    cloud, name: str, email: str | None, display_name: str
 ) -> None:
-    """Or else the email's before the @, or else the sign-in fails (the app API's Names)."""
+    """Or else the email's before the @, or else the cloud's word for a person, in English, as a
+    new account has no languages: a sign-in never fails for want of a name (the app API 1.15,
+    Names)."""
     response = await cloud.exchange(await cloud.id_token(email, name))
-    if display_name is None:
-        assert "name" in oauth_error(response, "invalid_grant")
-        [[accounts]] = await cloud.sql("SELECT count(*) FROM accounts.accounts")
-        assert accounts == 0
-        return
     assert response.status_code == 200, response.text
-    assert (await cloud.account(response.json()))["display_name"] == display_name
+    account = await cloud.account(response.json())
+    assert account["display_name"] == display_name
+    assert account["etag"] == 'W/"1"'
+
+
+async def _id_token_of_claims(
+    cloud, monkeypatch: pytest.MonkeyPatch, claims: Callable[[dict[str, Any]], str]
+) -> str:
+    """An ID token of the development provider, signed over the JSON that ``claims`` writes of
+    the claims that it would hold."""
+
+    def encode(self: Any, payload: dict[str, Any], *_: Any, **__: Any) -> bytes:
+        return claims(payload).encode()
+
+    with monkeypatch.context() as patched:
+        patched.setattr(jwt.api_jwt.PyJWT, "_encode_payload", encode)
+        return await cloud.id_token("linh@example.com", "Linh")
+
+
+MARK = "Marker"  # in a claim that the cloud refuses, which no log may hold
+
+
+@pytest.mark.parametrize(
+    "claims",
+    [
+        lambda claims: json.dumps({**claims, "name": MARK + "\ud800"}),
+        lambda claims: json.dumps({**claims, "email": MARK + "\udfff@example.com"}),
+        lambda claims: json.dumps({**claims, "sub": MARK + "\udc00"}),
+        lambda claims: json.dumps({**claims, "nonce": MARK + "\u0000"}),
+        lambda claims: json.dumps(claims)[:-1] + f',"name":"{MARK}"}}',
+        lambda claims: json.dumps(claims)[:-1] + f',"extra":{"[" * 64}{"]" * 64}}}',
+        lambda claims: f'["{MARK}"]',
+    ],
+    ids=["name", "email", "sub", "nul", "repeated", "deep", "array"],
+)
+async def test_claims_that_no_side_holds_are_refused(
+    cloud, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, claims
+) -> None:
+    """A provider's claims are read as every body is (ai-platform's ADR-0014): a lone surrogate
+    would fail the account's INSERT, with its value in the error (ai-cloud#57, F2)."""
+    token = await _id_token_of_claims(cloud, monkeypatch, claims)
+    assert "malformed" in oauth_error(await cloud.exchange(token), "invalid_grant")
+    [[accounts]] = await cloud.sql("SELECT count(*) FROM accounts.accounts")
+    assert accounts == 0
+    assert "a token request was refused" in [record.getMessage() for record in caplog.records]
+    for record in caplog.records:
+        assert MARK not in record.getMessage()
+        assert not any(MARK in str(value) for value in record.__dict__.values())
+
+
+async def test_claims_written_as_the_provider_writes_them_are_taken(
+    cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 64 deep at most, as every side reads, and the escape of a pair, which is one character.
+    def claims(claims: dict[str, Any]) -> str:
+        text = json.dumps({**claims, "name": "Linh \U0001f600"})
+        return text[:-1] + f',"extra":{"[" * 63}{"]" * 63}}}'
+
+    token = await _id_token_of_claims(cloud, monkeypatch, claims)
+    response = await cloud.exchange(token)
+    assert response.status_code == 200, response.text
+    assert (await cloud.account(response.json()))["display_name"] == "Linh \U0001f600"
 
 
 async def test_the_development_provider_is_absent_elsewhere(make_cloud) -> None:
@@ -353,3 +423,13 @@ async def test_a_body_is_so_large_at_most(cloud, size: int, declared: bool) -> N
     assert changed.status_code == 200, changed.text
     assert changed.json()["languages"] == ["vi"]
     assert exchanged.status_code == 400, exchanged.text
+
+
+async def test_a_session_label_is_kept_trimmed(cloud) -> None:
+    response = await cloud.exchange(await cloud.id_token(), label=spaced("Pixel 8"))
+    assert response.status_code == 200, response.text
+    sessions = await cloud.http.get(
+        "/app/v1/account/sessions",
+        headers={"Authorization": f"Bearer {response.json()['access_token']}"},
+    )
+    assert [session["label"] for session in sessions.json()["sessions"]] == ["Pixel 8"]

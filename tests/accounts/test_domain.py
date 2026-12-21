@@ -32,8 +32,9 @@ def sign_in(name: str | None, email: str | None) -> SignIn:
     ("name", "email", "display_name"),
     [
         ("Linh", "linh@example.com", "Linh"),
-        # Cleaned as the app API's Names say: each line break shows as a space, and spaces stay.
-        ("  Linh Nguy\u1ec5n \n", None, "  Linh Nguy\u1ec5n  "),
+        # Cleaned as the app API's Names say: each line break shows as a space, and white space
+        # at the ends goes (1.15).
+        ("  Linh Nguy\u1ec5n \n", None, "Linh Nguy\u1ec5n"),
         ("Li\u0000nh", None, "Linh"),
         ("\u202eLinh\u2069", None, "Linh"),
         ("\ufe0fLinh\U000e0041", None, "Linh"),
@@ -42,6 +43,7 @@ def sign_in(name: str | None, email: str | None) -> SignIn:
         (None, "minh.anh@example.com", "minh.anh"),
         ("\u0007 ", "minh.anh@example.com", "minh.anh"),
         ("\u200b", "minh\u202e.anh@example.com", "minh.anh"),
+        ("\u200b", "\u3000\ufe0f an@example.com", "an"),
         ("", "y" * 150 + "@example.com", "y" * NAME_MAX),
         (None, None, None),
         ("", "@example.com", None),

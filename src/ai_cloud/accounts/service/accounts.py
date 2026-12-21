@@ -24,6 +24,7 @@ from ai_cloud.accounts.domain.errors import (
 from ai_cloud.accounts.domain.events import AccountDeleted
 from ai_cloud.accounts.domain.model import (
     MAX_IDENTITIES,
+    UNNAMED_PERSON,
     Account,
     AccountChanges,
     Identity,
@@ -46,6 +47,7 @@ from ai_cloud.accounts.service.common import (
 from ai_cloud.accounts.service.homes import remove_from_homes
 from ai_cloud.accounts.settings import AccountsSettings
 from ai_cloud.shared.app_api import Page, page_of
+from ai_cloud.shared.catalog import Catalog, Catalogs
 from ai_cloud.shared.etags import Condition
 from ai_cloud.shared.jose import SigningKeys, TokenError, TokenSettings
 from ai_cloud.shared.protocols import protocol_schema
@@ -72,6 +74,7 @@ class AccountsService:
         nonce_rate: RateLimiter,
         sign_ins: SignIns,
         development: DevelopmentIdTokens | None,
+        catalogs: Catalogs,
     ) -> None:
         self._settings = settings
         self._tokens = tokens
@@ -81,6 +84,7 @@ class AccountsService:
         self._nonce_rate = nonce_rate
         self._sign_ins = sign_ins
         self._development = development
+        self._catalogs = catalogs
         self._idle = timedelta(seconds=settings.refresh_idle)
         self._reuse = timedelta(seconds=settings.refresh_reuse)
         self._email_schema = protocol_schema("app", "email")
@@ -113,11 +117,7 @@ class AccountsService:
                 async with self._store.transaction() as store:
                     owner = await store.identity(sign_in.provider, sign_in.subject)
                     if owner is None:
-                        display_name = display_name_for(sign_in)
-                        if display_name is None:
-                            raise InvalidGrant(
-                                "the ID token gives no name or email that shows something"
-                            )
+                        display_name = display_name_for(sign_in) or self._unnamed_person()
                         account_id = uuid.uuid7()
                         identity = Identity(
                             uuid.uuid7(), sign_in.provider, sign_in.subject, email, moment
@@ -159,6 +159,13 @@ class AccountsService:
             },
         )
         return self._tokens_for(session, refresh_token)
+
+    def _unnamed_person(self) -> str:
+        """The name of an account whose first sign-in gives no name, and no email that shows
+        something before the @: the cloud's word for a person, in the first of the account's
+        languages that the catalogs have, or else in English, so in English, as a new account
+        has none (the app API 1.15, Names). A sign-in never fails for want of a name."""
+        return Catalog(self._catalogs, ()).plain_text(UNNAMED_PERSON)
 
     async def refresh(self, refresh_token: str, client_id: str) -> Tokens:
         """The next tokens of a session. A refresh token works once (RFC 9700, 4.14.2), but

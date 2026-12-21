@@ -22,8 +22,10 @@ from ai_cloud.shared.names import (
     REFUSED,
     SELECTORS,
     TAGS,
+    WHITE_SPACE,
     cleaned,
     shown,
+    trimmed,
 )
 from ai_cloud.shared.protocols import ecma_end, platform_dir, protocol_schema
 
@@ -41,6 +43,7 @@ RLO = chr(0x202E)  # the right-to-left override
 ZWSP = chr(0x200B)  # the zero width space, which shows nothing
 VS16 = chr(0xFE0F)  # the emoji variation selector
 CR, LF = chr(0x0D), chr(0x0A)
+IDEOGRAPHIC_SPACE, NBSP = chr(0x3000), chr(0x00A0)
 
 
 def tags(letters: str) -> str:
@@ -122,7 +125,13 @@ def test_a_value_shows_without_what_could_break_the_text_around_it(
         pytest.param("x" * (NAME_MAX - 1) + RLO + "y", "x" * (NAME_MAX - 1), id="cut-first"),
         pytest.param("Linh" + CR + LF + "An", "Linh An", id="break"),
         pytest.param(RLO + "Linh", "Linh", id="override"),
-        pytest.param(" Linh ", " Linh ", id="spaces-stay"),
+        pytest.param(" Linh ", "Linh", id="trimmed"),
+        pytest.param(CR + LF + "Linh" + CR, "Linh", id="trimmed-once-shown"),
+        pytest.param(" " + tags("x") + "Linh", "Linh", id="trimmed-once-untagged"),
+        pytest.param("x" * (NAME_MAX - 1) + "  y", "x" * (NAME_MAX - 1), id="cut-then-trimmed"),
+        pytest.param("  " + "x" * NAME_MAX, "x" * (NAME_MAX - 2), id="cut-before-trimmed"),
+        pytest.param("Linh " + VS16, "Linh " + VS16, id="end-trimmed-of-white-space-only"),
+        pytest.param(ZWSP + "Linh", ZWSP + "Linh", id="blank-not-white-space-stays"),
         pytest.param(ZWSP * 3, None, id="nothing-shows"),
         pytest.param(" " + chr(0x2800), None, id="blank"),
         pytest.param("", None, id="empty"),
@@ -141,6 +150,37 @@ def test_a_value_shows_without_what_could_break_the_text_around_it(
 )
 def test_a_name_from_outside_is_cleaned(name: str, kept: str | None) -> None:
     assert cleaned(name) == kept
+
+
+def test_white_space_is_unicode_s_and_shows_nothing() -> None:
+    """Unicode 18.0's White_Space is Python's ``str.isspace`` but for the four information
+    separators, which Python reads as space (PropList-18.0.0.txt, and the documentation of
+    ``str.isspace``, Python 3.14)."""
+    spaces = {code for code in range(sys.maxunicode + 1) if chr(code).isspace()}
+    assert spaces == WHITE_SPACE | set(range(0x1C, 0x20))
+    assert WHITE_SPACE.isdisjoint(range(0x1C, 0x20))
+    assert WHITE_SPACE <= BLANK
+
+
+@pytest.mark.parametrize(
+    ("name", "kept"),
+    [
+        pytest.param(" Linh ", "Linh", id="spaces"),
+        pytest.param(
+            IDEOGRAPHIC_SPACE + NBSP + "Linh" + NBSP + IDEOGRAPHIC_SPACE, "Linh", id="all"
+        ),
+        pytest.param(" " + VS16 + " " + VS16 + "Linh", "Linh", id="selectors-at-start"),
+        pytest.param("Linh" + VS16 + " ", "Linh" + VS16, id="selector-at-end-stays"),
+        pytest.param("Linh " + VS16, "Linh " + VS16, id="white-space-before-a-selector-stays"),
+        pytest.param("Linh Nguyen", "Linh Nguyen", id="inside-stays"),
+        pytest.param(ZWSP + "Linh" + ZWSP, ZWSP + "Linh" + ZWSP, id="blank-stays"),
+        pytest.param(" " + VS16 + " ", "", id="nothing-left"),
+    ],
+)
+def test_a_name_is_trimmed_of_white_space_and_selectors_at_its_start_and_white_space_at_its_end(
+    name: str, kept: str
+) -> None:
+    assert trimmed(name) == kept
 
 
 def _names_of(value: Any) -> list[str]:
@@ -211,9 +251,12 @@ def test_a_cleaned_name_meets_every_rule_and_a_name_that_does_stays() -> None:
     for name in names:
         kept = cleaned(name)
         if NAME.problem(name) is None:
-            assert kept == name, ascii(name)
+            assert kept == trimmed(name), ascii(name)
         elif shown(name[:NAME_MAX]) is None:
             assert kept is None, ascii(name)
         else:
             assert kept is not None and NAME.problem(kept) is None, ascii(name)
             assert cleaned(kept) == kept, ascii(name)
+        if kept is not None:
+            assert NAME.problem(kept) is None, ascii(name)
+            assert kept == trimmed(kept), ascii(name)

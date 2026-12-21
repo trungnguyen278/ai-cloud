@@ -96,6 +96,10 @@ def create_engine(url: str, settings: DatabaseSettings, application_name: str) -
         # A connection that the server closed, after a restart say, is replaced before a
         # request gets it.
         pool_pre_ping=True,
+        # A statement's values stay out of its errors, which a log may hold: names, emails,
+        # hashes of tokens. SQLAlchemy otherwise writes them into a StatementError's text
+        # (create_engine's hide_parameters, SQLAlchemy 2.1.6).
+        hide_parameters=True,
         connect_args={
             "timeout": settings.connect_timeout,
             "command_timeout": settings.command_timeout,

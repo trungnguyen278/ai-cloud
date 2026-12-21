@@ -8,7 +8,16 @@ import uuid
 from typing import Any
 
 import pytest
-from app_api import BREAKING_NAMES, DEVICE_NAME, Cloud, bearer, conforms, once, problem
+from app_api import (
+    BREAKING_NAMES,
+    DEVICE_NAME,
+    Cloud,
+    bearer,
+    conforms,
+    once,
+    problem,
+    spaced,
+)
 from device import Device
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -863,3 +872,18 @@ async def test_a_device_stays_when_the_person_who_added_it_leaves(cloud) -> None
     )
     assert left.status_code == 204
     assert await cloud.devices(family.owner, family.home) == [device]
+
+
+async def test_a_name_is_kept_trimmed(cloud) -> None:
+    family = await cloud.family()
+    device = Device()
+    added = await cloud.add_device(family.owner, family.home, device, name=spaced("Robot"))
+    assert added["name"] == "Robot"
+    response = await cloud.http.patch(
+        f"{family.path}/devices/{device.id}",
+        json={"name": spaced("Bé")},
+        headers=bearer(family.owner),
+    )
+    assert conforms(response, "device")["name"] == "Bé"
+    [kept] = await cloud.devices(family.owner, family.home)
+    assert kept["name"] == "Bé"

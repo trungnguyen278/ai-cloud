@@ -26,6 +26,7 @@ from ai_cloud.shared.app_api import (
     instant,
     item_id,
     json_body,
+    kept_name,
     page_request,
 )
 from ai_cloud.shared.oauth import OAuthError
@@ -72,7 +73,7 @@ def account_routes(service: AccountsService, Authenticated: Any, *, development:
             grant = form.get("grant_type")
             if grant == TOKEN_EXCHANGE:
                 _check_form(schemas["token_exchange_request"], form)
-                label = form.get("session_label")
+                label = kept_name(form, "session_label")
                 tokens = await service.exchange(form["subject_token"], form["client_id"], label)
                 return _tokens(tokens, exchanged=True)
             if grant == REFRESH:
@@ -116,7 +117,7 @@ def account_routes(service: AccountsService, Authenticated: Any, *, development:
         body = await json_body(request, schemas["account_update"])
         languages = body.get("languages")
         changes = AccountChanges(
-            body.get("display_name"), None if languages is None else tuple(languages)
+            kept_name(body, "display_name"), None if languages is None else tuple(languages)
         )
         return _account(
             await call(service.update_account(principal, changes, condition(request, body)))

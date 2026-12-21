@@ -34,6 +34,11 @@ NONCE_BYTES = 32
 REFRESH_TOKEN_BYTES = 32
 INVITATION_CODE_BYTES = 32
 
+# The catalogs' words for a home and a person that have no name of their own, which a name that
+# shows nothing gives way to (the app API's Names).
+UNNAMED_HOME = "accounts.unnamed.home"
+UNNAMED_PERSON = "accounts.unnamed.person"
+
 
 class Role(StrEnum):
     """What a person with an account may do in a home (ai-platform ADR-0009, decision 2)."""
@@ -273,14 +278,15 @@ def has_control_characters(text: str) -> bool:
 
 def display_name_for(sign_in: SignIn) -> str | None:
     """The name an account starts with: the one the provider gave, or else its email before
-    the @. ``None`` if neither shows anything, and the sign-in fails."""
+    the @. ``None`` if neither shows anything: the account then starts with the cloud's word
+    for a person (the app API 1.15, Names)."""
     return account_name(sign_in.name, sign_in.email)
 
 
 def account_name(name: str | None, email: str | None) -> str | None:
     """An account's name as the cloud keeps one that it did not check: ``name``, or else
     ``email`` before the @, each cleaned (the app API's Names). ``None`` if neither shows
-    anything."""
+    anything: an email that shows nothing before the @ counts as none."""
     kept = cleaned(name or "")
     if kept is None and email:
         kept = cleaned(email.partition("@")[0])
