@@ -11,6 +11,7 @@ from pathlib import Path
 from sqlalchemy import (
     JSON,
     BigInteger,
+    Boolean,
     Column,
     DateTime,
     ForeignKey,
@@ -48,6 +49,11 @@ devices = Table(
     # Its updates, as its latest hello or device.changed reported them, with the fields that
     # the cloud knows only (the cloud link 3.8, Updates): none while it reports none.
     Column("update_report", JSON(none_as_null=True)),  # SQL NULL, not JSON null
+    # Its owner's choices of its updates, each as the last report that did not name it in
+    # defaults gave it (the cloud link 3.12, A device that lost its data): none until one did.
+    # They are for the device alone, which gets them back when it lost its data.
+    Column("chosen_channel", Text),
+    Column("chosen_automatic", Boolean),
     # Its name in the home: none for a device that an app of the app API 1.4 registered,
     # until someone names it.
     Column("name", Text),

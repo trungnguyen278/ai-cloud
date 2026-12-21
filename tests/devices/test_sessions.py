@@ -30,6 +30,7 @@ from ai_cloud.devices.domain.errors import (
 )
 from ai_cloud.devices.domain.link import MINOR, NOT_FIRST, NOTICED, Claim, Closed, Record
 from ai_cloud.devices.domain.model import (
+    Choices,
     Description,
     Device,
     Opening,
@@ -105,7 +106,8 @@ class Store:
     """The registry: the devices it holds, under their registration, in ``HOME``. As a change
     elsewhere would, ``describing`` runs while a hello is kept, ``holding`` while a home's
     lock is waited for, ``removing`` as a device is removed, before the registry holds it no
-    more, and ``reporting`` as a device's updates are kept, which ``reports`` has."""
+    more, and ``reporting`` as a device's updates are kept, which ``reports`` has. ``chosen``
+    has each device's owner's choices, as the reports give them."""
 
     def __init__(self) -> None:
         self.held: dict[UUID, datetime] = {}
@@ -115,6 +117,7 @@ class Store:
         self.reporting: Callable[[], Awaitable[None]] = nothing
         self.homes_held: list[UUID] = []
         self.reports: list[UpdateReport] = []
+        self.chosen: dict[UUID, Choices] = {}
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[Store]:
@@ -126,14 +129,23 @@ class Store:
         registered: datetime,
         _: Description,
         __: tuple[int, int],
-        ___: UpdateReport | None,
-    ) -> bool:
+        update: UpdateReport | None,
+    ) -> Choices | None:
         self.describing()
-        return self.held.get(device_id) == registered
+        if self.held.get(device_id) != registered:
+            return None
+        if update is not None:
+            self._choose(device_id, update)
+        return self.chosen.get(device_id, Choices())
+
+    def _choose(self, device_id: UUID, update: UpdateReport) -> None:
+        before = self.chosen.get(device_id, Choices())
+        self.chosen[device_id] = dataclasses.replace(before, **update.chosen().fields())
 
     async def report(self, device_id: UUID, registered: datetime, update: UpdateReport) -> bool:
         await self.reporting()
         self.reports.append(update)
+        self._choose(device_id, update)
         return self.held.get(device_id) == registered
 
     async def registrations(self, device_ids: Collection[UUID]) -> dict[UUID, datetime]:
@@ -1966,7 +1978,7 @@ class Slow(Store):
         super().__init__()
         self.delay = delay
 
-    async def describe(self, *args: Any) -> bool:
+    async def describe(self, *args: Any) -> Choices | None:
         await asyncio.sleep(self.delay)
         return await super().describe(*args)
 
@@ -3276,3 +3288,174 @@ async def test_a_replica_listens_again_for_the_requests_after_a_failure(
         if each.msg == "the update requests cannot be heard: those asked meanwhile time out"
     ]
     assert record.exc_info is not None
+
+
+# A device that lost its data (since 3.12).
+
+DEFAULTS = {"channel": "stable", "channels": ["stable", "beta"], "automatic": True}
+BOTH = ["channel", "automatic"]
+
+
+def hello_3_12(update: dict[str, Any], **changes: Any) -> dict[str, Any]:
+    return hello(**({"protocol": "3.12", "device": ROBOT, "update": update} | changes))
+
+
+async def answered_hello(replica: Links, opening: Opening, first: dict[str, Any]) -> dict[str, Any]:
+    """The cloud's hello to ``first``, whose connection then closes."""
+    channel = Channel()
+    serving, answer = await opened(replica, opening, channel, first)
+    channel.gone()
+    await serving
+    return answer
+
+
+async def test_the_lost_data_example_runs_as_it_says() -> None:
+    run = Example("lost-data.json")
+    store = Store()
+    replica = links(store)
+    opening = held(store)
+    # Before it lost its data: its owner's beta, and automatic updates off.
+    chosen = DEFAULTS | {"channel": "beta", "automatic": False}
+    assert "choices" not in await answered_hello(replica, opening, hello_3_12(chosen))
+    channel = Channel()
+    serving, said = await opened(replica, opening, channel, run.device(0))
+    # The example's cloud holds conversations, which this one does not.
+    assert said["conversations"] is False
+    run.check(said | {"conversations": True}, 1)
+    channel.say(run.device(2))
+    await handled(channel, 1)
+    assert store.reports == [UpdateReport.read(run.device(2)["update"])]
+    channel.gone()
+    await serving
+    # "the cloud keeps beta and off as before; a later hello names none, and gets no choices".
+    assert store.chosen[opening.device_id] == Choices("beta", False)
+    later = hello_3_12(run.device(2)["update"])
+    assert "choices" not in await answered_hello(replica, opening, later)
+
+
+async def test_the_fallback_example_runs_as_it_says() -> None:
+    """The cloud keeps no choice of a device that named each as a default, so that its hello
+    gives none; and it relays the retry of the version that the device left."""
+    run = Example("fallback.json")
+    store, bus = Store(), Bus()
+    replica = links(store, hints=bus, releases=Releases(example("stable")))
+    channel = Channel()
+    async with running(replica, heard=bus):
+        serving, said = await opened(replica, held(store), channel, run.device(0))
+        assert said["conversations"] is False
+        run.check(said | {"conversations": True}, 1)
+        asking = asked(replica, channel, run.cloud(2))
+        run.check(await channel.hear(), 2)
+        channel.say(run.device(3))
+        assert await asking is Reply.CHANGED
+        [report] = store.reports
+        assert report.fields() == {
+            name: value
+            for name, value in run.device(3)["update"].items()
+            if name != "defaults"  # which the app does not read
+        }
+        channel.gone()
+        await serving
+
+
+@pytest.mark.parametrize(
+    ("kept", "named", "given"),
+    [
+        pytest.param(Choices("beta", False), BOTH, {"channel": "beta", "automatic": False}),
+        pytest.param(Choices("beta", False), ["channel"], {"channel": "beta"}),
+        pytest.param(Choices("beta", False), ["automatic"], {"automatic": False}),
+        pytest.param(Choices("beta", False), [], None),
+        pytest.param(Choices("beta", False), None, None),
+        pytest.param(Choices("beta", None), BOTH, {"channel": "beta"}),
+        pytest.param(Choices(None, False), BOTH, {"automatic": False}),
+        pytest.param(Choices("beta", None), ["automatic"], None),
+        pytest.param(Choices(None, False), ["channel"], None),
+        pytest.param(Choices(), BOTH, None),
+        # A choice of a later version, which this cloud does not keep.
+        pytest.param(Choices("beta", False), ["phase"], None),
+    ],
+)
+async def test_a_hello_gets_back_the_choices_that_it_names_and_the_cloud_keeps(
+    kept: Choices, named: list[str] | None, given: dict[str, Any] | None
+) -> None:
+    store = Store()
+    replica = links(store)
+    opening = held(store)
+    store.chosen[opening.device_id] = kept
+    update = DEFAULTS if named is None else DEFAULTS | {"defaults": named}
+    answer = await answered_hello(replica, opening, hello_3_12(update))
+    assert answer.get("choices") == (None if given is None else {"update": given})
+    # What it names is never its owner's, and what it does not name is.
+    named = named or []
+    assert store.chosen[opening.device_id] == Choices(
+        kept.channel if "channel" in named else "stable",
+        kept.automatic if "automatic" in named else True,
+    )
+
+
+async def test_a_device_changed_that_names_a_choice_leaves_the_owner_s() -> None:
+    store = Store()
+    replica = links(store)
+    opening = held(store)
+    channel = Channel()
+    first = hello_3_12(DEFAULTS | {"channel": "beta", "defaults": ["automatic"]})
+    serving, _ = await opened(replica, opening, channel, first)
+    kept = store.chosen[opening.device_id]
+    assert kept == Choices("beta", None)
+    for seq, update, chosen in (
+        (1, DEFAULTS | {"defaults": BOTH}, kept),
+        # The owner turns its automatic updates off: the device holds that choice.
+        (2, DEFAULTS | {"automatic": False, "defaults": ["channel"]}, Choices("beta", False)),
+        (3, DEFAULTS | {"automatic": False}, Choices("stable", False)),
+    ):
+        channel.say({"type": "device.changed", "seq": seq, "update": update})
+        await handled(channel, seq)
+        assert store.chosen[opening.device_id] == chosen
+    channel.gone()
+    await serving
+
+
+@pytest.mark.parametrize("changed", [False, True], ids=["its hello", "its device.changed"])
+async def test_a_report_below_3_12_gives_the_owner_s_choices(changed: bool) -> None:
+    """Whatever it names: "a report of a session below 3.12 names nothing, so each of its
+    choices is the owner's"."""
+    store = Store()
+    replica = links(store)
+    opening = held(store)
+    lost = DEFAULTS | {"defaults": BOTH}
+    # 3.12, whose owner chose; then 3.11, in which the device lost its data.
+    chosen = DEFAULTS | {"channel": "beta", "automatic": False}
+    await answered_hello(replica, opening, hello_3_12(chosen))
+    channel = Channel()
+    first = hello_3_12(chosen if changed else lost, protocol="3.11")
+    serving, answer = await opened(replica, opening, channel, first)
+    assert answer["protocol"] == "3.11"
+    assert "choices" not in answer
+    if changed:
+        channel.say({"type": "device.changed", "seq": 1, "update": lost})
+        await handled(channel, 1)
+    channel.gone()
+    await serving
+    # Then 3.12: it gets what it last had in 3.11, and nothing of before.
+    answer = await answered_hello(replica, opening, hello_3_12(lost))
+    assert answer["choices"] == {"update": {"channel": "stable", "automatic": True}}
+
+
+@pytest.mark.parametrize(("minor", "given"), [(12, True), (11, False)])
+async def test_a_resumed_session_gets_the_choices_back_from_3_12(minor: int, given: bool) -> None:
+    """A device of 3.12 may resume a session that a cloud of 3.11 began, which stays one of
+    3.11: it gets no choices, and what its hello names is still not its owner's."""
+    store, records = Store(), Records()
+    replica = links(store, records=records)
+    opening = held(store)
+    store.chosen[opening.device_id] = Choices("beta", False)
+    lost = hello_3_12(DEFAULTS | {"defaults": BOTH})
+    session = (await answered_hello(replica, opening, lost))["session"]
+    parked = records.held[opening.device_id]
+    parked.record = dataclasses.replace(parked.record, minor=minor)
+    again = lost | {"resume": {"session": session, "received": 0}}
+    answer = await answered_hello(replica, opening, again)
+    assert (answer["resumed"], answer["protocol"]) == (True, f"3.{minor}")
+    choices = {"update": {"channel": "beta", "automatic": False}}
+    assert answer.get("choices") == (choices if given else None)
+    assert store.chosen[opening.device_id] == Choices("beta", False)

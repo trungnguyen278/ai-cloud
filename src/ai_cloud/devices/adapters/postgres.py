@@ -31,6 +31,7 @@ from ai_cloud.devices.db.tables import challenges, devices, idempotency_keys, ke
 from ai_cloud.devices.domain.model import (
     Answer,
     Challenge,
+    Choices,
     Description,
     Device,
     DeviceKey,
@@ -147,7 +148,7 @@ class PostgresTransaction:
         description: Description,
         link: tuple[int, int],
         update: UpdateReport | None,
-    ) -> bool:
+    ) -> Choices | None:
         described = await self._db.execute(
             _update(devices)
             .where(devices.c.id == device_id, devices.c.create_time == registered)
@@ -158,15 +159,18 @@ class PostgresTransaction:
                 link_major=link[0],
                 link_minor=link[1],
                 update_report=None if update is None else update.fields(),
+                **({} if update is None else _chosen(update)),
             )
+            .returning(devices.c.chosen_channel, devices.c.chosen_automatic)
         )
-        return described.rowcount == 1
+        row = described.one_or_none()
+        return None if row is None else Choices(row.chosen_channel, row.chosen_automatic)
 
     async def report(self, device_id: UUID, registered: datetime, update: UpdateReport) -> bool:
         reported = await self._db.execute(
             _update(devices)
             .where(devices.c.id == device_id, devices.c.create_time == registered)
-            .values(update_report=update.fields())
+            .values(update_report=update.fields(), **_chosen(update))
         )
         return reported.rowcount == 1
 
@@ -343,6 +347,12 @@ def _device(row: Row[Any]) -> Device:
         link=(row.link_major, row.link_minor) if spoken else None,
         update=None if row.update_report is None else UpdateReport.read(row.update_report),
     )
+
+
+def _chosen(update: UpdateReport) -> dict[str, Any]:
+    """The columns that ``update`` changes of its owner's choices: those that it reports as the
+    owner's. Another keeps what it had."""
+    return {f"chosen_{name}": value for name, value in update.chosen().fields().items()}
 
 
 def _unique_violation(error: IntegrityError) -> bool:

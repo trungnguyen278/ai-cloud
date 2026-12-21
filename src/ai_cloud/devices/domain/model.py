@@ -13,7 +13,7 @@ which the device keeps in the home until the owner or an admin renames it.
 import hashlib
 import re
 import secrets
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
@@ -81,6 +81,32 @@ class Install:
     error: str | None
 
 
+# The names of the choices that a device's owner makes of its updates: ``Choices``'s fields.
+CHOICES = frozenset({"channel", "automatic"})
+
+
+@dataclass(frozen=True)
+class Choices:
+    """The choices that a device's owner makes of its updates, on the device or with
+    ``update.configure``, by the names that the device gives them in ``defaults`` (the cloud
+    link 3.12, A device that lost its data). Each is None while there is none."""
+
+    channel: str | None = None
+    automatic: bool | None = None
+
+    def only(self, names: Collection[str]) -> Choices:
+        """Those that ``names`` names, each one of ``CHOICES``."""
+        return Choices(**{name: getattr(self, name) for name in names})
+
+    def without(self, names: Collection[str]) -> Choices:
+        """Those that ``names`` does not name."""
+        return self.only(CHOICES.difference(names))
+
+    def fields(self) -> dict[str, Any]:
+        """The choices there are, by their names, as the cloud link writes them."""
+        return {name: value for name, value in vars(self).items() if value is not None}
+
+
 @dataclass(frozen=True)
 class UpdateReport:
     """A device's updates, as it reports them on the cloud link from 3.8 (Updates): only the
@@ -96,6 +122,10 @@ class UpdateReport:
     # The newest version that its channel offers, when newer than its software.
     available: str | None
     install: Install | None
+    # Its owner's choices that it holds only as its defaults: from 3.12. They are the report's
+    # own: neither the registry, which keeps the owner's choices beside it, nor the app has
+    # them.
+    defaults: frozenset[str] = frozenset()
 
     @classmethod
     def read(cls, update: Mapping[str, Any]) -> UpdateReport:
@@ -119,10 +149,17 @@ class UpdateReport:
                 progress=None if install.get("progress") is None else int(install["progress"]),
                 error=install.get("error"),
             ),
+            defaults=CHOICES.intersection(update.get("defaults", ())),
         )
 
+    def chosen(self) -> Choices:
+        """The choices that it reports as its owner's: those that it does not name in
+        ``defaults``."""
+        return Choices(self.channel, self.automatic).without(self.defaults)
+
     def fields(self) -> dict[str, Any]:
-        """The report as JSON, as the cloud link and the app API write it: the fields given."""
+        """The report as JSON, as the registry keeps it and the app API writes it: the fields
+        given, but for ``defaults``, which only the cloud reads."""
         said: dict[str, Any] = {
             name: value
             for name, value in (

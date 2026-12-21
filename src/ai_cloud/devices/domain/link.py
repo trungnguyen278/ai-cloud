@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
-"""The control channel's session, as the cloud link 3.11 has it, without I/O
+"""The control channel's session, as the cloud link 3.12 has it, without I/O
 (platform/protocols/cloud/README.md: The control channel, Staying connected, Resuming a
-session, Messages, The session, Errors, Updates, Update notices, Update requests, Update
-required).
+session, Messages, The session, Errors, Updates, Update notices, Update requests, A device
+that lost its data, Update required).
 
 A device opens a WebSocket with its access token and says its ``hello`` first; the cloud
 answers with its own. Each side numbers what it sends in the session, but for the messages
@@ -18,24 +18,35 @@ its first hello set, with what each side sent after the other's ``received`` sen
 The cloud refuses a hello below the lowest version that it allows, of the link or of the
 device's software, with ``bye`` ``update_required``, and keeps what the device said it is and
 how its updates go all the same (Update required; docs/decisions/0014-updates.md).
+
+A device's report of its updates names the choices that it holds only as its defaults, since
+3.12. The cloud keeps those that it does not name, its owner's, apart from the report, and its
+hello gives them back to a device whose hello names them (A device that lost its data;
+ai-platform's ADR-0023).
 """
 
 import hashlib
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum, IntEnum, StrEnum
 from typing import Any
 from uuid import UUID
 
-from ai_cloud.devices.domain.model import Allowed, Description, Device, UpdateReport
+from ai_cloud.devices.domain.model import (
+    Allowed,
+    Choices,
+    Description,
+    Device,
+    UpdateReport,
+)
 from ai_cloud.shared.protocols import Schema, Unreadable, read_json
 
 # Fixed by the cloud link (platform/protocols/cloud/README.md).
 PROTOCOL = "cloud"  # its schema, platform/protocols/cloud/schema.json
-MAJOR, MINOR = 3, 11  # the version the cloud speaks
+MAJOR, MINOR = 3, 12  # the version the cloud speaks
 # Update required: the handshake of a major that the cloud no longer speaks gets 410 Gone.
 GONE = "This version of the cloud link is no longer spoken: update the device."
 
@@ -51,6 +62,9 @@ UPDATE_MINOR = 8  # device.changed's update: "only in a session of 3.8 or later"
 # update.notice and the update requests: "in a session of 3.9 or later" (Update notices,
 # Update requests).
 CHANNELS_MINOR = 9
+# An update's defaults, and the hello's choices: "a report of a session below 3.12 names
+# nothing", and the choices go "in a session of 3.12 or later" (A device that lost its data).
+CHOICES_MINOR = 12
 MAX_MESSAGE = 1 << 20  # Messages, Sizes: "A message holds up to 1 MiB of UTF-8"
 UNNUMBERED = frozenset({"hello", "ping", "pong", "reconnect", "bye"})  # Resuming, Numbers
 LARGEST_SEQ = 2**53 - 1  # $defs/seq: what a JSON number holds exactly
@@ -379,18 +393,19 @@ def read_hello(first: Message, schema: Schema) -> DeviceHello | Bye | Unanswerab
     if (problem := schema.problem(message)) is not None:
         # A hello that fails has no number for an error to answer (The session, hello).
         return Unanswerable(f"hello: {problem}")
+    # The schema allows major.minor only.
+    minor = int(message["protocol"].partition(".")[2])
     device = message["device"]
     update = message.get("update")
     conversation = message.get("conversation")
     resume = message.get("resume")
     return DeviceHello(
-        # The schema allows major.minor only.
-        minor=int(message["protocol"].partition(".")[2]),
+        minor=minor,
         description=Description(device["kind"], device["model"], device["software"]),
         time_zone=message["time_zone"],
         languages=tuple(message["languages"]),
         allowed_classes=tuple(message["allowed_classes"]),
-        update=None if update is None else UpdateReport.read(update),
+        update=None if update is None else read_update(update, minor),
         conversation=None if conversation is None else UUID(conversation),
         resume=None
         if resume is None
@@ -404,6 +419,14 @@ def read_hello(first: Message, schema: Schema) -> DeviceHello | Bye | Unanswerab
             ).encode()
         ).hexdigest(),
     )
+
+
+def read_update(update: Mapping[str, Any], minor: int) -> UpdateReport:
+    """What the cloud reads of a valid ``update``, from a hello that speaks version ``minor``
+    of the link, or from a session of it: one below 3.12 names no ``defaults``, so that each
+    of its choices is the owner's (A device that lost its data)."""
+    report = UpdateReport.read(update)
+    return report if minor >= CHOICES_MINOR else replace(report, defaults=frozenset())
 
 
 def takes_requests(device: Device) -> bool:
@@ -431,11 +454,19 @@ def required(allowed: Allowed, link: tuple[int, int] | None, description: Descri
 
 
 def cloud_hello(
-    session: UUID, minor: int, now: datetime, ping_interval: float, received: int | None = None
+    session: UUID,
+    minor: int,
+    now: datetime,
+    ping_interval: float,
+    received: int | None = None,
+    choices: Choices | None = None,
 ) -> dict[str, Any]:
     """The cloud's hello in the session ``session`` of version ``minor``: a new one, or one
-    resumed after the device's message ``received``. The cloud holds no conversations yet,
-    and subscribes to no event, in any session: a resumed one keeps them as they were."""
+    resumed after the device's message ``received``. It gives the device back its owner's
+    ``choices``, if there are any, in a session of 3.12 or later. The cloud holds no
+    conversations yet, and subscribes to no event, in any session: a resumed one keeps them
+    as they were."""
+    given = choices.fields() if choices is not None and minor >= CHOICES_MINOR else {}
     said: dict[str, Any] = {
         "type": "hello",
         "protocol": f"{MAJOR}.{minor}",
@@ -450,6 +481,7 @@ def cloud_hello(
         "ping_interval": ping_interval,
         "conversations": False,
         "events": [],
+        **({"choices": {"update": given}} if given else {}),
     }
 
 
