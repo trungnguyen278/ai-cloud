@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-28, revised the same day: before its acceptance, the free tier's limits, and no rotating keys or projects to pass them; with its acceptance, the owner's choice on privacy, with the terms it accepts
+- **Amended by:** [ai-platform ADR-0026](https://github.com/trungnguyen278/ai-platform/blob/6319f69/docs/decisions/0026-voice-conversations-across-the-sides.md), Accepted 2026-12-23, which says how the cloud closes each voice turn: decision 1, the agent sends `turn.speech_end` once its engine begins the answer, with its first output of any kind, where the model's voice activity detection decided the end of speech and "The agent then sends `turn.speech_end`"; and decision 4, a turn that the cloud drops reaches neither `worker` nor what a new model session opens with, and the cloud keeps its audio and its transcript no longer than its verdict needs; and [ADR-0017](0017-voice-models.md), Accepted 2026-12-23, which chooses the models again: decision 1, the realtime model, its end of speech, its turn's clocks and its sessions, through LiveKit's Google plugin extended upstream; and decision 2, the cascade's models, each recognizer finding its own end of speech in place of Silero VAD. Decisions 3 to 6 stand.
 
 ## Context
 

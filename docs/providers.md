@@ -51,13 +51,16 @@ The cloud's chains of providers ([ADR-0003](decisions/0003-conversation-pipeline
 
 ## The chains, in order
 
-1. **Realtime:** Gemini Live, then the cascaded engine.
-2. **Recognition:** Gemini, Groq, Azure, Google Cloud V1, Speechmatics, Cloudflare; then the one-time credits.
-3. **Language model:** Gemini Flash, Flash-Lite, Groq, OpenRouter's free models, Cloudflare, Mistral; OpenAI's complimentary tokens only if the owner accepts sharing.
-4. **Synthesis:** Gemini Flash TTS, Google Cloud, Azure. The robot keeps one voice where it can: a change of provider changes the voice, so the chain prefers the same voice's provider first.
-5. **Past every free tier:** the owner's own paid project, under the daily budget.
+[ADR-0017](decisions/0017-voice-models.md) chooses the voice conversation's models and chains again, from the providers' pages of 2026-12-23, each model's id in configuration:
 
-Language models and Cloudflare speak the OpenAI-compatible API, so most of them share one adapter. LiveKit has plugins for Google, Azure, Groq, Speechmatics, Deepgram, AssemblyAI and Gladia.
+1. **Realtime:** Gemini Live, `gemini-4-live` on the free tier and `gemini-live-1` on a paid project, through LiveKit's Google plugin; then the cascaded engine.
+2. **Recognition:** Gemini Transcribe Live, then Azure AI Speech's real-time recognition.
+3. **Language model:** Gemini 3.5 Flash-Lite, then Gemini Helium, then Groq's `openai/gpt-oss-120b`.
+4. **Synthesis:** Gemini 3.8 Flash-Lite TTS, then Azure's neural voices. The robot keeps one voice where it can: a change of provider changes the voice, so the chain prefers the same voice's provider first.
+5. **Embeddings:** Gemini Embedding 2, cached.
+6. **Past every free tier:** the owner's own paid project, under the daily budget.
+
+LiveKit has plugins for the providers of these chains, Google, Azure and Groq, and for Speechmatics, Deepgram, AssemblyAI and Gladia.
 
 ## References
 
