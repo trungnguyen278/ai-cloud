@@ -68,12 +68,15 @@ async def test_the_first_answers_past_their_retention_go(cloud) -> None:
     await cloud.add_device(family.owner, family.home, old)
     await cloud.add_device(family.outsider, elsewhere, other)
     await cloud.add_device(family.owner, family.home, kept)
-    await cloud.sql(
-        "UPDATE devices.idempotency_keys "
-        "SET create_time = create_time - make_interval(secs => :seconds) WHERE device_id <> :kept",
-        seconds=cloud.settings.app_api.idempotency_retention + 1,
-        kept=kept.id,
-    )
+    retention = cloud.settings.app_api.idempotency_retention
+    for which, seconds in (("<>", retention + 1), ("=", retention - 60)):
+        await cloud.sql(
+            "UPDATE devices.idempotency_keys SET create_time = create_time"
+            f" - make_interval(secs => :seconds) WHERE device_id {which} :kept",
+            seconds=seconds,
+            kept=kept.id,
+        )
+    # The one kept a minute short of its retention stays.
     assert await swept(cloud, "devices.first_answers") == 2
     assert await swept(cloud, "devices.first_answers") == 0
     [[left]] = await cloud.sql("SELECT device_id FROM devices.idempotency_keys")
