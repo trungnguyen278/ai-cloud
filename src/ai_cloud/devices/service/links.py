@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 """The devices' control channels: each connection's session, from the device's hello to its
-end, and what a replica of the api does for the sessions it holds (the cloud link 3.11,
+end, and what a replica of the api does for the sessions it holds (the cloud link 3.12,
 platform/protocols/cloud/README.md; docs/decisions/0011-control-channels.md,
 docs/decisions/0013-resuming-sessions.md, docs/decisions/0014-updates.md and
 docs/decisions/0015-update-notices-and-requests.md).
@@ -13,7 +13,9 @@ hellos: the device's says what it is and how its updates go, which the registry 
 the connection becomes the device's newest in the presence, which every replica reads. A
 session then ends with a ``bye``, from either side, or when its connection is lost or falls
 silent. A hello below the lowest version that the cloud allows, of the link or of the
-device's software, gets ``bye`` ``update_required`` instead, once the registry kept it.
+device's software, gets ``bye`` ``update_required`` instead, once the registry kept it. In a session
+of 3.12, the cloud's hello gives back the owner's choices that it keeps of those that the
+device's names as its defaults, for it lost its data (A device that lost its data).
 
 Whatever may end a session elsewhere, the device's removal, its home's deletion or a newer
 connection, sends a hint that reaches every replica, at most once. A replica checks the
@@ -75,7 +77,7 @@ from ai_cloud.devices.domain.link import (
     Record,
     Unanswerable,
 )
-from ai_cloud.devices.domain.model import Opening, UpdateReport
+from ai_cloud.devices.domain.model import Choices, Opening, UpdateReport
 from ai_cloud.devices.domain.requests import Answered, Relayed, Reply, UpdateRequest, refused
 from ai_cloud.devices.ports import (
     Channel,
@@ -241,14 +243,15 @@ class Links:
         connection that this one replaces hears of it."""
         described = hello.description
         async with self._store.transaction() as store:
-            if not await store.describe(
+            choices = await store.describe(
                 session.device_id,
                 session.registered,
                 described,
                 (link.MAJOR, hello.minor),
                 hello.update,
-            ):
-                return Bye.REVOKED
+            )
+        if choices is None:
+            return Bye.REVOKED
         allowed = await self._lowests.allowed([(described.kind, described.model)])
         if link.required(allowed, (link.MAJOR, hello.minor), described):
             return Bye.UPDATE_REQUIRED
@@ -262,7 +265,7 @@ class Links:
         )
         if resumed is None:
             await self.records.start(record, session.connection)
-        session.begin(record, hello, resumed=resumed is not None)
+        session.begin(record, hello, choices, resumed=resumed is not None)
         # A newer connection's claim may have come before this one held the session, and its
         # hint with it: what it would have found, this finds.
         kept = await self.records.keep([(session.device_id, session.connection, record.session)])
@@ -668,6 +671,8 @@ class Session:
         # The session's version, which its first hello set, and whether this hello resumed it.
         self.minor = 0
         self.resumed = False
+        # Its owner's choices that the hello asks back, those that the cloud keeps.
+        self._choices = Choices()
         self.established = False
         # Set once the session is over, its connection closed.
         self.finished = False
@@ -736,9 +741,11 @@ class Session:
         """Whether this connection holds its session, which it keeps until it gives it up."""
         return self._record is not None and not self._settled
 
-    def begin(self, record: Record, hello: DeviceHello, *, resumed: bool) -> None:
+    def begin(self, record: Record, hello: DeviceHello, choices: Choices, *, resumed: bool) -> None:
         """Hold ``record`` as the session that ``hello`` gets: the one it resumes, with what
-        was kept of it, or a new one. What the device says it received, it needs no more."""
+        was kept of it, or a new one. What the device says it received, it needs no more. Of
+        its owner's ``choices``, which the registry keeps, it needs those that it holds only
+        as its defaults."""
         self._record = record
         self.id = record.session
         self.minor = record.minor
@@ -747,6 +754,7 @@ class Session:
         self.taken = record.received
         self.sent = record.sent
         self._noticed = list(record.noticed)
+        self._choices = choices.only(hello.update.defaults) if hello.update else Choices()
         kept = record.kept
         if resumed and hello.resume is not None:
             kept = kept[len(kept) - (record.sent - hello.resume.received) :]
@@ -871,6 +879,7 @@ class Session:
             datetime.now(UTC),
             self._settings.ping_interval,
             self.received if self.resumed else None,
+            self._choices,
         )
         self._outbox.put_nowait(link.encode(hello_back))
         # What the device did not receive, again, in order and with its numbers.
@@ -1177,7 +1186,7 @@ class Session:
         if kind == "device.changed" and self.hello is not None:
             update = None
             if "update" in message and self.minor >= link.UPDATE_MINOR:
-                update = UpdateReport.read(message["update"])
+                update = link.read_update(message["update"], self.minor)
             self.hello = self.hello.changed(message, update)
             kept = update is None or await self._report(seq, update)
             # One that answers an update request carries the whole update.

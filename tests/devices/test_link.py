@@ -1804,3 +1804,102 @@ async def test_a_request_that_redis_carries_holds_the_types_that_the_cloud_wrote
     }
     with pytest.raises(ValueError):
         _relayed(said)
+
+
+# A device that lost its data (the cloud link 3.12).
+
+DEFAULTS = {"channel": "stable", "channels": ["stable", "beta"], "automatic": True}
+CHOSEN = DEFAULTS | {"channel": "beta", "automatic": False}
+LOST = DEFAULTS | {"defaults": ["channel", "automatic"]}
+# Its owner chose the channel only.
+BETA = DEFAULTS | {"channel": "beta", "defaults": ["automatic"]}
+# DEFAULTS, or LOST, as the app reads it.
+SHOWN = {"required": False, **DEFAULTS, "actions": ACTIONS}
+
+
+async def choices(cloud: Cloud, url: str, device: Device, **said: Any) -> Any:
+    """The update's choices that the cloud's hello gives ``device``, whose hello says
+    ``said``; None if it gives none."""
+    async with linked(url, await token(cloud, device)) as link:
+        answer = await link.open(**{"protocol": "3.12", "update": LOST, **said})
+    return answer["choices"]["update"] if "choices" in answer else None
+
+
+async def test_a_device_gets_back_the_choices_that_the_registry_keeps(cloud) -> None:
+    tokens, home, device = await registered(cloud)
+    async with served(cloud) as url:
+        # Nothing kept, and defaults are never taken for the owner's.
+        assert await choices(cloud, url, device) is None
+        assert await choices(cloud, url, device) is None
+        # One choice from a hello, which leaves the other a default.
+        assert await choices(cloud, url, device, update=BETA) is None
+        assert await choices(cloud, url, device) == {"channel": "beta"}
+        # The app reads the device's report, its defaults, without their names.
+        assert (await shown(cloud, tokens, home, device))["update"] == SHOWN
+        # A hello without updates changes none, and one that names none gets none.
+        async with linked(url, await token(cloud, device)) as link:
+            assert "choices" not in await link.open(protocol="3.12")
+        assert await choices(cloud, url, device) == {"channel": "beta"}
+        assert await choices(cloud, url, device, update=DEFAULTS) is None
+        # It held both as its owner's.
+        assert await choices(cloud, url, device) == {"channel": "stable", "automatic": True}
+
+
+async def test_a_device_changed_keeps_the_choices_that_it_does_not_name(cloud) -> None:
+    tokens, home, device = await registered(cloud)
+    async with served(cloud) as url:
+        async with linked(url, await token(cloud, device)) as link:
+            assert "choices" not in await link.open(protocol="3.12", update=BETA)
+            # Its owner turns its automatic updates off: the other stays as kept.
+            off = DEFAULTS | {"automatic": False, "defaults": ["channel"]}
+            await link.say({"type": "device.changed", "seq": 1, "update": off})
+            await handled(link, 1)
+            # Then it names both again, which changes neither.
+            await link.say({"type": "device.changed", "seq": 2, "update": LOST})
+            await handled(link, 2)
+            assert (await shown(cloud, tokens, home, device))["update"] == SHOWN
+        assert await choices(cloud, url, device) == {"channel": "beta", "automatic": False}
+        assert await choices(cloud, url, device, update=BETA) == {"automatic": False}
+
+
+async def test_the_choices_of_a_session_of_3_11_are_the_owner_s(cloud) -> None:
+    _, _, device = await registered(cloud)
+    async with served(cloud) as url:
+        assert await choices(cloud, url, device, update=CHOSEN, protocol="3.11") is None
+        assert await choices(cloud, url, device) == {"channel": "beta", "automatic": False}
+        # It loses its data while it speaks 3.11, which names no default.
+        assert await choices(cloud, url, device, update=DEFAULTS, protocol="3.11") is None
+        assert await choices(cloud, url, device) == {"channel": "stable", "automatic": True}
+
+
+async def test_a_device_s_choices_stay_as_its_home_changes_hands(cloud) -> None:
+    family = await cloud.family()
+    device = Device()
+    await cloud.add_device(family.owner, family.home, device)
+    async with served(cloud) as url:
+        assert await choices(cloud, url, device, update=CHOSEN) is None
+        # Registered again into the home that holds it, as a device that lost its data is.
+        issued = await cloud.challenge(family.owner, family.home)
+        registration = device.registration(issued["challenge"], issued["server"])
+        again = await cloud.register(family.owner, family.home, registration)
+        assert again.status_code == 200, again.text
+        transferred = await cloud.http.post(
+            f"{family.path}:transfer",
+            json={"to_member_id": family.ids["member"], "id_token": await cloud.id_token()},
+            headers=bearer(family.owner),
+        )
+        assert transferred.status_code == 200, transferred.text
+        assert await choices(cloud, url, device) == {"channel": "beta", "automatic": False}
+
+
+async def test_a_device_removed_and_registered_again_gets_no_choices(cloud) -> None:
+    tokens, home, device = await registered(cloud)
+    async with served(cloud) as url:
+        assert await choices(cloud, url, device, update=CHOSEN) is None
+        assert await choices(cloud, url, device) == {"channel": "beta", "automatic": False}
+        removed = await cloud.http.delete(
+            f"/app/v1/homes/{home['id']}/devices/{device.id}", headers=bearer(tokens)
+        )
+        assert removed.status_code == 204
+        await cloud.add_device(tokens, home, device)
+        assert await choices(cloud, url, device) is None

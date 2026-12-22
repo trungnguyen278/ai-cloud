@@ -17,6 +17,7 @@ from ai_cloud.devices.domain.model import (
     Allowed,
     Answer,
     Challenge,
+    Choices,
     Description,
     Device,
     DeviceKey,
@@ -104,15 +105,18 @@ class Transaction(Protocol):
         description: Description,
         link: tuple[int, int],
         update: UpdateReport | None,
-    ) -> bool:
+    ) -> Choices | None:
         """Keep what the device's hello says: what it is, the version of the cloud link that
-        it speaks, and its updates, if it is still under the registration of ``registered``;
-        whether it is."""
+        it speaks, its updates, and those of their choices that it reports as its owner's, if
+        it is still under the registration of ``registered``. Its owner's choices, as they are
+        kept after it: for each, the value last reported as the owner's. None if the device is
+        no longer under that registration."""
         ...
 
     async def report(self, device_id: UUID, registered: datetime, update: UpdateReport) -> bool:
-        """Keep the device's updates, as its device.changed reports them, if it is still under
-        the registration of ``registered``; whether it is."""
+        """Keep the device's updates, as its device.changed reports them, and those of their
+        choices that it reports as its owner's, if it is still under the registration of
+        ``registered``; whether it is."""
         ...
 
     async def registrations(self, device_ids: Collection[UUID]) -> dict[UUID, datetime]:

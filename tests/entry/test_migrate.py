@@ -114,7 +114,7 @@ NEWEST = {
     ),
     DEVICES.schema: (
         ["alembic_version", "challenges", "devices", "idempotency_keys", "keys"],
-        "devices_0006",
+        "devices_0007",
     ),
     UPDATES.schema: (["alembic_version", "link_lowests", "software_lowests"], "updates_0001"),
 }
@@ -570,6 +570,48 @@ def test_the_names_kept_before_their_trim_are_trimmed(
     assert {key: answer for key, (answer,) in answers.items()} == {
         devices["spaced"]: {"id": str(devices["spaced"]), "name": "Robot", "version": 1},
     }
+
+
+def test_the_choices_that_the_kept_reports_hold_are_their_owners(
+    fresh: str, settings: DatabaseSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A report kept before the cloud link 3.12 names no default, so each choice that it holds
+    is its owner's (A device that lost its data). Two rows a batch, so that they take several.
+    """
+    monkeypatch.setattr(database, "MIGRATION_BATCH", 2)
+    install = {"version": "0.5.0", "state": "downloading"}
+    reports: dict[str, tuple[dict[str, Any] | None, tuple[str | None, bool | None]]] = {
+        "both": ({"channel": "beta", "channels": ["beta"], "automatic": False}, ("beta", False)),
+        "on": ({"channel": "stable", "automatic": True, "install": install}, ("stable", True)),
+        "channel": ({"channel": "beta", "available": "0.5.0"}, ("beta", None)),
+        "automatic": ({"automatic": False}, (None, False)),
+        "neither": ({"available": "0.5.0"}, (None, None)),
+        "none": (None, (None, None)),
+    }
+    ids = {name: uuid.uuid4() for name in reports}
+    moment = datetime.now(UTC)
+
+    def rows(connection: Connection) -> None:
+        for name, (report, _) in reports.items():
+            _insert(
+                connection,
+                "devices.devices",
+                id=ids[name],
+                home_id=uuid.uuid4(),
+                create_time=moment,
+                version=3,
+                update_report=None if report is None else json.dumps(report),
+            )
+
+    _kept_at(fresh, settings, [(DEVICES, "devices_0006", rows)])
+    asyncio.run(migrate(fresh, settings))
+    kept = _rows(
+        fresh,
+        settings,
+        "SELECT id, chosen_channel, chosen_automatic, update_report, version FROM devices.devices",
+    )
+    # The report stays the app's, and the ETag with it.
+    assert kept == {ids[name]: (*chosen, report, 3) for name, (report, chosen) in reports.items()}
 
 
 def test_a_revision_is_written_from_what_the_tables_lack(

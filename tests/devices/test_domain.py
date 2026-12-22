@@ -16,6 +16,7 @@ from ai_cloud.devices.domain import link
 from ai_cloud.devices.domain.errors import RegistrationInvalid
 from ai_cloud.devices.domain.model import (
     Binding,
+    Choices,
     Description,
     UpdateReport,
     binding,
@@ -293,6 +294,15 @@ def test_an_update_report_is_written_with_every_field_that_it_was_given() -> Non
     failed = {"install": {"version": "0.5.0", "state": "failed", "error": "no_space"}}
     assert UpdateReport.read(failed).fields() == failed
     assert UpdateReport.read({}).fields() == {}
+
+
+def test_an_update_report_s_defaults_are_the_cloud_s_to_read_only() -> None:
+    given = {"channel": "stable", "automatic": True}
+    report = UpdateReport.read({**given, "defaults": ["automatic", "phase"]})
+    assert report.fields() == given
+    assert report.chosen() == Choices("stable", None)
+    # One read back from the registry names none.
+    assert UpdateReport.read(report.fields()).defaults == frozenset()
 
 
 def test_an_install_s_progress_is_kept_in_whole_percent() -> None:
