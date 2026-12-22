@@ -10,7 +10,7 @@ Each significant decision is a short file: context, decision, alternatives consi
 |---|---|---|---|
 | [0001](0001-architecture.md) | The architecture: a modular monolith, with ports and adapters | Accepted | 2026-10-28 |
 | [0002](0002-stack.md) | The stack: Python, with LiveKit Agents | Accepted | 2026-10-28 |
-| [0003](0003-conversation-pipeline.md) | The conversation pipeline: Gemini Live first, a chain of free tiers behind it | Accepted | 2026-10-28 |
+| [0003](0003-conversation-pipeline.md) | The conversation pipeline: Gemini Live first, a chain of free tiers behind it | Accepted; amended by [ai-platform ADR-0026](https://github.com/trungnguyen278/ai-platform/blob/6319f69/docs/decisions/0026-voice-conversations-across-the-sides.md) (decisions 1 and 4) and [0017](0017-voice-models.md) (decisions 1 and 2) | 2026-10-28 |
 | [0004](0004-hosting.md) | Hosting: one machine at home behind a tunnel, LiveKit Cloud for media | Accepted | 2026-10-28 |
 | [0007](0007-media-at-home.md) | Media at home: devices at home talk through a LiveKit server at home | Proposed | 2026-10-29 |
 | [0008](0008-data-and-tokens.md) | Data and tokens: SQLAlchemy Core on asyncpg, Alembic, Redis, and PyJWT | Accepted | 2026-11-01 |
@@ -22,3 +22,4 @@ Each significant decision is a short file: context, decision, alternatives consi
 | [0014](0014-updates.md) | Updates: the lowests in PostgreSQL, which an operator's command changes; the device's report kept with the device; releases, rollouts, announcements and the owner's requests in the same module | Accepted; decisions 10 to 13 superseded by 0015; revised for the cloud link 3.12 | 2026-12-01 |
 | [0015](0015-update-notices-and-requests.md) | Update notices and requests: the channels' files read by each replica, and the owner's requests relayed over Redis to the session's replica | Accepted; decision 2's logs revised | 2026-12-03 |
 | [0016](0016-sweeps.md) | The worker's sweeps: what is past its time, removed in every worker by batches that skip what a request holds | Accepted | 2026-12-22 |
+| [0017](0017-voice-models.md) | The voice conversation's models: Gemini 4 Live first, a cascade of free tiers behind it, each turn's silence inferred | Accepted | 2026-12-23 |

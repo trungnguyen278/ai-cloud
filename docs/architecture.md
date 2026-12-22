@@ -88,7 +88,7 @@ Each module has the same shape:
 
 ## The conversation pipeline
 
-The shape is decided here; the providers are chosen in ADR-0003.
+The shape is decided here; the providers are chosen in ADR-0003, and chosen again from Google's pages of 2026-12-23 in ADR-0017, with how the cloud ends a turn and infers the model's silence.
 
 - **Two kinds of engine, behind one port:**
   - cascaded: speech recognition, a language model, then speech synthesis, all streaming;
@@ -97,8 +97,8 @@ The shape is decided here; the providers are chosen in ADR-0003.
   Configuration chooses the engine per language and per budget, and a session can fall back from one to the other.
 - **A turn:**
   1. A wake word opens a conversation, and the device streams what it hears until the conversation ends. The cloud finds the turns in it.
-  2. The cloud decides the end of speech (ai-robot ADR-0012). LiveKit's turn detector has no Vietnamese, so ADR-0003 chooses how.
-  3. The cloud judges whether the turn was meant for the device, since people talk around it, and a television too. It uses the Live model's proactive audio where the model has it (Gemini 3.1 Flash Live does not), or a check of what was said. A turn that was not meant for the device is dropped with `turn.cancel`, and a conversation that holds nothing else is ended (ai-robot ADR-0018, proposed).
+  2. The cloud decides the end of speech (ai-robot ADR-0012). LiveKit's turn detector has no Vietnamese, so ADR-0003 chooses how, and ADR-0017 chooses again: Gemini's own detection, or the manual mode driven by a recognizer's.
+  3. The cloud judges whether the turn was meant for the device, since people talk around it, and a television too. It uses the Live model's proactive audio where the model has it (Gemini 3.1 Flash Live does not), or a check of what was said. A turn that was not meant for the device is dropped with `turn.cancel`, and a conversation that holds nothing else is ended (ai-robot ADR-0018, accepted, as ai-platform ADR-0026 amends it).
   4. A router answers what it can without a model (the time, a timer, a status), sends chat to a small, fast model, and knowledge to a stronger model or a skill.
   5. Tools run: the device's capabilities and the cloud's skills.
   6. The answer streams as speech, with expressions and moods for the device.
@@ -110,7 +110,7 @@ The shape is decided here; the providers are chosen in ADR-0003.
 - **Chains of providers.** Each stage of the pipeline has an ordered chain of providers, official free tiers first, with health checks and fallback, configured per language. [providers.md](providers.md) lists the free tiers, checked every three months.
 - **Official interfaces only, in a release.** Scraped pages and unofficial endpoints (Luni Cloud used Google's AI Mode through a browser, edge-tts, gTTS and Google's Web Speech) break without notice and breach their terms. They may be adapters for development, never in a release's configuration.
 - **Metering.** Every call records its provider, its units (tokens, seconds of audio, characters) and their estimated cost.
-  - Each device and each owner has daily quotas.
+  - Phase one has one daily budget for the whole cloud (ADR-0003, decision 3); quotas for each home and each device come when others join, as the [growth](#growth) table has them.
   - When a budget runs out, the chain moves to the next free option, or the answer degrades: shorter, or the face alone. It is never silence.
 - **Caching:** speech for fixed phrases (fillers, confirmations), embeddings, and the skills' results (weather), each for its time.
 - **Cheap first.** Rules and a small model decide most turns; a strong model works only when a turn needs knowledge.
@@ -268,3 +268,4 @@ Luni Cloud was the preview. What it taught, and what changes:
 | [0014](decisions/0014-updates.md) | Updates: the lowests in PostgreSQL, which an operator's command changes; the device's report kept with the device |
 | [0015](decisions/0015-update-notices-and-requests.md) | Update notices and requests: the channels' files read by each replica, and the owner's requests relayed over Redis to the session's replica |
 | [0016](decisions/0016-sweeps.md) | The worker's sweeps: what is past its time, removed in every worker by batches that skip what a request holds |
+| [0017](decisions/0017-voice-models.md) | The voice conversation's models: Gemini 4 Live first, a cascade of free tiers behind it, each turn's silence inferred |
