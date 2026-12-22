@@ -3294,6 +3294,8 @@ async def test_a_replica_listens_again_for_the_requests_after_a_failure(
 
 DEFAULTS = {"channel": "stable", "channels": ["stable", "beta"], "automatic": True}
 BOTH = ["channel", "automatic"]
+# DEFAULTS, as the owner's.
+DEFAULTS_CHOSEN = Choices("stable", True)
 
 
 def hello_3_12(update: dict[str, Any], **changes: Any) -> dict[str, Any]:
@@ -3459,3 +3461,69 @@ async def test_a_resumed_session_gets_the_choices_back_from_3_12(minor: int, giv
     choices = {"update": {"channel": "beta", "automatic": False}}
     assert answer.get("choices") == (choices if given else None)
     assert store.chosen[opening.device_id] == Choices("beta", False)
+
+
+@pytest.mark.parametrize(
+    ("minor", "chosen"),
+    [
+        pytest.param(12, Choices("beta", True), id="3.12"),
+        pytest.param(11, DEFAULTS_CHOSEN, id="3.11"),
+    ],
+)
+async def test_a_resumed_session_s_device_changed_counts_by_the_session_s_version(
+    minor: int, chosen: Choices
+) -> None:
+    """A device of 3.12 that resumes a session of 3.11: "each `device.changed` of that session
+    names nothing, whether it carries `defaults` or not, so each choice that it reports is kept
+    as the owner's" (What the cloud keeps); in a session of 3.12, what it names is not."""
+    store, records = Store(), Records()
+    replica = links(store, records=records)
+    opening = held(store)
+    store.chosen[opening.device_id] = Choices("beta", False)
+    lost = hello_3_12(DEFAULTS | {"defaults": BOTH})
+    session = (await answered_hello(replica, opening, lost))["session"]
+    parked = records.held[opening.device_id]
+    parked.record = dataclasses.replace(parked.record, minor=minor)
+    channel = Channel()
+    again = lost | {"resume": {"session": session, "received": 0}}
+    serving, answer = await opened(replica, opening, channel, again)
+    assert (answer["resumed"], answer["protocol"]) == (True, f"3.{minor}")
+    # Its hello named both, so the cloud still keeps its owner's.
+    assert store.chosen[opening.device_id] == Choices("beta", False)
+    changed = DEFAULTS | {"defaults": ["channel"]}
+    channel.say({"type": "device.changed", "seq": 1, "update": changed})
+    await handled(channel, 1)
+    assert store.chosen[opening.device_id] == chosen
+    channel.gone()
+    await serving
+
+
+async def test_the_resume_older_version_example_runs_as_it_says() -> None:
+    """A device of 3.12 resumes a session that a cloud of 3.11 began: the cloud's hello is of
+    3.11, without the choices that it keeps, and the reports of the session name nothing."""
+    run = Example("resume-older-version.json")
+    store, records = Store(), Records()
+    replica = links(store, records=records)
+    opening = held(store)
+    # The session, which its first hello began, the same but for the resume: a cloud of 3.11
+    # answered it, which kept its reports whole, handled 12 of its messages and sent it 7. The
+    # cloud of 3.12 that took over its records counts stable and off as the owner's.
+    first = run.steps[0]["message"]
+    began = {name: value for name, value in first.items() if name != "resume"}
+    session = (await answered_hello(replica, opening, began))["session"]
+    parked = records.held[opening.device_id]
+    parked.record = dataclasses.replace(parked.record, minor=11, received=12, sent=7)
+    store.chosen[opening.device_id] = Choices("stable", False)
+    run.sessions[first["resume"]["session"]] = session
+    channel = Channel()
+    serving, said = await opened(replica, opening, channel, run.device(0))
+    # The example's cloud holds conversations, which this one does not.
+    assert said["conversations"] is False
+    run.check(said | {"conversations": True}, 1)
+    assert store.chosen[opening.device_id] == Choices("stable", False)
+    channel.say(run.device(2))
+    await handled(channel, 13)
+    assert store.reports[-1] == UpdateReport.read(run.device(2)["update"])
+    assert store.chosen[opening.device_id] == Choices("stable", False)
+    channel.gone()
+    await serving

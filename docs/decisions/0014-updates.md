@@ -2,6 +2,7 @@
 
 - **Status:** Accepted, 2026-12-01: a technical decision delegated to the assistant, accepted by the coordinator after the review of ai-cloud#38. Decisions 10 to 13 superseded by [0015](0015-update-notices-and-requests.md), 2026-12-03: ai-platform's ADR-0017 put a release's phase in its channel's file and the choice in the device.
 - **Date:** 2026-12-01, revised the same day after that review
+- **Revised:** 2026-12-22, for the cloud link 3.12 ([ai-platform ADR-0023](https://github.com/trungnguyen278/ai-platform/blob/main/docs/decisions/0023-a-device-that-lost-its-data.md)): the cloud keeps each device's owner's choices of its updates, its channel and its automatic updates, apart from the device's report, and gives one back only to a device that says that it holds none. Decision 13's "the cloud keeps no wish of its own beside the device's report" and the refused "owner's wishes kept in the cloud, as a desired state" hold otherwise: the cloud applies no choice, the device holds its own, and its report stays what the app shows.
 
 ## Context
 
