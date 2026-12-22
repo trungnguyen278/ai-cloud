@@ -111,9 +111,10 @@ max_deliveries = 20
 # interval, in its module's table, has passed since its run before ended.
 #
 # Rows a sweep removes in one transaction, again and again until it finds fewer: as many as
-# the events' batch_size. Solid Queue clears its finished jobs 500 at a time.
+# the events' batch_size, and 16,383 at most, by the parameters that asyncpg binds to a
+# statement. Solid Queue clears its finished jobs 500 at a time.
 batch_size = 1000
-# Seconds a sweep waits after PostgreSQL failed it, before it runs again.
+# Seconds a sweep waits after a run that failed, before it runs again.
 reconnect_delay = 5
 
 [app_api]

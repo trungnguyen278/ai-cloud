@@ -28,9 +28,12 @@ log = logging.getLogger(__name__)
 
 
 class SweepsSettings(Settings):
-    # Rows a sweep removes in one transaction.
-    batch_size: Annotated[int, Field(ge=1)]
-    # Seconds a sweep waits after PostgreSQL failed it, before it runs again.
+    # Rows a sweep removes in one transaction: 16,383 at most, half of the 32,767 parameters that
+    # asyncpg binds to a statement ("the number of query arguments cannot exceed 32767", asyncpg
+    # 0.32.0, protocol/prepared_stmt.pyx). ``delete_some`` binds one for each column of each
+    # row's primary key, two in the widest that a sweep removes by, the first answers'.
+    batch_size: Annotated[int, Field(ge=1, le=16_383)]
+    # Seconds a sweep waits after a run that failed, before it runs again.
     reconnect_delay: Annotated[float, Field(gt=0)]
 
 

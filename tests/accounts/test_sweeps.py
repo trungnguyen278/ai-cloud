@@ -62,7 +62,19 @@ async def test_a_sweep_removes_a_batch_at_a_time(cloud) -> None:
     assert found == [2, 1, 0]
 
 
-async def test_a_sweep_skips_what_a_request_holds_without_waiting(cloud) -> None:
+@pytest.mark.parametrize(
+    "lock",
+    [
+        # As a refresh holds its session until it ends.
+        "FOR UPDATE",
+        # The weakest lock, which a foreign key's check takes on the row that its new row refers
+        # to, such as a new refresh token's session: it blocks a DELETE, but of a SELECT's locks
+        # only FOR UPDATE (PostgreSQL 18, Explicit Locking, Row-Level Locks), which the sweep
+        # takes to skip it.
+        "FOR KEY SHARE",
+    ],
+)
+async def test_a_sweep_skips_what_a_request_holds_without_waiting(cloud, lock: str) -> None:
     await cloud.sign_in("linh@example.com", "Linh", label="Held")
     await cloud.sign_in("an@example.com", "An", label="Free")
     for label in ("Held", "Free"):
@@ -70,9 +82,8 @@ async def test_a_sweep_skips_what_a_request_holds_without_waiting(cloud) -> None
     engine = create_engine(cloud.database, cloud.settings.database, "ai-cloud tests")
     try:
         async with engine.connect() as holding:
-            # As a refresh holds its session until it ends.
             await holding.exec_driver_sql(
-                "SELECT id FROM accounts.sessions WHERE label = 'Held' FOR UPDATE"
+                f"SELECT id FROM accounts.sessions WHERE label = 'Held' {lock}"
             )
             assert await asyncio.wait_for(swept(cloud, "accounts.idle_sessions"), 5) == 1
             await holding.rollback()
@@ -108,12 +119,15 @@ async def test_the_first_answers_past_their_retention_go(cloud) -> None:
     await cloud.create_home(linh)
     await cloud.create_home(an)
     kept = await cloud.create_home(linh, name="Nhà mới")
-    await cloud.sql(
-        f"UPDATE accounts.idempotency_keys SET {OLDER.format(column='create_time')}"
-        " WHERE member_id <> :kept",
-        seconds=cloud.settings.app_api.idempotency_retention + 1,
-        kept=uuid.UUID(kept["member_id"]),
-    )
+    retention = cloud.settings.app_api.idempotency_retention
+    for which, seconds in (("<>", retention + 1), ("=", retention - 60)):
+        await cloud.sql(
+            f"UPDATE accounts.idempotency_keys SET {OLDER.format(column='create_time')}"
+            f" WHERE member_id {which} :kept",
+            seconds=seconds,
+            kept=uuid.UUID(kept["member_id"]),
+        )
+    # The one kept a minute short of its retention stays.
     assert await swept(cloud, "accounts.first_answers") == 2
     assert await swept(cloud, "accounts.first_answers") == 0
     [[left]] = await cloud.sql("SELECT member_id FROM accounts.idempotency_keys")
