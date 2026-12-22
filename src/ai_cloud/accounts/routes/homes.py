@@ -15,6 +15,7 @@ from ai_cloud.accounts.domain.model import (
     MemberChanges,
     NewHome,
     Role,
+    join_url,
 )
 from ai_cloud.accounts.routes.http import call
 from ai_cloud.accounts.service import HomesService
@@ -37,7 +38,7 @@ _ACCOUNT = "account"  # $defs/member's kind, for a person with an account
 _PROFILE = "profile"  # and for one without
 
 
-def home_routes(service: HomesService, Authenticated: Any) -> APIRouter:
+def home_routes(service: HomesService, Authenticated: Any, pages: str) -> APIRouter:
     """The routes of homes. ``Authenticated`` annotates who a request speaks for."""
     schemas = {
         name: protocol_schema(PROTOCOL, name)
@@ -162,7 +163,13 @@ def home_routes(service: HomesService, Authenticated: Any) -> APIRouter:
     @routes.post(API + "/homes/{home_id}/invitations")
     async def create_invitation(home_id: str, principal: Authenticated) -> Response:
         made = await call(service.create_invitation(principal, item_id(home_id)))
-        return JSONResponse(_invitation(made.invitation, made.code), 201, headers=NO_STORE)
+        body = _invitation(made.invitation) | {
+            "code": made.code,
+            # The page at the pages' name that opens the app on it (ADR-0022, decision 1), the
+            # code after the "#" that a browser does not send (RFC 3986, 3.5).
+            "join_url": join_url(pages, made.code),
+        }
+        return JSONResponse(body, 201, headers=NO_STORE)
 
     @routes.get(API + "/homes/{home_id}/invitations")
     async def list_invitations(
@@ -238,13 +245,10 @@ def _member(member: Member, current: bool) -> dict[str, Any]:
     return body
 
 
-def _invitation(invitation: Invitation, code: str | None = None) -> dict[str, Any]:
-    body = {
+def _invitation(invitation: Invitation) -> dict[str, Any]:
+    return {
         "id": str(invitation.id),
         "invited_by": invitation.invited_by_name,
         "create_time": instant(invitation.create_time),
         "expire_time": instant(invitation.expire_time),
     }
-    if code is not None:
-        body["code"] = code
-    return body

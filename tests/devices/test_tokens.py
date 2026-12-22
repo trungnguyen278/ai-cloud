@@ -343,7 +343,7 @@ async def test_the_request_is_a_form_with_one_assertion(cloud) -> None:
     oauth_error(await cloud.device_token(None), "invalid_request")
     assertion = device.assertion(cloud.token_endpoint)
     as_json = await cloud.http.post(
-        "/device/token",
+        cloud.token_endpoint,
         json={
             "grant_type": "client_credentials",
             "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
@@ -352,7 +352,7 @@ async def test_the_request_is_a_form_with_one_assertion(cloud) -> None:
     )
     oauth_error(as_json, "invalid_request")
     twice = await cloud.http.post(
-        "/device/token",
+        cloud.token_endpoint,
         content=(
             "grant_type=client_credentials"
             "&client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer"
@@ -368,7 +368,7 @@ async def test_the_request_is_a_form_with_one_assertion(cloud) -> None:
     secret = await cloud.device_token(assertion, client_secret="hunter2")
     assert oauth_error(secret, "invalid_request") == "an assertion, and no other credentials"
     basic = await cloud.http.post(
-        "/device/token",
+        cloud.token_endpoint,
         data={
             "grant_type": "client_credentials",
             "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",

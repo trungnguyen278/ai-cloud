@@ -27,9 +27,9 @@ def ecma_end(pattern: str) -> str:
     r"""``pattern`` for Python's ``re``, whose ``$`` also matches before a last newline:
     JSON Schema's patterns are ECMA-262's, whose ``$`` matches at the very end only, as
     Python's ``\Z`` does. Only a ``$`` that ends the pattern, unescaped, is an anchor here;
-    the protocols' patterns have no other. Classes such as ``\d`` differ too, on text beyond
-    ASCII: ai-platform's ADR-0010 keeps them out of the protocols' patterns, and the tests
-    check it (tests/shared/test_protocols.py)."""
+    the protocols' patterns have no other, and one in a set is a character in both. Classes
+    such as ``\d`` differ too, on text beyond ASCII: ai-platform's ADR-0010 keeps them out of
+    the protocols' patterns, and the tests check it (tests/shared/test_protocols.py)."""
     body = pattern.removesuffix("$")
     if body == pattern:
         return pattern

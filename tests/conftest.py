@@ -153,7 +153,8 @@ async def make_cloud(
         lifespan = app.router.lifespan_context(app)
         await lifespan.__aenter__()
         transport = httpx2.ASGITransport(app=app, client=(ADDRESS, 50000))
-        http = httpx2.AsyncClient(transport=transport, base_url="http://cloud.test")
+        # At the address that the app calls, the one name of the app API (ADR-0022, decision 2).
+        http = httpx2.AsyncClient(transport=transport, base_url=settings.app_api.address)
         opened.append((lifespan, http))
         return Cloud(
             http, app=app, keys=keys, settings=settings, database=database, redis_url=redis_url

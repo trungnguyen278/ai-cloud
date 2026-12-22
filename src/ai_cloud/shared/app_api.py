@@ -21,7 +21,7 @@ from uuid import UUID
 from fastapi import Request
 from pydantic import Field
 
-from ai_cloud.shared.config import Settings
+from ai_cloud.shared.config import Address, Settings
 from ai_cloud.shared.etags import Condition
 from ai_cloud.shared.names import trimmed
 from ai_cloud.shared.oauth import CHALLENGE, NO_STORE, bearer, media_type
@@ -74,6 +74,9 @@ _JSON = "application/json"
 
 
 class AppApiSettings(Settings):
+    # The address that the app calls, the only name that serves the app API (ai-platform's
+    # ADR-0022, decisions 1 and 2).
+    address: Address
     # Seconds a retry with an Idempotency-Key gets the first answer (idempotency_retention).
     idempotency_retention: Annotated[int, Field(ge=1)]
 

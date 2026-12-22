@@ -6,4 +6,6 @@
 host = "0.0.0.0"
 
 # The deployment's own local.toml gives what is its alone, which nothing here may stand in
-# for: [devices] server, the https:// address that its devices reach it at.
+# for (ai-platform's ADR-0022, decision 5): the https:// addresses that its clients reach it at,
+# [app_api] address for the app, [accounts.join] address for the public pages, and [devices]
+# server for its devices; and [accounts.join] app_id, the released app's identifier.

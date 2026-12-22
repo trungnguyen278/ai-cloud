@@ -17,6 +17,7 @@ from typing import Any
 from uuid import UUID
 
 import pytest
+from examples import unaccounted
 from link import DEEP, hello
 from lowests import Lowests
 from records import Held, Records
@@ -610,6 +611,33 @@ async def test_the_first_message_example_runs_as_it_says() -> None:
     assert await channel.hear() == steps[1]["message"]
     await serving
     assert channel.closed == 1000
+
+
+async def test_the_errors_example_runs_as_it_says(caplog: pytest.LogCaptureFixture) -> None:
+    """The cloud link's example of what the cloud cannot take: a message that it can answer
+    gets an error, and the session goes on; a frame that it cannot answer ends it (Validation,
+    examples/errors.json). The example gives the device's two messages in its notes."""
+    run = Example("errors.json")
+    store = Store()
+    channel = Channel()
+    serving, said = await opened(links(store), held(store), channel, run.device(0))
+    run.check(said, 1)
+    zone = "Asia/Ho_Chi_Minh"
+    # "a device.changed numbered 1, gives its time zone as a number".
+    channel.say({"type": "device.changed", "seq": 1, "time_zone": 7})
+    error = await channel.hear()
+    # A message's words are for logs, the cloud's own (Errors): the rest is the example's.
+    run.check(error | {"message": run.cloud(2)["message"]}, 2)
+    assert "7" not in error["message"]
+    # "a device.changed numbered 2, holds U+0000 in its time zone".
+    channel.say({"type": "device.changed", "seq": 2, "time_zone": zone[:7] + chr(0) + zone[7:]})
+    bye = await channel.hear()
+    run.check(bye | {"message": run.cloud(3)["message"]}, 3)
+    assert bye["message"] == UNHELD
+    await serving
+    assert channel.closed == 1000
+    assert closed_as(caplog) == ["invalid_message"]
+    assert store.reports == []
 
 
 async def test_a_hello_that_holds_u0000_is_told_why(caplog: pytest.LogCaptureFixture) -> None:
@@ -1489,6 +1517,44 @@ def session_of(replica: Links, channel: Channel) -> Any:
     """The session that ``replica`` holds on ``channel``."""
     [session] = [each for each in replica._held() if each._channel is channel]
     return session
+
+
+# The cloud link's examples, and the test that replays each.
+HERE = "devices/test_sessions.py::"
+REPLAYED = {
+    "errors.json": HERE + "test_the_errors_example_runs_as_it_says",
+    "fallback.json": HERE + "test_the_fallback_example_runs_as_it_says",
+    "first-message.json": HERE + "test_the_first_message_example_runs_as_it_says",
+    "leave.json": HERE + "test_the_leave_example_runs_as_it_says",
+    "lost-data.json": HERE + "test_the_lost_data_example_runs_as_it_says",
+    "resume.json": HERE + "test_the_resume_example_runs_as_it_says",
+    "resume-older-version.json": HERE + "test_the_resume_older_version_example_runs_as_it_says",
+    "takeover.json": HERE + "test_the_takeover_example_runs_as_it_says",
+    "update.json": HERE + "test_the_update_example_runs_as_it_says",
+    "update-requests.json": HERE + "test_the_update_requests_example_runs_as_it_says",
+    "update-required.json": (
+        "devices/test_example.py::test_the_update_required_example_runs_as_it_says"
+    ),
+}
+CONVERSATIONS = (
+    "The cloud holds no conversations yet: it answers conversation.request with unavailable "
+    "(links.py), and this example's conversation comes with the module that holds them."
+)
+# The examples whose parts the cloud does not take, and why.
+LEFT_OUT = {
+    "conversation.json": CONVERSATIONS,
+    "reminder.json": CONVERSATIONS,
+    "resume-after-idle.json": CONVERSATIONS,
+    "resume-in-conversation.json": CONVERSATIONS,
+    "session.json": (
+        "The cloud makes no MCP calls and takes no events: they come with the modules that "
+        "make and take them (links.py)."
+    ),
+}
+
+
+def test_every_cloud_link_example_is_replayed() -> None:
+    assert unaccounted("cloud", REPLAYED, LEFT_OUT) == []
 
 
 class Example:
@@ -3358,6 +3424,63 @@ async def test_the_fallback_example_runs_as_it_says() -> None:
         }
         channel.gone()
         await serving
+
+
+# An update under way (since 3.13).
+
+
+def and_so_on(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The device's messages that the example leaves out where it says "and so on": one for
+    each whole percent between two that it gives, numbered in turn."""
+    filled: list[dict[str, Any]] = []
+    for step in steps:
+        before = filled[-1]["message"] if filled else {}
+        message = step["message"]
+        gap = range(before.get("seq", 0) + 1, message.get("seq", 0))
+        if gap:
+            given = before["update"]["install"]
+            assert given["state"] == message["update"]["install"]["state"]
+            assert message["update"]["install"]["progress"] - given["progress"] == len(gap) + 1
+            for each, seq in enumerate(gap, start=1):
+                install = given | {"progress": given["progress"] + each}
+                update = before["update"] | {"install": install}
+                filled.append(
+                    {"from": "device", "message": before | {"seq": seq, "update": update}}
+                )
+        filled.append(step)
+    return filled
+
+
+async def test_the_update_example_runs_as_it_says() -> None:
+    """The cloud keeps each update that the device reports, as it comes: it counts no
+    progress, and checks no order of the states, which go back to waiting on a pause and count
+    from 0 again as the install starts (the cloud link 3.13, examples/update.json)."""
+    run = Example("update.json")
+    run.steps = and_so_on(run.steps)
+    store = Store()
+    replica = links(store)
+    opening = held(store)
+    channel = Channel()
+    serving, said = await opened(replica, opening, channel, run.device(0))
+    # The example's cloud holds conversations, which this one does not.
+    assert said["conversations"] is False
+    run.check(said | {"conversations": True}, 1)
+    changes = [index for index, step in enumerate(run.steps) if "seq" in step["message"]]
+    for index in changes:
+        # One at a time, as a device sends them over minutes.
+        channel.say(run.device(index))
+        await handled(channel, run.device(index)["seq"])
+    assert store.reports == [UpdateReport.read(run.device(index)["update"]) for index in changes]
+    bye = changes[-1] + 1
+    channel.say(run.device(bye))
+    await serving
+    assert channel.closed == 1000
+    # Its next session names the new version, and no install.
+    second = Channel()
+    serving, said = await opened(replica, opening, second, run.device(bye + 1))
+    run.check(said | {"conversations": True}, bye + 2)
+    second.gone()
+    await serving
 
 
 @pytest.mark.parametrize(

@@ -16,6 +16,9 @@ from ai_cloud.shared.config import ConfigError
     [
         ({"server": "cloud.example"}, "devices.server"),
         ({"server": "ftp://cloud.example"}, "devices.server"),
+        ({"server": "https://"}, "devices.server"),
+        ({"server": "https://my_cloud.example/"}, "devices.server"),
+        ({"server": "https://user@cloud.example"}, "devices.server"),
         ({"server": "https://" + "a" * 2041}, "devices.server"),
         ({"challenge_lifetime": 0}, "devices.challenge_lifetime"),
         ({"challenge_lifetime": 3601}, "devices.challenge_lifetime"),

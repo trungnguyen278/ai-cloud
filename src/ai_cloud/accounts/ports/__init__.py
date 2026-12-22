@@ -117,6 +117,11 @@ class Transaction(Protocol):
         account's for ``None``); whether it was there."""
         ...
 
+    async def end_other_sessions(self, account_id: UUID, *, keeping: UUID) -> int:
+        """Delete every session of the account but ``keeping``, with their refresh tokens;
+        how many there were."""
+        ...
+
     async def end_idle_sessions(self, account_id: UUID, *, unused_since: datetime) -> None: ...
 
     async def sessions(

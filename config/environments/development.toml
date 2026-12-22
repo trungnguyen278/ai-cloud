@@ -8,6 +8,21 @@ access_log = true
 [logging]
 format = "text"
 
+[app_api]
+# The address that the app calls: this machine's api, as [api] has it, the one name that each
+# kind has here, as in a deployment: no alias, such as localhost or the emulator's 10.0.2.2. The
+# Android emulator, or a phone on USB, reaches it here after `adb reverse tcp:8000 tcp:8000`, as
+# React Native recommends to reach its own server ("Running On Device", reactnative.dev, read
+# 2026-12-22). A phone over Wi-Fi, or a physical iPhone, takes the machine's address on the
+# network, which local.toml names, here and in [accounts.join], with [api] host.
+address = "http://127.0.0.1:8000"
+
+[accounts.join]
+# The public pages: the same api, at the address that the app calls, as [app_api] says.
+address = "http://127.0.0.1:8000"
+# The development app, whose links a developer's cloud opens (ai-platform's ADR-0022, decision 4).
+app_id = "vn.io.orbitai.app.dev"
+
 [accounts.development]
 # Test people sign in without Google or Apple.
 enabled = true

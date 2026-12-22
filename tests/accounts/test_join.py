@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 """``/join`` as the api answers it: its texts in each language, its addresses from the
-configuration, and the headers that keep an invitation to its browser (the app API, Invitations).
-What it does in a browser is in test_join_browser.py."""
+configuration, and the headers that keep an invitation to its browser (the app API, Invitations);
+and the two files that open the app on its links (ADR-0022, decision 3). What the page does in a
+browser is in test_join_browser.py."""
 
 import json
 import re
@@ -16,7 +17,8 @@ import pytest
 from fastapi.testclient import TestClient
 from jinja2 import UndefinedError
 
-from ai_cloud.accounts.routes.join import _PAGES
+from ai_cloud.accounts.domain.model import join_url, new_invitation_code
+from ai_cloud.accounts.routes.join import _PAGES, APPLE_PATH, ASSET_LINKS_PATH
 from ai_cloud.entry.api import ApiSecrets, create_app
 from ai_cloud.shared.catalog import Catalogs, read_catalogs
 from ai_cloud.shared.config import ConfigError
@@ -26,6 +28,13 @@ from ai_cloud.shared.protocols import platform_dir
 ISOLATES = re.compile(r"[\u2066-\u2069]")
 PLAY = "https://play.google.com/store/apps/details?id=io.example.app&hl=vi"
 APPLE = "https://apps.apple.com/app/id123456789"
+# Google's and Apple's own examples' (developer.android.com/training/app-links/configure-assetlinks,
+# developer.apple.com/documentation/xcode/supporting-associated-domains), read on 2026-12-22.
+FINGERPRINT = (
+    "14:6D:E9:83:C5:73:06:50:D8:EE:B9:95:2F:34:FC:64:"
+    "16:A0:83:42:E6:1D:BE:A8:8A:04:96:B2:3F:CF:44:E5"
+)
+TEAM = "ABCDE12345"
 
 type Client = Callable[..., TestClient]
 
@@ -42,7 +51,9 @@ def client(make_settings: Any, jwk_set: Callable[[int], str]) -> Client:
 
     def made(catalogs: Catalogs | None = None, **join: Any) -> TestClient:
         settings = make_settings(accounts={"join": {"app_name": "Example", **join}})
-        return TestClient(create_app(settings, secrets, catalogs or read_catalogs()))
+        app = create_app(settings, secrets, catalogs or read_catalogs())
+        # At the address of the public pages, their one name (ADR-0022, decision 2).
+        return TestClient(app, base_url=settings.accounts.join.address)
 
     return made
 
@@ -145,16 +156,16 @@ def test_the_stores_are_the_configuration_s(client: Client) -> None:
 def test_every_value_is_escaped(client: Client) -> None:
     hostile = "<script>alert(1)</script>\"'&"
     catalogs = {"en": {**read_catalogs()["en"], "accounts.join.lead": "<b>{$app}"}}
-    page = opened(
-        client(
-            catalogs, app_name=hostile, app_link='app://join"><b>', google_play='https://a/"><b>'
-        )
-    ).text
+    page = opened(client(catalogs, app_name=hostile, google_play='https://a/"><b>')).text
     assert page.count("<script>") == 1
     assert "<b>" not in page
     assert ISOLATES.sub("", page).count("&lt;script&gt;alert(1)&lt;/script&gt;&#34;&#39;&amp;") == 3
-    assert 'data-app-link="app://join&#34;&gt;&lt;b&gt;"' in page
     assert 'href="https://a/&#34;&gt;&lt;b&gt;"' in page
+
+
+def test_the_button_opens_the_app_by_its_scheme(client: Client) -> None:
+    # Its identifier, as ADR-0022's decision 4 has it.
+    assert 'data-app-link="com.example.app://join"' in opened(client(app_id="com.example.app")).text
 
 
 def test_a_value_that_is_missing_fails() -> None:
@@ -202,9 +213,25 @@ def test_head_answers_as_get_without_the_page(client: Client) -> None:
         {"app_name": ""},
         {"app_name": "AI\u202e App"},
         {"app_name": "\u200b\u3000"},
-        {"app_link": "join"},
-        {"app_link": "aiapp://join#"},
-        {"app_link": ""},
+        {"address": "https://cloud.example/"},
+        {"address": "https://cloud.example/join"},
+        # A name that no request's Host can give (shared/hostnames.py).
+        {"address": "https://my_cloud.example"},
+        {"address": "https://" + "a" * 1992},
+        {"app_id": ""},
+        {"app_id": "app"},
+        {"app_id": "Com.example.app"},
+        {"app_id": "com.example.my-app"},
+        {"app_id": "com.example.my_app"},
+        {"app_id": "com.1example.app"},
+        {"app_id": "com..app"},
+        {"android_fingerprints": [FINGERPRINT.lower()]},
+        {"android_fingerprints": [FINGERPRINT[3:]]},
+        {"android_fingerprints": [FINGERPRINT.replace(":", "")]},
+        {"apple_team": "abcde12345"},
+        {"apple_team": "ABCDE-12345"},
+        {"apple_team": "ABCDE1234"},
+        {"apple_team": "ABCDE123456"},
         {"google_play": "http://play.google.com/"},
         {"app_store": "javascript:alert(1)"},
         {"app_store": "https://"},
@@ -214,8 +241,56 @@ def test_head_answers_as_get_without_the_page(client: Client) -> None:
 )
 def test_the_configuration_is_checked(make_settings: Any, join: dict[str, Any]) -> None:
     [name] = join
-    with pytest.raises(ConfigError, match=re.escape(f"accounts.join.{name}: ")):
+    # An item of a list by its index.
+    with pytest.raises(ConfigError, match=re.escape(f"accounts.join.{name}") + r"(\.0)?: "):
         make_settings(accounts={"join": join})
+
+
+def test_the_longest_address_makes_the_longest_link(make_settings: Any) -> None:
+    schema = json.loads((platform_dir() / "app" / "schema.json").read_text(encoding="utf-8"))
+    longest = "https://" + "a" * 1991
+    assert make_settings(accounts={"join": {"address": longest}}).accounts.join.address == longest
+    link = join_url(longest, new_invitation_code())
+    assert len(link) == schema["$defs"]["invitation"]["properties"]["join_url"]["maxLength"]
+
+
+def test_the_files_name_no_app_until_the_deployment_does(client: Client) -> None:
+    api = client()
+    for path in (ASSET_LINKS_PATH, APPLE_PATH):
+        assert api.get(path).status_code == 404
+
+
+def test_android_s_file_names_the_app_and_its_certificates(client: Client) -> None:
+    other = FINGERPRINT.replace("14", "41", 1)
+    api = client(app_id="com.example.app", android_fingerprints=[FINGERPRINT, other])
+    response = api.get(ASSET_LINKS_PATH)
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/json"
+    assert response.json() == [
+        {
+            "relation": ["delegate_permission/common.handle_all_urls"],
+            "target": {
+                "namespace": "android_app",
+                "package_name": "com.example.app",
+                "sha256_cert_fingerprints": [FINGERPRINT, other],
+            },
+        }
+    ]
+    assert api.get(APPLE_PATH).status_code == 404
+    assert api.head(ASSET_LINKS_PATH).status_code == 200
+
+
+def test_apple_s_file_names_the_app_and_the_page_alone(client: Client) -> None:
+    api = client(app_id="com.example.app", apple_team=TEAM)
+    response = api.get(APPLE_PATH)
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/json"
+    assert response.json() == {
+        "applinks": {
+            "details": [{"appIDs": [f"{TEAM}.com.example.app"], "components": [{"/": "/join"}]}]
+        }
+    }
+    assert api.get(ASSET_LINKS_PATH).status_code == 404
 
 
 def test_the_script_knows_a_code_as_the_protocol_does(client: Client) -> None:

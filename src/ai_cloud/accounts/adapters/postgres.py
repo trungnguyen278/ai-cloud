@@ -253,6 +253,12 @@ class PostgresTransaction:
             query = query.where(sessions.c.account_id == account_id)
         return (await self._db.execute(query.returning(sessions.c.id))).first() is not None
 
+    async def end_other_sessions(self, account_id: UUID, *, keeping: UUID) -> int:
+        query = delete(sessions).where(
+            sessions.c.account_id == account_id, sessions.c.id != keeping
+        )
+        return (await self._db.execute(query)).rowcount
+
     async def end_idle_sessions(self, account_id: UUID, *, unused_since: datetime) -> None:
         await self._db.execute(
             delete(sessions).where(

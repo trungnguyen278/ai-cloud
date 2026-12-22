@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """``/join``, the page that an invitation's link opens in a browser: how to open it in the app, or
-how to get the app (the app API, Invitations; ai-platform's ADR-0009, decision 3).
+how to get the app (the app API, Invitations; ai-platform's ADR-0009, decision 3). And the two files
+that let a phone open the app on that link instead, without the page (ADR-0022, decision 3).
 
 The invitation's code is the link's fragment, which a browser sends to nobody. So the page says
 nothing of the home or of whether the invitation still holds, which the app asks the cloud; and its
@@ -9,13 +10,15 @@ own script, the only one that may run there, hands the code to the app and to no
 
 from base64 import b64encode
 from hashlib import sha256
+from typing import Any
 
 from fastapi import APIRouter
 from fastapi.requests import Request
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from jinja2 import Environment, PackageLoader, StrictUndefined
 from markupsafe import Markup
 
+from ai_cloud.accounts.domain.model import JOIN_PATH
 from ai_cloud.accounts.settings import JoinSettings
 from ai_cloud.shared.catalog import Catalog, Catalogs
 from ai_cloud.shared.languages import accepted_languages
@@ -38,8 +41,40 @@ def _part(name: str) -> tuple[Markup, str]:
     return Markup(text), f"'sha256-{b64encode(sha256(text.encode()).digest()).decode()}'"
 
 
+# Where each platform reads what opens the app, and its words, as of 2026-12-22: Google's Digital
+# Asset Links ("Configure website associations and dynamic rules", developer.android.com) and
+# Apple's universal links ("Supporting associated domains", and the applinks entry's components,
+# developer.apple.com). Both are fetched over HTTPS with no redirect; Google asks for
+# application/json, and Apple names no type.
+ASSET_LINKS_PATH = "/.well-known/assetlinks.json"
+APPLE_PATH = "/.well-known/apple-app-site-association"
+_HANDLE_ALL_URLS = "delegate_permission/common.handle_all_urls"
+
+
+def asset_links(settings: JoinSettings) -> list[dict[str, Any]] | None:
+    """The statement that lets Android open the app on the page's links; ``None`` without the
+    certificates that sign it."""
+    if not settings.android_fingerprints:
+        return None
+    target = {
+        "namespace": "android_app",
+        "package_name": settings.app_id,
+        "sha256_cert_fingerprints": settings.android_fingerprints,
+    }
+    return [{"relation": [_HANDLE_ALL_URLS], "target": target}]
+
+
+def apple_association(settings: JoinSettings) -> dict[str, Any] | None:
+    """What lets iOS open the app on the page's links, and on no other path of the name; ``None``
+    without the team that signs it."""
+    if not settings.apple_team:
+        return None
+    app = f"{settings.apple_team}.{settings.app_id}"
+    return {"applinks": {"details": [{"appIDs": [app], "components": [{"/": JOIN_PATH}]}]}}
+
+
 def join_routes(settings: JoinSettings, catalogs: Catalogs) -> APIRouter:
-    """The page, in the language that each request prefers."""
+    """The page, in the language that each request prefers, and the files that name the app."""
     page = _PAGES.get_template("join.html")
     script, script_source = _part("join.js")
     style, style_source = _part("join.css")
@@ -72,7 +107,7 @@ def join_routes(settings: JoinSettings, catalogs: Catalogs) -> APIRouter:
             language=catalog.languages[0],
             text=catalog.text,
             app=settings.app_name,
-            app_link=settings.app_link,
+            app_link=f"{settings.app_id}://join",
             stores={store: address for store, address in stores.items() if address},
             script=script,
             style=style,
@@ -80,6 +115,21 @@ def join_routes(settings: JoinSettings, catalogs: Catalogs) -> APIRouter:
         return HTMLResponse(body, headers=headers)
 
     routes = APIRouter()
-    # Starlette's own route, which answers HEAD as well as GET (RFC 9110, 9.1), as FastAPI's do not.
-    routes.add_route("/join", join)
+    # Starlette's own routes, which answer HEAD as well as GET (RFC 9110, 9.1), as FastAPI's do not.
+    routes.add_route(JOIN_PATH, join)
+    for path, content in (
+        (ASSET_LINKS_PATH, asset_links(settings)),
+        (APPLE_PATH, apple_association(settings)),
+    ):
+        if content is not None:
+            routes.add_route(path, _file(content))
     return routes
+
+
+def _file(content: Any) -> Any:
+    """A route that answers ``content``, as JSON."""
+
+    async def file(_: Request) -> Response:
+        return JSONResponse(content)
+
+    return file

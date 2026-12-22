@@ -123,6 +123,14 @@ def _patterns(schema: Any) -> Iterator[str]:
 # against Node 24 on 2026-11-03: Python's \d and \w take in every script's digits and letters,
 # and its \s takes U+001C to U+001F and U+0085 where ECMA-262's takes U+FEFF.
 _SHORTHANDS = re.compile(r"\\[dDwWsSbB]")
+# A set, in which "$" is a character in both, as the app API's join_url has it since 1.16 (tried
+# against Node 24.19.0 on 2026-12-22).
+_SET = re.compile(r"\[(?:\\.|[^\\\]])*\]")
+
+
+def _anchors_within(pattern: str) -> bool:
+    """Whether ``pattern`` has a ``$`` before its end, outside a set: an anchor."""
+    return "$" in _SET.sub("", pattern)[:-1]
 
 
 def test_every_pattern_reads_alike_in_python_and_ecma_262() -> None:
@@ -135,7 +143,7 @@ def test_every_pattern_reads_alike_in_python_and_ecma_262() -> None:
     for path in schemas:
         for pattern in _patterns(json.loads(path.read_text(encoding="utf-8"))):
             found += 1
-            assert "$" not in pattern[:-1], (path, pattern)
+            assert not _anchors_within(pattern), (path, pattern)
             assert _SHORTHANDS.search(pattern) is None, (path, pattern)
     assert found > 0
 
@@ -143,6 +151,22 @@ def test_every_pattern_reads_alike_in_python_and_ecma_262() -> None:
 @pytest.mark.parametrize("pattern", [r"^\d+$", r"^\w$", r"a\sb", r"\bx"])
 def test_a_shorthand_would_be_noticed(pattern: str) -> None:
     assert _SHORTHANDS.search(pattern) is not None
+
+
+@pytest.mark.parametrize(
+    ("pattern", "within"),
+    [
+        ("^a$|^b$", True),
+        ("^[a]$b$", True),
+        (r"^[\]]$b$", True),
+        ("^a$", False),
+        ("^[a$]$", False),
+        ('^[!-"$-~]+#$', False),
+        (r"^[\]$]$", False),
+    ],
+)
+def test_an_anchor_within_would_be_noticed(pattern: str, within: bool) -> None:
+    assert _anchors_within(pattern) is within
 
 
 DEEP = "its arrays and objects nest deeper than the cloud reads"

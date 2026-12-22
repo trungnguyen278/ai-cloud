@@ -264,6 +264,16 @@ def new_invitation_code() -> str:
     return secrets.token_urlsafe(INVITATION_CODE_BYTES)
 
 
+# The page that an invitation's link opens (the app API, Invitations).
+JOIN_PATH = "/join"
+
+
+def join_url(address: str, code: str) -> str:
+    """The link that the app shares: the public pages' ``address``, then /join#, then the code,
+    which a browser sends to nobody (the app API, Invitations)."""
+    return f"{address}{JOIN_PATH}#{code}"
+
+
 def token_hash(token: str) -> bytes:
     """What the cloud keeps of a refresh token or an invitation's code: its SHA-256, never
     the thing itself."""

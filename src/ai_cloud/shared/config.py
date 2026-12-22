@@ -10,18 +10,50 @@ type, and an unknown key is a mistake. Secrets never come from these files.
 """
 
 import os
+import re
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Self
+from typing import Annotated, Any, Self
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import AfterValidator, BaseModel, ConfigDict, ValidationError
+
+from ai_cloud.shared.hostnames import hostname
 
 CONFIG_DIR_ENV = "AI_CLOUD_CONFIG_DIR"
 
 
 class ConfigError(Exception):
     """The configuration is missing, malformed or inconsistent."""
+
+
+# Printable ASCII without a space: what a link may hold as it is.
+_PRINTABLE = re.compile(r"[!-~]+")
+
+
+def _address(value: str) -> str:
+    """``value``, if it is an address that the cloud is reached at: http:// or https://, a host,
+    maybe a port, and nothing after them."""
+    parts = urlsplit(value)
+    if not value.startswith(("http://", "https://")) or not parts.hostname:
+        raise ValueError("an address is http:// or https://, then a host")
+    if not _PRINTABLE.fullmatch(value) or "@" in parts.netloc:
+        raise ValueError("an address holds a host and a port, in printable ASCII")
+    try:
+        parts.port  # noqa: B018 - reading it checks it
+    except ValueError:
+        raise ValueError("its port is not one") from None
+    if value != f"{parts.scheme}://{parts.netloc}" or parts.netloc.endswith(":"):
+        raise ValueError("an address has nothing after its host and its port")
+    if hostname(parts.netloc) is None:
+        raise ValueError("its host is a name or an IP address that a request can give")
+    return value
+
+
+# The address of one of the cloud's names, as its clients reach it: ``https://api.example``, or
+# ``http://127.0.0.1:8000`` for a developer's own (ai-platform's ADR-0022, decision 5).
+Address = Annotated[str, AfterValidator(_address)]
 
 
 class Settings(BaseModel):

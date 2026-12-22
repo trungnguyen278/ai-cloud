@@ -110,8 +110,8 @@ class AccountsService:
         email = self._email(sign_in.email)
         moment = now()
         # A first sign-in can race another of the same identity once: the second then
-        # finds the account the first made. One that races the account's deletion starts
-        # again, and makes a new account.
+        # finds the account the first made. One that races the account's deletion, or the
+        # identity's removal, starts again, and makes a new account.
         for attempt in range(2):
             try:
                 async with self._store.transaction() as store:
@@ -139,6 +139,11 @@ class AccountsService:
                         # sign-in never deadlocks with the account's deletion.
                         if not await store.lock_account(account_id):
                             raise IdentityConflict("the account was deleted meanwhile")
+                        # Then the identity again, as its removal holds the account too:
+                        # one removed meanwhile signs in as one the cloud does not know.
+                        owner = await store.identity(sign_in.provider, sign_in.subject)
+                        if owner is None or owner.account_id != account_id:
+                            raise IdentityConflict("the identity was removed meanwhile")
                         if email is not None and email != owner.email:
                             await store.set_identity_email(owner.identity_id, email)
                     await store.end_idle_sessions(account_id, unused_since=moment - self._idle)
@@ -305,8 +310,15 @@ class AccountsService:
 
     # Identities.
 
-    async def link_identity(self, principal: Principal, id_token: str) -> Identity:
-        """Add the identity of a provider's ID token to the account."""
+    async def link_identity(
+        self, principal: Principal, id_token: str, account_id_token: str
+    ) -> Identity:
+        """Add the identity of a provider's ID token to the account, once the person has just
+        signed in again with one that is the account's already, ``account_id_token``: that one
+        is checked before ``id_token`` is read (the app API, Identities)."""
+        proof = await self._sign_ins.recent(account_id_token)
+        async with self._store.transaction() as store:
+            check_signs_in_to(await account_of(store, principal, lock=False), proof)
         try:
             sign_in = await self._sign_ins.verify(id_token)
         except InvalidGrant as error:
@@ -316,6 +328,8 @@ class AccountsService:
             try:
                 async with self._store.transaction() as store:
                     account = await account_of(store, principal, lock=True)
+                    # Still one of its identities, under the lock that a removal takes too.
+                    check_signs_in_to(account, proof)
                     owner = await store.identity(sign_in.provider, sign_in.subject)
                     if owner is not None and owner.account_id == account.id:
                         raise IdentityLinked("the identity is this account's already")
@@ -342,13 +356,19 @@ class AccountsService:
         )
         return identity
 
-    async def remove_identity(self, principal: Principal, identity_id: UUID) -> None:
+    async def remove_identity(self, principal: Principal, identity_id: UUID, id_token: str) -> None:
+        """Remove one of the account's identities, once the person has just signed in again
+        with one that stays, ``id_token``. The last one is refused before that is read, and
+        both checks are made again under the account's lock, so that two removals at once
+        never leave it without one (the app API, Identities)."""
+        async with self._store.transaction() as store:
+            _check_removable(await account_of(store, principal, lock=False), identity_id)
+        sign_in = await self._sign_ins.recent(id_token)
         async with self._store.transaction() as store:
             account = await account_of(store, principal, lock=True)
-            if identity_id not in {identity.id for identity in account.identities}:
-                raise NotFound("no such identity in the account")
-            if len(account.identities) == 1:
-                raise LastIdentity("this is the account's only way to sign in")
+            _check_removable(account, identity_id)
+            staying = tuple(each for each in account.identities if each.id != identity_id)
+            check_signs_in_to(replace(account, identities=staying), sign_in)
             await store.delete_identity(identity_id)
             await store.save_account(replace(account, version=account.version + 1))
         log.info(
@@ -378,6 +398,18 @@ class AccountsService:
         if not ended:
             raise NotFound("no such session in the account")
         log.info("session ended", extra={"session": str(session_id)})
+
+    async def end_other_sessions(self, principal: Principal) -> None:
+        """End every session of the account but the one that asks: their refresh tokens and
+        access tokens stop working at once (the app API, Sessions)."""
+        async with self._store.transaction() as store:
+            ended = await store.end_other_sessions(
+                principal.account_id, keeping=principal.session_id
+            )
+        log.info(
+            "other sessions ended",
+            extra={"session": str(principal.session_id), "ended": ended},
+        )
 
     # Development.
 
@@ -431,6 +463,14 @@ class AccountsService:
         except TokenError as error:
             raise Unauthenticated(f"the access token is refused: {error}") from None
         return claims
+
+
+def _check_removable(account: Account, identity_id: UUID) -> None:
+    """``NotFound`` unless the identity is the account's; ``LastIdentity`` if it is its last."""
+    if identity_id not in {identity.id for identity in account.identities}:
+        raise NotFound("no such identity in the account")
+    if len(account.identities) == 1:
+        raise LastIdentity("this is the account's only way to sign in")
 
 
 def _principal(claims: dict[str, object]) -> Principal:
