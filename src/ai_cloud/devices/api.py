@@ -4,8 +4,8 @@
 The api process serves ``Devices.router``: the app API's devices, and the devices' token
 endpoint and control channel. It runs ``Devices.run`` beside, which checks the control
 channels it holds, and calls ``Devices.going_away`` before it stops. The worker runs
-``consumers``, by which a deleted home's devices are revoked; ``ai-cloud migrate`` runs
-``MIGRATIONS``.
+``consumers``, by which a deleted home's devices are revoked, and ``sweeps``, which remove what
+is past its time; ``ai-cloud migrate`` runs ``MIGRATIONS``.
 """
 
 import asyncio
@@ -28,12 +28,13 @@ from ai_cloud.devices.db.tables import MIGRATIONS
 from ai_cloud.devices.domain.link import MAJOR, MAX_MESSAGE, MINOR
 from ai_cloud.devices.ports import Lowests, Releases
 from ai_cloud.devices.routes import router
-from ai_cloud.devices.service import DevicesService, DeviceTokens, Forgetting, Links
+from ai_cloud.devices.service import DevicesService, DeviceTokens, Forgetting, Links, Sweeps
 from ai_cloud.devices.settings import DevicesSettings
 from ai_cloud.shared.app_api import AppApiSettings
 from ai_cloud.shared.events import Consumer
 from ai_cloud.shared.jose import SigningKeys, TokenSettings
 from ai_cloud.shared.rates import RedisRateLimiter
+from ai_cloud.shared.sweeps import Sweep
 
 __all__ = [
     "LINK_VERSION",
@@ -42,6 +43,7 @@ __all__ = [
     "Devices",
     "DevicesSettings",
     "consumers",
+    "sweeps",
 ]
 
 # The version of the cloud link that the devices speak: its major, and its newest minor.
@@ -137,4 +139,15 @@ def consumers(settings: DevicesSettings, engine: AsyncEngine, redis: Redis) -> l
         Consumer("devices.home_deletions", {HomeDeleted.TYPE: forgetting.home_deleted}),
         Consumer("devices.member_removals", {MemberRemoved.TYPE: forgetting.member_removed}),
         Consumer("devices.account_deletions", {AccountDeleted.TYPE: forgetting.account_deleted}),
+    ]
+
+
+def sweeps(settings: DevicesSettings, app_api: AppApiSettings, engine: AsyncEngine) -> list[Sweep]:
+    """What the worker sweeps of the devices' data: the challenges past their time, and the
+    first answers that no retry gets any more."""
+    sweeping = Sweeps(PostgresStore(engine), app_api)
+    every = settings.sweeps
+    return [
+        Sweep("devices.expired_challenges", every.expired_challenges, sweeping.expired_challenges),
+        Sweep("devices.first_answers", every.first_answers, sweeping.first_answers),
     ]

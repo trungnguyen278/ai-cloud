@@ -39,6 +39,7 @@ from ai_cloud.accounts.domain.model import (
 )
 from ai_cloud.accounts.ports import IdentityOwner
 from ai_cloud.shared.app_api import IdempotencyKey
+from ai_cloud.shared.database import delete_some
 
 _UNIQUE_VIOLATION = "23505"  # PostgreSQL's SQLSTATE for unique_violation
 _IDENTITY_KEY = "uq_identities_provider_subject"
@@ -264,6 +265,11 @@ class PostgresTransaction:
             delete(sessions).where(
                 sessions.c.account_id == account_id, sessions.c.last_use_time < unused_since
             )
+        )
+
+    async def sweep_idle_sessions(self, *, unused_since: datetime, limit: int) -> int:
+        return await delete_some(
+            self._db, sessions, sessions.c.last_use_time < unused_since, limit=limit
         )
 
     async def sessions(
@@ -494,6 +500,11 @@ class PostgresTransaction:
             )
         )
 
+    async def sweep_expired_invitations(self, *, now: datetime, limit: int) -> int:
+        return await delete_some(
+            self._db, invitations, invitations.c.expire_time <= now, limit=limit
+        )
+
     # The first answers to requests with an Idempotency-Key.
 
     async def hold_idempotency_key(self, account_id: UUID, key: UUID) -> bool:
@@ -539,6 +550,11 @@ class PostgresTransaction:
                 index_elements=[idempotency_keys.c.account_id, idempotency_keys.c.key],
                 set_=answer,
             )
+        )
+
+    async def sweep_first_answers(self, *, before: datetime, limit: int) -> int:
+        return await delete_some(
+            self._db, idempotency_keys, idempotency_keys.c.create_time < before, limit=limit
         )
 
     async def _count(self, table: Any, *conditions: Any) -> int:

@@ -40,6 +40,7 @@ from ai_cloud.devices.domain.model import (
     UpdateReport,
 )
 from ai_cloud.shared.app_api import IdempotencyKey
+from ai_cloud.shared.database import delete_some
 
 _UNIQUE_VIOLATION = "23505"  # PostgreSQL's SQLSTATE for unique_violation
 
@@ -90,6 +91,9 @@ class PostgresTransaction:
 
     async def forget_challenge(self, challenge_hash: bytes) -> None:
         await self._db.execute(delete(challenges).where(challenges.c.hash == challenge_hash))
+
+    async def sweep_expired_challenges(self, *, now: datetime, limit: int) -> int:
+        return await delete_some(self._db, challenges, challenges.c.expire_time <= now, limit=limit)
 
     # Devices.
 
@@ -314,6 +318,11 @@ class PostgresTransaction:
                 index_elements=[idempotency_keys.c.account_id, idempotency_keys.c.key],
                 set_=kept,
             )
+        )
+
+    async def sweep_first_answers(self, *, before: datetime, limit: int) -> int:
+        return await delete_some(
+            self._db, idempotency_keys, idempotency_keys.c.create_time < before, limit=limit
         )
 
 

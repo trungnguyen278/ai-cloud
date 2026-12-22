@@ -97,6 +97,16 @@ def _server(value: str) -> str:
     return value
 
 
+class DevicesSweeps(Settings):
+    # Seconds between two of each of the worker's sweeps (docs/decisions/0016-sweeps.md).
+    #
+    # Of the challenges past their time, unused.
+    expired_challenges: Annotated[float, Field(gt=0)]
+    # Of the first answers to requests with an Idempotency-Key, once older than the
+    # app API's idempotency_retention.
+    first_answers: Annotated[float, Field(gt=0)]
+
+
 class DevicesSettings(Settings):
     # The address that devices use to reach the cloud, which the app passes on at set-up:
     # their registrations name it as their audience (the app API's server).
@@ -120,3 +130,5 @@ class DevicesSettings(Settings):
     connection_rate: RateSettings
     # Their control channels.
     link: LinkSettings
+    # What the worker sweeps away once it is past its time.
+    sweeps: DevicesSweeps

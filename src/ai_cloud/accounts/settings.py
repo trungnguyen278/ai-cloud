@@ -91,6 +91,20 @@ class JoinSettings(Settings):
     max_language_length: Annotated[int, Field(ge=SHORTEST_LIMIT)]
 
 
+class AccountsSweeps(Settings):
+    # Seconds between two of each of the worker's sweeps (docs/decisions/0016-sweeps.md).
+    #
+    # Of the sessions left unused for refresh_idle, which a sign-in ends too, but only its
+    # own account's.
+    idle_sessions: Annotated[float, Field(gt=0)]
+    # Of the invitations past their time, which a new invitation forgets too, but only its
+    # own home's.
+    expired_invitations: Annotated[float, Field(gt=0)]
+    # Of the first answers to requests with an Idempotency-Key, once older than the
+    # app API's idempotency_retention.
+    first_answers: Annotated[float, Field(gt=0)]
+
+
 class AccountsSettings(Settings):
     # The OAuth client IDs of the apps that may sign in (the app API's client_id).
     client_ids: Annotated[list[Text], Field(min_length=1)]
@@ -124,6 +138,8 @@ class AccountsSettings(Settings):
     # The page that an invitation's link opens.
     join: JoinSettings
     development: DevelopmentSettings
+    # What the worker sweeps away once it is past its time.
+    sweeps: AccountsSweeps
 
     @model_validator(mode="after")
     def _development_client_is_known(self) -> Self:

@@ -7,7 +7,7 @@ speaks for from ``Accounts.authenticate``, and what that account is in a home fr
 
 The other modules learn what happened from the accounts' events: ``MemberRemoved``,
 ``HomeDeleted`` and ``AccountDeleted``, each with its ``TYPE`` and its ``from_data``. The
-worker relays them from ``OUTBOX``.
+worker relays them from ``OUTBOX``, and runs ``sweeps``, which remove what is past its time.
 """
 
 from uuid import UUID
@@ -26,12 +26,13 @@ from ai_cloud.accounts.domain.errors import Unauthenticated
 from ai_cloud.accounts.domain.events import AccountDeleted, HomeDeleted, MemberRemoved
 from ai_cloud.accounts.domain.model import Membership, Principal, Role
 from ai_cloud.accounts.routes import router
-from ai_cloud.accounts.service import AccountsService, HomesService, SignIns
+from ai_cloud.accounts.service import AccountsService, HomesService, SignIns, Sweeps
 from ai_cloud.accounts.settings import AccountsSettings
 from ai_cloud.shared.app_api import AppApiSettings
 from ai_cloud.shared.catalog import Catalogs
 from ai_cloud.shared.jose import SigningKeys, TokenSettings
 from ai_cloud.shared.rates import RedisRateLimiter
+from ai_cloud.shared.sweeps import Sweep
 
 __all__ = [
     "MIGRATIONS",
@@ -45,6 +46,7 @@ __all__ = [
     "Principal",
     "Role",
     "Unauthenticated",
+    "sweeps",
 ]
 
 NONCE_RATE_PREFIX = "accounts:nonce-rate:"
@@ -118,3 +120,17 @@ class Accounts:
         ``None`` if the account is not in it, or the home does not exist: the other modules
         then answer as if it did not exist (SEC-6)."""
         return await self._homes.membership(account_id, home_id)
+
+
+def sweeps(settings: AccountsSettings, app_api: AppApiSettings, engine: AsyncEngine) -> list[Sweep]:
+    """What the worker sweeps of the accounts' data: the sessions left unused, the invitations
+    past their time, and the first answers that no retry gets any more."""
+    sweeping = Sweeps(PostgresStore(engine), settings, app_api)
+    every = settings.sweeps
+    return [
+        Sweep("accounts.idle_sessions", every.idle_sessions, sweeping.idle_sessions),
+        Sweep(
+            "accounts.expired_invitations", every.expired_invitations, sweeping.expired_invitations
+        ),
+        Sweep("accounts.first_answers", every.first_answers, sweeping.first_answers),
+    ]

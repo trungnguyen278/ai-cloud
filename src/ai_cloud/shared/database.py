@@ -14,10 +14,21 @@ from typing import Annotated, Any
 
 import asyncpg
 from pydantic import Field
-from sqlalchemy import ColumnElement, Connection, MetaData, Row, Select, event, tuple_
+from sqlalchemy import (
+    ColumnElement,
+    Connection,
+    MetaData,
+    Row,
+    Select,
+    Table,
+    delete,
+    event,
+    select,
+    tuple_,
+)
 from sqlalchemy.engine import URL, ExceptionContext, make_url
 from sqlalchemy.exc import ArgumentError
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 from ai_cloud.shared.config import ConfigError, Settings
 
@@ -144,3 +155,21 @@ def each_row(
             return
         last = rows[-1]._mapping
         after = [last[column] for column in key]
+
+
+async def delete_some(
+    connection: AsyncConnection, table: Table, *where: ColumnElement[bool], limit: int
+) -> int:
+    """Delete at most ``limit`` rows of ``table`` that match ``where``, of those that no other
+    transaction holds; how many it deleted. It holds them first, by their primary key, and skips
+    those it cannot hold at once (PostgreSQL's ``SKIP LOCKED``, for "multiple consumers
+    accessing a queue-like table"): it never waits for a row, and two that delete at once share
+    the rows. A row that a request holds, to use it or change it, stays for the next time."""
+    key = list(table.primary_key.columns)
+    held = await connection.execute(
+        select(*key).where(*where).limit(limit).with_for_update(skip_locked=True)
+    )
+    rows = [tuple(row) for row in held]
+    if rows:
+        await connection.execute(delete(table).where(tuple_(*key).in_(rows)))
+    return len(rows)

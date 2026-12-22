@@ -124,6 +124,11 @@ class Transaction(Protocol):
 
     async def end_idle_sessions(self, account_id: UUID, *, unused_since: datetime) -> None: ...
 
+    async def sweep_idle_sessions(self, *, unused_since: datetime, limit: int) -> int:
+        """Delete at most ``limit`` sessions of any account last used before ``unused_since``,
+        with their refresh tokens, of those that no other transaction holds; how many."""
+        ...
+
     async def sessions(
         self, account_id: UUID, *, used_since: datetime, after: UUID | None, limit: int
     ) -> list[Session]:
@@ -226,6 +231,11 @@ class Transaction(Protocol):
 
     async def forget_expired_invitations(self, home_id: UUID, now: datetime) -> None: ...
 
+    async def sweep_expired_invitations(self, *, now: datetime, limit: int) -> int:
+        """Delete at most ``limit`` invitations of any home that expired by ``now``, of those
+        that no other transaction holds; how many."""
+        ...
+
     # The first answers to requests with an Idempotency-Key.
 
     async def hold_idempotency_key(self, account_id: UUID, key: UUID) -> bool:
@@ -250,6 +260,11 @@ class Transaction(Protocol):
         """Keep ``body``, the answer to a request that made a home or a person, in place of
         an older answer under the same key. It holds their names, so it goes with
         ``member_id``."""
+        ...
+
+    async def sweep_first_answers(self, *, before: datetime, limit: int) -> int:
+        """Delete at most ``limit`` first answers kept before ``before``, of those that no
+        other transaction holds; how many."""
         ...
 
 

@@ -72,7 +72,8 @@ sessions = Table(
     Column("client_id", Text, nullable=False),
     Column("label", Text),
     Column("create_time", DateTime(timezone=True), nullable=False),
-    Column("last_use_time", DateTime(timezone=True), nullable=False),
+    # The worker's sweep ends those unused for long, by this index.
+    Column("last_use_time", DateTime(timezone=True), nullable=False, index=True),
 )
 
 refresh_tokens = Table(
@@ -144,7 +145,8 @@ invitations = Table(
         "invited_by", Uuid, ForeignKey(members.c.id, ondelete="CASCADE"), nullable=False, index=True
     ),
     Column("create_time", DateTime(timezone=True), nullable=False),
-    Column("expire_time", DateTime(timezone=True), nullable=False),
+    # The worker's sweep forgets those past their time, by this index.
+    Column("expire_time", DateTime(timezone=True), nullable=False, index=True),
     # The person it brought in; none while it is unused. It is kept until it expires, so
     # that a retry of joining ends in the same place, and goes if that person leaves.
     Column("used_by", Uuid, ForeignKey(members.c.id, ondelete="CASCADE"), index=True),
@@ -165,7 +167,8 @@ idempotency_keys = Table(
         "member_id", Uuid, ForeignKey(members.c.id, ondelete="CASCADE"), nullable=False, index=True
     ),
     Column("answer", JSON, nullable=False),
-    Column("create_time", DateTime(timezone=True), nullable=False),
+    # The worker's sweep forgets those older than idempotency_retention, by this index.
+    Column("create_time", DateTime(timezone=True), nullable=False, index=True),
 )
 
 # The events the accounts write, each in the transaction of its change, until the worker has
