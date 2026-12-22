@@ -147,5 +147,6 @@ async def test_what_postgresql_says_of_a_row_stays_out_of_its_error(
     assert "DETAIL" not in written
     original = raised.value.orig
     assert original is not None
+    assert getattr(original, "detail", "absent") is None  # SQLAlchemy's copy of it
     assert getattr(original, "sqlstate", None) == code
     assert getattr(original.__cause__, "constraint_name", None) == constraint

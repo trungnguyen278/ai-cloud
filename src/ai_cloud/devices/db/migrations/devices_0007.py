@@ -2,8 +2,10 @@
 """Each device's owner's choices of its updates, apart from what the device reports (the cloud link
 3.12, A device that lost its data; ai-platform's ADR-0023).
 
-The reports kept before are of sessions below 3.12, which name no default, so each choice that one
-holds is the owner's: it is kept as one. A device that reported none keeps none.
+The reports kept before are counted as naming no default, as a session's below 3.12 do: so is
+one that a hello of 3.12 named to a cloud of 3.11, which kept it whole, and one that a cloud of 3.12
+kept before it went back. Each choice that one holds is the owner's, as ADR-0023 accepts, and is
+kept as one. A device that reported none keeps none.
 
 Revision: devices_0007, after devices_0006
 """

@@ -112,14 +112,16 @@ def create_engine(url: str, settings: DatabaseSettings, application_name: str) -
 
 
 def _hide_detail(context: ExceptionContext) -> None:
-    """Keep the values that PostgreSQL itself quotes out of a failed statement's error, as
-    ``hide_parameters`` keeps SQLAlchemy's. The DETAIL of a constraint that fails holds the whole
-    row, or the key: asyncpg writes it into its error's text, which SQLAlchemy's errors are
-    raised from, so that a traceback shows it (asyncpg 0.32, SQLAlchemy 2.1.6). What the cloud
-    reads of an error, its SQLSTATE and its constraint's name, stays."""
+    """Keep the DETAIL that PostgreSQL adds out of a failed statement's errors, as
+    ``hide_parameters`` keeps the statement's values out. The DETAIL of a constraint that fails
+    holds the whole row, or the key. asyncpg's error keeps it and writes it into its text, which
+    a traceback shows; SQLAlchemy's error of its DBAPI, raised from it, keeps a copy, its
+    ``orig.detail``, which a reporter of errors could write (asyncpg 0.32, SQLAlchemy 2.1.6). Both
+    lose it; what the cloud reads of an error, its SQLSTATE and its constraint's name, stays."""
+    holders = (asyncpg.PostgresError, context.dialect.loaded_dbapi.Error)
     error: BaseException | None = context.original_exception
     while error is not None:
-        if isinstance(error, asyncpg.PostgresError):
+        if isinstance(error, holders):
             error.detail = None
         error = error.__cause__
 
