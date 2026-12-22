@@ -2,8 +2,9 @@
 """JOSE: the cloud's own signing keys, the keys that providers publish, and the keys that
 devices carry (docs/decisions/0008-data-and-tokens.md, decision 4).
 
-PyJWT signs and verifies every token; this module finds the key it needs. Errors say
-why a token failed, never what it holds, and never show a key.
+PyJWT signs and verifies every token; this module finds the key it needs, and reads the claims
+of a token that others made (``JWT``). Errors say why a token failed, never what it holds, and
+never show a key.
 """
 
 import asyncio
@@ -24,6 +25,7 @@ from jwt.algorithms import ECAlgorithm
 from pydantic import Field
 
 from ai_cloud.shared.config import ConfigError, Settings
+from ai_cloud.shared.protocols import Unreadable, read_json
 
 SIGNING_KEYS_ENV = "AI_CLOUD_SIGNING_KEYS"
 
@@ -50,6 +52,33 @@ class TokenSettings(Settings):
 
 class TokenError(Exception):
     """A token that does not verify. The message says why, in a few words."""
+
+
+class _Reader(jwt.PyJWT):
+    """PyJWT, but for its reading of a token's claims, which ``read_json`` reads as every body
+    that the cloud reads (ai-platform's ADR-0014). ``json`` turns the escape of a lone surrogate
+    into one, which no side holds and PostgreSQL cannot store, so that a provider's name or email
+    would reach an INSERT that fails, and a log that quotes it. It reads an integer of any size,
+    and one past a double's range fails where the code computes with it. ``read_json`` refuses
+    repeated claim names too, as RFC 7519 lets a parser (section 4).
+
+    PyJWT reads the claims in ``_decode_payload``, which "is intended to be overridden by
+    subclasses that need to decode the payload in a different way" (its docstring, PyJWT
+    2.15.1), after the signature is verified and before the claims are checked.
+    """
+
+    def _decode_payload(self, decoded: dict[str, Any]) -> dict[str, Any]:
+        try:
+            payload = read_json(decoded["payload"])
+        except Unreadable as why:
+            raise jwt.DecodeError(f"the claims are not JSON that the cloud reads: {why}") from None
+        if not isinstance(payload, dict):
+            raise jwt.DecodeError("the claims are not a JSON object")
+        return payload
+
+
+# Reads a token that others made: a provider's ID token, or a device's registration or assertion.
+JWT = _Reader()
 
 
 class SigningKeys:

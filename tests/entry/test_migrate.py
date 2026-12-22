@@ -242,11 +242,14 @@ def test_the_names_kept_before_their_rules_are_cleaned(
     """
     monkeypatch.setattr(database, "MIGRATION_BATCH", 2)
     ids = {name: uuid.uuid4() for name in ("linh", "minh", "an", "nameless", "mailless")}
-    homes = {name: uuid.uuid4() for name in ("kept", "broken", "blank", "german")}
-    people = {name: uuid.uuid4() for name in ("linh", "minh", "ba", "blank", "tagged")}
+    homes = {name: uuid.uuid4() for name in ("kept", "broken", "blank", "german", "renamed")}
+    people = {name: uuid.uuid4() for name in ("linh", "minh", "ba", "blank", "tagged", "guest")}
     sessions = {name: uuid.uuid4() for name in ("kept", "broken", "blank", "none")}
     devices = {name: uuid.uuid4() for name in ("kept", "broken", "blank", "none")}
-    keys = {name: uuid.uuid4() for name in ("home", "blank-home", "kept", "person", "blank")}
+    keys = {
+        name: uuid.uuid4()
+        for name in ("home", "blank-home", "renamed-home", "kept", "person", "blank", "guest")
+    }
     moment = datetime.now(UTC)
 
     def accounts(connection: Connection) -> None:
@@ -272,6 +275,7 @@ def test_the_names_kept_before_their_rules_are_cleaned(
             ("broken", "Nhà" + LS + "Minh", ["vi"]),
             ("blank", FILLER, ["vi", "en"]),
             ("german", ZWSP, ["de"]),
+            ("renamed", "Beach house", ["en"]),
         ]:
             _insert(
                 connection,
@@ -289,6 +293,7 @@ def test_the_names_kept_before_their_rules_are_cleaned(
             ("ba", "kept", None, VS16 + VS16 + "Bà", None),
             ("blank", "blank", None, BRAILLE, None),
             ("tagged", "broken", "nameless", "Bi" + TAG_X, "owner"),
+            ("guest", "renamed", None, "Anna", None),
         ]:
             _insert(
                 connection,
@@ -321,6 +326,9 @@ def test_the_names_kept_before_their_rules_are_cleaned(
         for name, person, answer in [
             ("home", "tagged", {"id": str(homes["broken"]), "name": "Nhà" + LS + "Minh"}),
             ("blank-home", "blank", {"id": str(homes["blank"]), "name": FILLER}),
+            # Each renamed since, in a home whose languages are not those of the account.
+            ("renamed-home", "guest", {"id": str(homes["renamed"]), "name": ZWSP}),
+            ("guest", "guest", {"id": str(people["guest"]), "display_name": BRAILLE}),
             ("kept", "linh", {"id": str(homes["kept"]), "name": "Nhà Linh"}),
             ("person", "ba", {"id": str(people["ba"]), "display_name": VS16 + "Bà"}),
             ("blank", "blank", {"id": str(people["blank"]), "display_name": BRAILLE}),
@@ -391,6 +399,7 @@ def test_the_names_kept_before_their_rules_are_cleaned(
         # The word for a home, in the first of its languages that the catalogs have.
         homes["blank"]: ("Nhà", 2),
         homes["german"]: ("Home", 2),
+        homes["renamed"]: ("Beach house", 1),
     }
     assert rows("SELECT id, display_name, version FROM accounts.members") == {
         people["linh"]: ("Linh", 1),
@@ -399,6 +408,7 @@ def test_the_names_kept_before_their_rules_are_cleaned(
         people["ba"]: ("Bà", 2),
         people["blank"]: ("Người", 2),
         people["tagged"]: ("Bi", 2),
+        people["guest"]: ("Anna", 1),
     }
     assert rows("SELECT id, label FROM accounts.sessions") == {
         sessions["kept"]: ("Pixel 8",),
@@ -411,6 +421,9 @@ def test_the_names_kept_before_their_rules_are_cleaned(
         keys["home"]: {"id": str(homes["broken"]), "name": "Nhà Minh"},
         # One that shows nothing is the word for its kind, in its home's languages.
         keys["blank-home"]: {"id": str(homes["blank"]), "name": "Nhà"},
+        # Not the name that it has now, which the app API 1.14 gave, nor in its account's.
+        keys["renamed-home"]: {"id": str(homes["renamed"]), "name": "Home"},
+        keys["guest"]: {"id": str(people["guest"]), "display_name": "Person"},
         keys["kept"]: {"id": str(homes["kept"]), "name": "Nhà Linh"},
         keys["person"]: {"id": str(people["ba"]), "display_name": "Bà"},
         keys["blank"]: {"id": str(people["blank"]), "display_name": "Người"},

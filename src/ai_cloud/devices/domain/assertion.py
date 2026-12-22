@@ -18,7 +18,7 @@ import jwt
 
 from ai_cloud.devices.domain.errors import AssertionInvalid, AssertionMalformed
 from ai_cloud.devices.domain.model import identifier
-from ai_cloud.shared.jose import ALGORITHM, failure, p256_public_key
+from ai_cloud.shared.jose import ALGORITHM, JWT, failure, p256_public_key
 
 # Fixed by the cloud link (platform/protocols/cloud/README.md, Tokens from the server).
 TOKEN_PATH = "/device/token"
@@ -66,7 +66,7 @@ def verify(
     to check."""
     key, _ = p256_public_key(jwk)
     try:
-        claims = jwt.decode(
+        claims = JWT.decode(
             assertion,
             key,
             algorithms=[ALGORITHM],
@@ -90,8 +90,8 @@ def verify(
 
 
 def _instant(value: Any) -> float | None:
-    """A NumericDate (RFC 7519, 2): a JSON number. PyJWT also takes the text of one, or
-    ``true``."""
+    """A NumericDate (RFC 7519, 2): a JSON number, which a double holds, as ``JWT`` reads the
+    claims. PyJWT also takes the text of one, or ``true``."""
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
     return float(value)

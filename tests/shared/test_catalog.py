@@ -27,7 +27,7 @@ CATALOGS = {
         "home.devices": ".input {$count :integer}\n.match $count\none {{{$count} device}}\n"
         "* {{{$count} devices}}",
         "home.until": "Until {$time :datetime dateFields=month-day dateLength=long"
-        " timePrecision=minute timeZone=UTC}",
+        " timePrecision=minute}",
         "home.empty": "No device yet.",
     },
     "vi": {"home.title": "Nhà của {$name}", "home.devices": "{$count :integer} thiết bị"},

@@ -154,6 +154,9 @@ MALFORMED = ("not a JWT", "names no key")
         (lambda now, cloud: {"claims": {"iat": now, "exp": now + 301}}, "it lives longer"),
         (lambda now, cloud: {"claims": {"iat": str(now)}}, "its times are not numbers"),
         (lambda now, cloud: {"claims": {"iat": True}}, "its times are not numbers"),
+        # Past a double, which PyJWT reads and compares, and float() cannot hold.
+        (lambda now, cloud: {"claims": {"exp": 10**400}}, "malformed"),
+        (lambda now, cloud: {"claims": {"iat": -(10**400)}}, "malformed"),
         (lambda now, cloud: {"without": ("iss",)}, "no iss claim"),
         (lambda now, cloud: {"without": ("sub",)}, "no sub claim"),
         (lambda now, cloud: {"without": ("aud",)}, "no aud claim"),
@@ -186,6 +189,8 @@ MALFORMED = ("not a JWT", "names no key")
         "too long",
         "iat text",
         "iat true",
+        "exp past a double",
+        "iat past a double",
         "no iss",
         "no sub",
         "no aud",

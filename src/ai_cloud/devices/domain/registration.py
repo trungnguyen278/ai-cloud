@@ -12,7 +12,7 @@ import jwt
 
 from ai_cloud.devices.domain.errors import RegistrationInvalid
 from ai_cloud.devices.domain.model import DeviceKey, Registration, identifier
-from ai_cloud.shared.jose import ALGORITHM, failure, p256_public_key, thumbprint
+from ai_cloud.shared.jose import ALGORITHM, JWT, failure, p256_public_key, thumbprint
 
 # Fixed by set-up (platform/protocols/setup/README.md, The registration, and Limits).
 REGISTRATION_TYPE = "device-registration+jwt"
@@ -26,7 +26,7 @@ def challenge_of(registration: str) -> str | None:
     """The challenge a registration names, its nonce, before anything is verified; ``None``
     if it names none that the cloud could have issued."""
     try:
-        claims = jwt.decode(registration, options={"verify_signature": False})
+        claims = JWT.decode(registration, options={"verify_signature": False})
     except jwt.PyJWTError:
         return None
     nonce = claims.get("nonce")
@@ -49,7 +49,7 @@ def verify(registration: str, *, audience: str) -> Registration:
     except ValueError as error:
         raise RegistrationInvalid(f"its key: {error}") from None
     try:
-        claims = jwt.decode(
+        claims = JWT.decode(
             registration,
             key,
             algorithms=[ALGORITHM],
