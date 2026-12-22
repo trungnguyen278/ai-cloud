@@ -105,6 +105,17 @@ retry_delay_max = 21_600
 # for about 20 days before its dead set; the retention bounds ours.
 max_deliveries = 20
 
+[sweeps]
+# The worker's sweeps, which remove what is past its time, each module's from its own tables
+# (docs/decisions/0016-sweeps.md). Each runs as the worker starts, then again once its
+# interval, in its module's table, has passed since its run before ended.
+#
+# Rows a sweep removes in one transaction, again and again until it finds fewer: as many as
+# the events' batch_size. Solid Queue clears its finished jobs 500 at a time.
+batch_size = 1000
+# Seconds a sweep waits after PostgreSQL failed it, before it runs again.
+reconnect_delay = 5
+
 [app_api]
 # What the modules that serve ai-platform's app API share (platform/protocols/app/README.md,
 # whose Settings these are). Its address, which the app calls, is each environment's own: the
@@ -204,6 +215,19 @@ issuer = "ai-cloud-development"
 client_id = "ai-app"
 # Seconds its ID tokens are valid.
 id_token_lifetime = 600
+
+[accounts.sweeps]
+# Seconds between two of each of the worker's sweeps of the accounts: an hour, as the events'
+# sweep_interval, and as often as Solid Queue clears its finished jobs.
+#
+# The sessions left unused for refresh_idle, which a sign-in ends too, but only its own
+# account's.
+idle_sessions = 3600
+# The invitations past their time, used or not, which a new invitation forgets too, but only
+# its own home's.
+expired_invitations = 3600
+# The first answers older than [app_api] idempotency_retention.
+first_answers = 3600
 
 [devices]
 # A home's devices, and set-up's registration into one (ai-platform's app API:
@@ -310,6 +334,15 @@ replay = 1000
 # hand it over, as EMQX waits 5 s for its own channel to (T_TAKEOVER): within the device's
 # hello_timeout, 5 s, with room for its token's check, the registry and Redis.
 takeover_timeout = 2
+
+[devices.sweeps]
+# Seconds between two of each of the worker's sweeps of the devices: an hour, as the
+# accounts'.
+#
+# The challenges past their time, unused.
+expired_challenges = 3600
+# The first answers older than [app_api] idempotency_retention.
+first_answers = 3600
 
 [updates]
 # The update channels' files, which the cloud reads to tell each device of the release that

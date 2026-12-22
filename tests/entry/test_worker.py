@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
-"""The worker process: it relays the modules' events and runs their consumers, until it is
-told to stop."""
+"""The worker process: it relays the modules' events, and runs their consumers and their sweeps,
+until it is told to stop."""
 
 import asyncio
 import signal
@@ -16,6 +16,7 @@ from ai_cloud.entry.worker import STOP_SIGNALS, WorkerSecrets, serve
 from ai_cloud.shared.config import ConfigError
 from ai_cloud.shared.database import create_engine
 from ai_cloud.shared.events import Consumer, Event
+from ai_cloud.shared.sweeps import Sweep
 
 # Connections open as they are first used: the tests that name these reach neither.
 DATABASE = "postgresql://cloud:hunter2@127.0.0.1:1/cloud"
@@ -51,9 +52,14 @@ async def test_the_worker_relays_and_consumes_until_it_is_stopped(
 ) -> None:
     settings = make_settings(events=EVENTS)
     seen: list[Event] = []
+    limits: list[int] = []
 
     async def handle(event: Event) -> None:
         seen.append(event)
+
+    async def removing(limit: int) -> int:
+        limits.append(limit)
+        return 0
 
     consumer = Consumer("tests.home_deletions", {HomeDeleted.TYPE: handle})
     stop = asyncio.Event()
@@ -63,6 +69,7 @@ async def test_the_worker_relays_and_consumes_until_it_is_stopped(
             WorkerSecrets(database, redis_url),
             stop,
             consumers=lambda _settings, _engine, _redis: [consumer],
+            sweeps=lambda _settings, _engine: [Sweep("tests.rows", 3600, removing)],
         )
     )
     home_id = uuid.uuid7()
@@ -74,12 +81,35 @@ async def test_the_worker_relays_and_consumes_until_it_is_stopped(
         await engine.dispose()
 
     async def handled() -> bool:
-        return len(seen) == 1
+        return len(seen) == 1 and len(limits) == 1
 
     await until(handled)
     stop.set()
     await asyncio.wait_for(running, 5)
     assert HomeDeleted.from_data(seen[0].data) == HomeDeleted(home_id)
+    # The sweep ran as the worker started, with the worker's batch_size.
+    assert limits == [settings.sweeps.batch_size]
+
+
+@pytest.mark.anyio
+async def test_the_worker_runs_every_module_s_sweeps(make_settings: Any) -> None:
+    settings = make_settings(
+        accounts={"sweeps": {"idle_sessions": 1, "expired_invitations": 2, "first_answers": 3}},
+        devices={"sweeps": {"expired_challenges": 4, "first_answers": 5}},
+    )
+    engine = create_engine(DATABASE, settings.database, "ai-cloud tests")
+    try:
+        sweeps = worker.module_sweeps(settings, engine)
+    finally:
+        await engine.dispose()
+    # Each with its own interval.
+    assert [(sweep.name, sweep.interval) for sweep in sweeps] == [
+        ("accounts.idle_sessions", 1),
+        ("accounts.expired_invitations", 2),
+        ("accounts.first_answers", 3),
+        ("devices.expired_challenges", 4),
+        ("devices.first_answers", 5),
+    ]
 
 
 @pytest.mark.parametrize("signum", STOP_SIGNALS, ids=lambda each: signal.Signals(each).name)

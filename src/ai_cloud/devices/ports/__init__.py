@@ -68,6 +68,11 @@ class Transaction(Protocol):
         """Forget the challenge whose hash this is, whatever it was issued for."""
         ...
 
+    async def sweep_expired_challenges(self, *, now: datetime, limit: int) -> int:
+        """Delete at most ``limit`` challenges that expired by ``now``, of those that no other
+        transaction holds; how many."""
+        ...
+
     # Devices.
 
     async def device(self, device_id: UUID) -> Device | None:
@@ -174,6 +179,11 @@ class Transaction(Protocol):
     ) -> None:
         """Keep ``answer``, in place of an older answer under the same key. It goes with the
         home, and with ``device_id``, the device it shows, if it shows one."""
+        ...
+
+    async def sweep_first_answers(self, *, before: datetime, limit: int) -> int:
+        """Delete at most ``limit`` first answers kept before ``before``, of those that no
+        other transaction holds; how many."""
         ...
 
 

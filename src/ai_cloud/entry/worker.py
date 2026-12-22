@@ -3,11 +3,13 @@
 
 It relays every module's events from its outbox to its stream, and hands them to each
 module's consumers (docs/decisions/0009-domain-events.md). Several workers may run at once:
-each event reaches its stream once, and each consumer once at least.
+each event reaches its stream once, and each consumer once at least. It runs every module's
+sweeps, which remove what is past its time (docs/decisions/0016-sweeps.md): each worker runs
+each of them, and they share the rows.
 
 It stops on SIGINT or SIGTERM, and on Ctrl+Break on Windows, which has no SIGTERM to send:
-the relay finishes its round, and each consumer the event it handles, within its
-``handler_timeout``.
+the relay finishes its round, each consumer the event it handles, within its
+``handler_timeout``, and each sweep its batch.
 """
 
 import asyncio
@@ -22,7 +24,9 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from ai_cloud.accounts.api import OUTBOX as ACCOUNTS
+from ai_cloud.accounts.api import sweeps as accounts_sweeps
 from ai_cloud.devices.api import consumers as devices_consumers
+from ai_cloud.devices.api import sweeps as devices_sweeps
 from ai_cloud.entry.settings import CloudSettings
 from ai_cloud.shared.database import DATABASE_URL_ENV, create_engine, database_url
 from ai_cloud.shared.events import Consumer, Outbox
@@ -31,6 +35,7 @@ from ai_cloud.shared.events.relay import Relay
 from ai_cloud.shared.events.streams import RedisEventQueue
 from ai_cloud.shared.redis import REDIS_URL_ENV, create_redis, redis_url
 from ai_cloud.shared.secrets import read_secret
+from ai_cloud.shared.sweeps import Sweep, Sweeper
 
 APPLICATION_NAME = "ai-cloud worker"  # how its connections appear in PostgreSQL
 
@@ -38,11 +43,20 @@ APPLICATION_NAME = "ai-cloud worker"  # how its connections appear in PostgreSQL
 OUTBOXES: tuple[Outbox, ...] = (ACCOUNTS,)
 
 type Consumers = Callable[[CloudSettings, AsyncEngine, Redis], Sequence[Consumer]]
+type Sweeps = Callable[[CloudSettings, AsyncEngine], Sequence[Sweep]]
 
 
 def module_consumers(settings: CloudSettings, engine: AsyncEngine, redis: Redis) -> list[Consumer]:
     """Every module's consumers, with its settings, on the worker's database and Redis."""
     return [*devices_consumers(settings.devices, engine, redis)]
+
+
+def module_sweeps(settings: CloudSettings, engine: AsyncEngine) -> list[Sweep]:
+    """Every module's sweeps, with its settings, on the worker's database."""
+    return [
+        *accounts_sweeps(settings.accounts, settings.app_api, engine),
+        *devices_sweeps(settings.devices, settings.app_api, engine),
+    ]
 
 
 # What tells the process to stop. Windows sends no SIGTERM, but Ctrl+Break.
@@ -75,9 +89,10 @@ async def serve(
     *,
     outboxes: Sequence[Outbox] = OUTBOXES,
     consumers: Consumers = module_consumers,
+    sweeps: Sweeps = module_sweeps,
 ) -> None:
-    """Relay the outboxes' events, and run the consumers that ``consumers`` makes, until
-    ``stop`` is set."""
+    """Relay the outboxes' events, and run the consumers that ``consumers`` makes and the
+    sweeps that ``sweeps`` makes, until ``stop`` is set."""
     engine = create_engine(secrets.database_url, settings.database, APPLICATION_NAME)
     redis = create_redis(secrets.redis_url, settings.redis)
     queue = RedisEventQueue(redis)
@@ -86,6 +101,8 @@ async def serve(
             tasks.create_task(Relay(engine, queue, outboxes, settings.events).run(stop))
             for consumer in consumers(settings, engine, redis):
                 tasks.create_task(Subscription(consumer, queue, settings.events).run(stop))
+            for sweep in sweeps(settings, engine):
+                tasks.create_task(Sweeper(sweep, settings.sweeps).run(stop))
     finally:
         await redis.aclose()
         await engine.dispose()

@@ -92,7 +92,8 @@ challenges = Table(
     Column("home_id", Uuid, nullable=False, index=True),
     Column("account_id", Uuid, nullable=False, index=True),
     Column("create_time", DateTime(timezone=True), nullable=False),
-    Column("expire_time", DateTime(timezone=True), nullable=False),
+    # The worker's sweep forgets those past their time, by this index.
+    Column("expire_time", DateTime(timezone=True), nullable=False, index=True),
 )
 
 # The first answers to registrations, by the account and the Idempotency-Key that sent them.
@@ -111,7 +112,8 @@ idempotency_keys = Table(
     Column("device_id", Uuid, ForeignKey(devices.c.id, ondelete="CASCADE"), index=True),
     Column("status", SmallInteger, nullable=False),
     Column("answer", JSON, nullable=False),
-    Column("create_time", DateTime(timezone=True), nullable=False),
+    # The worker's sweep forgets those older than idempotency_retention, by this index.
+    Column("create_time", DateTime(timezone=True), nullable=False, index=True),
 )
 
 MIGRATIONS = Migrations(

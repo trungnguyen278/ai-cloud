@@ -19,6 +19,7 @@ from ai_cloud.shared.events import EventsSettings
 from ai_cloud.shared.jose import TokenSettings
 from ai_cloud.shared.logs import LoggingSettings
 from ai_cloud.shared.redis import RedisSettings
+from ai_cloud.shared.sweeps import SweepsSettings
 from ai_cloud.updates.api import UpdatesSettings
 
 
@@ -50,6 +51,7 @@ class CloudSettings(Settings):
     redis: RedisSettings
     tokens: TokenSettings
     events: EventsSettings
+    sweeps: SweepsSettings
     app_api: AppApiSettings
     accounts: AccountsSettings
     devices: DevicesSettings
