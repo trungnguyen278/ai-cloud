@@ -9,15 +9,15 @@
 # The address the api process listens on: this machine only, unless an environment
 # needs more.
 host = "127.0.0.1"
-# Its port, behind the reverse proxy.
+# Its port, behind the proxy in front of it: cloudflared, in production (deploy/).
 port = 8000
 # Whether it logs each request: each WebSocket handshake too, and each request that it
-# cannot parse or upgrade, which anyone can send (docs/decisions/0012). The reverse proxy
-# logs them already.
+# cannot parse or upgrade, which anyone can send (docs/decisions/0012). The proxy in front
+# of it sees them already.
 access_log = false
-# The proxies whose X-Forwarded-For names the client: the reverse proxy in front of the
-# api, by address or network. Rate limits count by the address it gives, so it must be
-# listed, or every request would count as the proxy's own.
+# The proxies whose X-Forwarded-For names the client: the proxy in front of the api, by
+# address or network, each checked when the process starts. Rate limits count by the address
+# it gives, so it must be listed, or every request would count as the proxy's own.
 forwarded_allow_ips = ["127.0.0.1", "::1"]
 # Seconds a WebSocket connection may take to close: first for the device's close frame, then
 # for what it has not read, before the api cuts it (docs/decisions/0012). uvicorn would wait
@@ -30,6 +30,10 @@ ws_close_timeout = 2
 # Compose waits for a container to stop before it kills it (stop_grace_period), and a
 # connection that the stop closes is cut within ws_close_timeout.
 shutdown_timeout = 3
+# Seconds `ai-cloud health`, the container's check, waits for the process's answer: less
+# than the check's own timeout (deploy/compose.production.yaml), so that its error says what
+# failed.
+health_timeout = 5
 
 [logging]
 # The least severe records kept: DEBUG, INFO, WARNING or ERROR.

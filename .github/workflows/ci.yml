@@ -36,3 +36,47 @@ jobs:
           uv run --locked lint-imports
       - name: Test
         run: uv run --locked pytest
+
+  deployment:
+    name: Deployment
+    runs-on: ubuntu-latest
+    # A hung step fails here, not at GitHub's 6-hour default. Its first passing run, on
+    # 2026-12-23, took 1.0 min; 10 min is twice that, rounded up to ten. A change that makes
+    # the job slower measures it again.
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: deploy
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true  # ai-platform, at platform/: the protocols, which the image holds
+      - name: Build the image
+        run: docker compose -f compose.production.yaml build
+      # deploy/README.md's steps, with secrets made for this run, and without the tunnel.
+      - name: Set it up as deploy/README.md says, with secrets of this run's own
+        run: |
+          cp local.toml.example local.toml
+          sed -e "s/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=/" \
+              -e "s/^AI_CLOUD_POSTGRES_PASSWORD=$/&$(openssl rand -hex 32)/" \
+              -e "s/^AI_CLOUD_REDIS_PASSWORD=$/&$(openssl rand -hex 32)/" \
+              -e "/^AI_CLOUD_SIGNING_KEYS=$/d" \
+              -e "s/^TUNNEL_TOKEN=$/&unused/" .env.example > .env
+          printf "AI_CLOUD_SIGNING_KEYS='%s'\n" "$(docker run --rm ai-cloud signing-key)" >> .env
+      - name: Start it, every service healthy
+        run: docker compose -f compose.production.yaml up --wait --wait-timeout 300
+      - name: The api's check
+        run: docker compose -f compose.production.yaml exec -T api ai-cloud health
+      - name: Upgrade it as deploy/README.md says
+        run: |
+          docker compose -f compose.production.yaml stop api worker
+          docker compose -f compose.production.yaml up --wait --wait-timeout 300
+      - name: What ran
+        if: always()
+        run: docker compose -f compose.production.yaml ps --all
+      - name: Its logs
+        if: failure()
+        run: docker compose -f compose.production.yaml logs --no-color
+      - name: Remove it
+        if: always()
+        run: docker compose -f compose.production.yaml down --volumes

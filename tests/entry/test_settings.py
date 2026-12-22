@@ -2,6 +2,7 @@
 import re
 import shutil
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -60,3 +61,27 @@ def test_production_needs_its_own_names(config_dir: Path, name: str) -> None:
     del table[key]
     with pytest.raises(ConfigError, match=re.escape(name)):
         CloudSettings.from_config(config)
+
+
+@pytest.mark.parametrize("proxy", ["127.0.0.1", "::1", "172.16.0.0/12", "fd00::/8"])
+def test_a_proxy_is_an_address_or_a_network(make_settings: Any, proxy: str) -> None:
+    assert make_settings(api={"forwarded_allow_ips": [proxy]}).api.forwarded_allow_ips == [proxy]
+
+
+# What uvicorn would keep as a name that no peer has: a network with host bits, a name, its
+# "*" among others, nothing, and a prefix too long.
+@pytest.mark.parametrize("proxy", ["172.16.0.1/12", "cloudflared", "*", "", "10.0.0.0/33"])
+def test_a_proxy_that_uvicorn_could_not_match_is_refused(make_settings: Any, proxy: str) -> None:
+    with pytest.raises(ConfigError) as error:
+        make_settings(api={"forwarded_allow_ips": ["::1", proxy]})
+    assert str(error.value) == (
+        "api.forwarded_allow_ips.1: Value error, must be an IP address, or a network without "
+        "host bits"
+    )
+
+
+@pytest.mark.parametrize("seconds", [0, -1])
+def test_the_health_check_waits_for_some_time(make_settings: Any, seconds: float) -> None:
+    with pytest.raises(ConfigError) as error:
+        make_settings(api={"health_timeout": seconds})
+    assert str(error.value) == "api.health_timeout: Input should be greater than 0"

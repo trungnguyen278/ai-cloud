@@ -13,6 +13,7 @@ from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocket
 
+from ai_cloud.entry.settings import CloudSettings
 from ai_cloud.shared.hostnames import hostname
 from ai_cloud.shared.problems import Problem
 
@@ -42,6 +43,15 @@ def kind_of(path: str) -> Kind | None:
         if path.startswith(prefix):
             return kind
     return Kind.PAGES
+
+
+def addresses(settings: CloudSettings) -> list[tuple[Kind, str]]:
+    """The cloud's addresses, as its configuration names them, each with the kind it serves."""
+    return [
+        (Kind.PAGES, settings.accounts.join.address),
+        (Kind.APP, settings.app_api.address),
+        (Kind.DEVICES, settings.devices.server),
+    ]
 
 
 def names(addresses: Iterable[tuple[Kind, str]]) -> dict[str, frozenset[Kind]]:

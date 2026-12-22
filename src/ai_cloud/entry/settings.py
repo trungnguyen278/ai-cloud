@@ -6,9 +6,10 @@ anywhere stops every role at once rather than one of them later. Each module add
 table here as it comes.
 """
 
+import ipaddress
 from typing import Annotated, Self
 
-from pydantic import Field, model_validator
+from pydantic import AfterValidator, Field, model_validator
 
 from ai_cloud.accounts.api import AccountsSettings
 from ai_cloud.devices.api import DevicesSettings
@@ -23,6 +24,17 @@ from ai_cloud.shared.sweeps import SweepsSettings
 from ai_cloud.updates.api import UpdatesSettings
 
 
+def _address_or_network(value: str) -> str:
+    # As uvicorn reads each one (uvicorn/middleware/proxy_headers.py, _TrustedHosts), which
+    # keeps any other as a literal that no peer's address matches: the proxy would go
+    # untrusted without a word. A network takes an address as well, as a network of one.
+    try:
+        ipaddress.ip_network(value)
+    except ValueError:
+        raise ValueError("must be an IP address, or a network without host bits") from None
+    return value
+
+
 class ApiSettings(Settings):
     # The address the process listens on.
     host: str
@@ -32,9 +44,9 @@ class ApiSettings(Settings):
     # cannot parse or upgrade.
     access_log: bool
     # The addresses or networks of the proxies whose X-Forwarded-For names the client
-    # (uvicorn's forwarded_allow_ips): the reverse proxy in front of the api. Rate limits
-    # count by the address they give.
-    forwarded_allow_ips: list[str]
+    # (uvicorn's forwarded_allow_ips): the proxy in front of the api. Rate limits count by
+    # the address they give.
+    forwarded_allow_ips: list[Annotated[str, AfterValidator(_address_or_network)]]
     # Seconds a WebSocket connection may take to close, for its peer's close frame, then for
     # what it has not read, before the process cuts it (SEC-15).
     ws_close_timeout: Annotated[float, Field(gt=0)]
@@ -42,6 +54,8 @@ class ApiSettings(Settings):
     # its devices were asked to connect again, before it cancels what is left (uvicorn's
     # timeout_graceful_shutdown, whole seconds).
     shutdown_timeout: Annotated[int, Field(ge=1)]
+    # Seconds ``ai-cloud health`` waits for the process's answer, for its container's check.
+    health_timeout: Annotated[float, Field(gt=0)]
 
 
 class CloudSettings(Settings):

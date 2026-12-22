@@ -112,15 +112,14 @@ def test_the_environment_comes_from_the_command_line_or_a_variable(
     assert main(["api", "--environment", "development", "--config-dir", str(config_dir)]) == 0
     monkeypatch.setenv(ENVIRONMENT_ENV, "production")
     assert main(["api", "--config-dir", str(config_dir)]) == 0
-    same = {
-        "port": 8123,
-        "forwarded_allow_ips": ["127.0.0.1", "::1"],
-        "ws_close_timeout": 2,
-        "shutdown_timeout": 3,
-    }
+    same = {"port": 8123, "ws_close_timeout": 2, "shutdown_timeout": 3, "health_timeout": 5}
+    # Production's proxy is cloudflared, at an address of Docker's pools (deploy/).
+    proxy = ["172.16.0.0/12", "192.168.0.0/16"]
     assert served == [
-        ApiSettings(host="127.0.0.1", access_log=True, **same),
-        ApiSettings(host="0.0.0.0", access_log=False, **same),
+        ApiSettings(
+            host="127.0.0.1", access_log=True, forwarded_allow_ips=["127.0.0.1", "::1"], **same
+        ),
+        ApiSettings(host="0.0.0.0", access_log=False, forwarded_allow_ips=proxy, **same),
     ]
 
 
@@ -243,6 +242,15 @@ def test_a_bad_configuration_stops_before_serving(
     assert served == []
 
 
+def test_health_fails_with_1_whatever_fails_it(
+    capsys: pytest.CaptureFixture[str], config_dir: Path
+) -> None:
+    # Docker reserves 2: a container's check exits with 0 or 1 only.
+    (config_dir / "local.toml").write_text("[api]\nport = 0\n", encoding="utf-8")
+    assert main(["health", "--environment", "development", "--config-dir", str(config_dir)]) == 1
+    assert capsys.readouterr().err.startswith("error: api.port: ")
+
+
 def test_version(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as caught:
         main(["--version"])
@@ -256,12 +264,15 @@ def free_port() -> int:
         return probe.getsockname()[1]
 
 
-def test_the_api_process_serves_and_logs(config_dir: Path, secrets: dict[str, str]) -> None:
+def test_the_api_process_serves_and_logs(
+    capsys: pytest.CaptureFixture[str], config_dir: Path, secrets: dict[str, str]
+) -> None:
     port = free_port()
     (config_dir / "local.toml").write_text(
         f'[api]\nport = {port}\n[logging]\nformat = "json"\n', encoding="utf-8"
     )
     command = [sys.executable, "-m", "ai_cloud", "api", "--environment", "development"]
+    health = ["health", "--environment", "development"]
     process = subprocess.Popen(
         [*command, "--config-dir", str(config_dir)],
         env={**os.environ, **secrets},
@@ -280,16 +291,22 @@ def test_the_api_process_serves_and_logs(config_dir: Path, secrets: dict[str, st
                 assert time.monotonic() < deadline, "the process never answered"
                 time.sleep(0.05)
         assert response.json() == {"status": "ok"}
+        # Its container's check, which needs none of its secrets.
+        assert main([*health, "--config-dir", str(config_dir)]) == 0
     finally:
         process.terminate()
         _, errors = process.communicate(timeout=STARTUP)
+    assert main([*health, "--config-dir", str(config_dir)]) == 1
+    assert capsys.readouterr().err.startswith("error: the api does not answer: ")
     # Every record is in the configured form, uvicorn's own included.
     entries = [json.loads(line) for line in errors.splitlines()]
     assert entries[0]["message"] == "starting the api process"
     assert entries[0]["environment"] == "development"
     assert entries[0]["version"] == software_version()
-    [access] = [entry for entry in entries if entry["logger"] == "uvicorn.access"]
-    assert '"GET /health HTTP/1.1" 200' in access["message"]
+    # The test's request, then the check's.
+    accesses = [entry["message"] for entry in entries if entry["logger"] == "uvicorn.access"]
+    assert len(accesses) == 2
+    assert all('"GET /health HTTP/1.1" 200' in access for access in accesses)
     assert not [entry for entry in entries if "color_message" in entry]
 
 

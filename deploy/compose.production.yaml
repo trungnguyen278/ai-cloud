@@ -1,0 +1,229 @@
+# SPDX-License-Identifier: MIT
+# The cloud in production, on the owner's machine (docs/decisions/0004-hosting.md), reached
+# only through its Cloudflare Tunnel: no service publishes a port, and cloudflared reaches the
+# api over Compose's network. deploy/README.md says how to set it up, start it and upgrade it.
+#
+#   docker compose -f deploy/compose.production.yaml up -d --build --wait
+#
+# Its secrets come from deploy/.env, which git ignores, as deploy/.env.example lists them; its
+# configuration from config/, then deploy/local.toml, which git ignores too.
+name: ai-cloud
+
+# Logs rotated, as Docker's default driver does not: 100 MB a container, compressed
+# ("Configure logging drivers" and "Local file logging driver", docs.docker.com, 2026-12-23).
+x-logging: &logging
+  driver: local
+
+# What the cloud's own processes share: one image, which each runs with its role as command.
+x-cloud: &cloud
+  image: ai-cloud
+  build:
+    context: ..
+  configs:
+    - source: local_toml
+      target: /app/config/local.toml
+  # They run as a user of the image's own, which changes none of its files, and gain no
+  # privilege (OWASP's Docker Security Cheat Sheet, rules 2, 3 and 4). Not `read_only` (rule
+  # 8): Compose copies a secret drawn from a variable into the container, and refuses to in a
+  # read-only one, where `file` is the sole source it takes (compose's pkg/compose/secrets.go).
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  logging: *logging
+
+x-cloud-environment: &cloud-environment
+  AI_CLOUD_ENVIRONMENT: production
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    # Errors logged without their DETAIL, which names a row's values, as the cloud's own logs
+    # leave it out (shared/database.py; PostgreSQL 18, "Error Reporting and Logging").
+    command: ["postgres", "-c", "log_error_verbosity=terse"]
+    environment:
+      POSTGRES_USER: ai_cloud
+      POSTGRES_DB: ai_cloud
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
+    volumes:
+      # From PostgreSQL 18, the image keeps its data under /var/lib/postgresql/18.
+      - postgres:/var/lib/postgresql
+    networks:
+      - data
+    healthcheck:
+      # Over TCP: while the image creates the database, its server listens on its socket only.
+      test: ["CMD", "pg_isready", "--host", "127.0.0.1", "--username", "ai_cloud", "--dbname", "ai_cloud"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+      start_interval: 1s
+    # pg_ctl's own wait for a stop, where Docker's is 10 s: the image asks for one longer.
+    stop_grace_period: 60s
+    restart: unless-stopped
+    logging: *logging
+
+  redis:
+    image: redis:8-alpine
+    # The image's own user, as its entrypoint would switch to for redis-server itself.
+    user: redis
+    # Nothing saved to disk: Redis holds only what the cloud can lose (ADR-0008, ADR-0009).
+    # Its password from its secret, as redis-server reads none from a file.
+    command:
+      - sh
+      - -c
+      - >-
+        password="$$(cat /run/secrets/redis_password)";
+        [ -n "$$password" ] || { echo "error: AI_CLOUD_REDIS_PASSWORD is empty" >&2; exit 1; };
+        exec redis-server --requirepass "$$password" --save "" --appendonly no
+    secrets:
+      - redis_password
+    networks:
+      - data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(cat /run/secrets/redis_password)\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+      start_interval: 1s
+    restart: unless-stopped
+    logging: *logging
+
+  # Each module's tables at their newest migration, before the api and the worker start; it
+  # runs and exits. An upgrade stops them first (deploy/README.md).
+  migrate:
+    <<: *cloud
+    command: ["migrate"]
+    environment:
+      <<: *cloud-environment
+      AI_CLOUD_DATABASE_URL_FILE: /run/secrets/database_url
+    secrets:
+      - database_url
+    networks:
+      - data
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    <<: *cloud
+    command: ["api"]
+    environment:
+      <<: *cloud-environment
+      AI_CLOUD_DATABASE_URL_FILE: /run/secrets/database_url
+      AI_CLOUD_REDIS_URL_FILE: /run/secrets/redis_url
+      AI_CLOUD_SIGNING_KEYS_FILE: /run/secrets/signing_keys
+    secrets:
+      - database_url
+      - redis_url
+      - signing_keys
+    # data for the stores; edge for cloudflared, and for what the api fetches: Google's keys,
+    # the update channels' files.
+    networks:
+      - data
+      - edge
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      # /health, as one of the names the api serves: it answers 400 to any other.
+      test: ["CMD", "ai-cloud", "health"]
+      interval: 30s
+      # Longer than [api] health_timeout, so that the check's own error says what failed.
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+      start_interval: 2s
+    restart: unless-stopped
+
+  # It serves nothing, so it has no check: Compose restarts it when it exits.
+  worker:
+    <<: *cloud
+    command: ["worker"]
+    environment:
+      <<: *cloud-environment
+      AI_CLOUD_DATABASE_URL_FILE: /run/secrets/database_url
+      AI_CLOUD_REDIS_URL_FILE: /run/secrets/redis_url
+    secrets:
+      - database_url
+      - redis_url
+    networks:
+      - data
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # The tunnel's connector, remotely managed: its routes are set in Cloudflare's dashboard, to
+  # http://api:8000 (deploy/README.md). On only with the profile tunnel, which deploy/.env
+  # turns on with COMPOSE_PROFILES.
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.2
+    profiles:
+      - tunnel
+    # As the dashboard's own command runs it, with its token from a file and its readiness on
+    # this container's loopback only.
+    command: ["tunnel", "--no-autoupdate", "--metrics", &metrics "127.0.0.1:20241", "run"]
+    environment:
+      TUNNEL_TOKEN_FILE: /run/secrets/tunnel_token
+    secrets:
+      - tunnel_token
+    networks:
+      - edge
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      # 200 once it holds a connection to Cloudflare's edge (cloudflared's `tunnel ready`).
+      test: ["CMD", "cloudflared", "tunnel", "--metrics", *metrics, "ready"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+      start_interval: 2s
+    restart: unless-stopped
+    logging: *logging
+
+  # The admin page's place (ai-platform's ADR-0022): a service of its own, named admin, in a
+  # profile of its own, on the edge network only, behind Cloudflare Access. It comes with the
+  # admin page; until then admin.orbitai.io.vn has no route (deploy/README.md).
+
+networks:
+  # The stores' network, which reaches nothing outside: the api, the worker and migrate only.
+  data:
+    internal: true
+  # Out to the internet: cloudflared, and the api, which cloudflared reaches here.
+  edge: {}
+
+volumes:
+  postgres:
+
+configs:
+  local_toml:
+    file: ./local.toml
+
+secrets:
+  postgres_password:
+    environment: AI_CLOUD_POSTGRES_PASSWORD
+  database_url:
+    environment: AI_CLOUD_DATABASE_URL
+  redis_password:
+    environment: AI_CLOUD_REDIS_PASSWORD
+  redis_url:
+    environment: AI_CLOUD_REDIS_URL
+  signing_keys:
+    environment: AI_CLOUD_SIGNING_KEYS
+  tunnel_token:
+    environment: TUNNEL_TOKEN

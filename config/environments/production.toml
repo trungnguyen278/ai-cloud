@@ -4,6 +4,14 @@
 # Every address of its container, so that the other containers reach it over Compose's
 # network.
 host = "0.0.0.0"
+# cloudflared, its proxy, by the networks that Compose's own come from: Docker's default
+# address pools, 172.17.0.0/16 to 172.31.0.0/16 and 192.168.0.0/16 (moby,
+# daemon/libnetwork/ipamutils/utils.go, read on 2026-12-23). The api publishes no port, so only
+# the deployment's containers reach it. Cloudflare appends the address that it was reached from
+# to X-Forwarded-For, and cloudflared adds none, so the last address is the client's
+# ("Cloudflare HTTP headers", developers.cloudflare.com, 2026-12-08; cloudflared 2026.12.2).
+# A daemon given other pools in its daemon.json names them here instead, in local.toml.
+forwarded_allow_ips = ["172.16.0.0/12", "192.168.0.0/16"]
 
 # The deployment's own local.toml gives what is its alone, which nothing here may stand in
 # for (ai-platform's ADR-0022, decision 5): the https:// addresses that its clients reach it at,
