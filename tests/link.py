@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 from app_api import Cloud
 from device import Device
@@ -19,6 +20,7 @@ from ai_cloud.entry.api import ApiServer, server_config
 from ai_cloud.shared.protocols import protocol_schema
 
 PATH = "/device/v3/link"
+LOOPBACK = "127.0.0.1"  # where the tests serve the api
 WAIT = 5.0  # seconds a test waits for what should come at once
 # JSON nested deeper than the cloud reads, in a frame the protocol allows.
 DEEP = "[" * 500_000 + "]" * 500_000
@@ -28,7 +30,7 @@ DEEP = "[" * 500_000 + "]" * 500_000
 async def running(cloud: Cloud) -> AsyncIterator[ApiServer]:
     """Serve ``cloud``'s api on a port of this machine. The server goes away when the block
     ends, as a process told to stop does."""
-    config = server_config(cloud.app, cloud.settings, host="127.0.0.1", port=0, lifespan="off")
+    config = server_config(cloud.app, cloud.settings, host=LOOPBACK, port=0, lifespan="off")
     server = ApiServer(config, cloud.app.state.going_away)
     serving = asyncio.create_task(server.serve())
     async with asyncio.timeout(WAIT):
@@ -44,14 +46,16 @@ async def running(cloud: Cloud) -> AsyncIterator[ApiServer]:
 
 @asynccontextmanager
 async def served(cloud: Cloud) -> AsyncIterator[str]:
-    """Serve ``cloud``'s api, as ``running`` does; the control channel's URL there."""
+    """Serve ``cloud``'s api, as ``running`` does; the control channel's URL there, at the name
+    that its devices reach it by."""
     async with running(cloud) as server:
-        yield url(server)
+        yield url(server, urlsplit(cloud.settings.devices.server).hostname or "")
 
 
-def url(server: ApiServer) -> str:
-    """The control channel's URL at ``server``."""
-    return f"ws://127.0.0.1:{port(server)}{PATH}"
+def url(server: ApiServer, name: str = LOOPBACK) -> str:
+    """The control channel's URL at ``server``, by ``name``: where ``linked`` connects, whatever
+    the name, and the ``Host`` that it sends."""
+    return f"ws://{name}:{port(server)}{PATH}"
 
 
 def port(server: ApiServer) -> int:
@@ -134,6 +138,8 @@ async def linked(url: str, access_token: str | None, **options: Any) -> AsyncIte
     headers = {} if access_token is None else {"Authorization": f"Bearer {access_token}"}
     async with connect(
         url,
+        # Where the api is served, as a device's resolver would give its name.
+        host=LOOPBACK,
         additional_headers=headers,
         proxy=None,
         ping_interval=None,

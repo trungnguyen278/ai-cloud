@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 from app_api import Cloud, bearer
 from device import Device
+from examples import unaccounted
 from link import Link, hello, linked, served, token
 from releases import publishing
 
@@ -33,6 +34,15 @@ SERVER = "https://cloud.example"
 HOME = "01a1a592-7000-71fb-9722-9e6fccd5bf7b"
 # The lowest of the updates example: nothing below 0.7.0 for a concept-v0 robot.
 LOWEST = ("robot", "concept-v0", "0.7.0")
+
+# Set-up runs between the app and a device over Bluetooth LE, and the cloud is no party to
+# it: what the cloud takes of it, the registration, is in devices.json, replayed below.
+SET_UP = "Set-up runs between the app and a device, without the cloud."
+LEFT_OUT = {"errors.json": SET_UP, "session.json": SET_UP, "wifi-change.json": SET_UP}
+
+
+def test_every_set_up_example_is_left_out_with_its_reason() -> None:
+    assert unaccounted("setup", {}, LEFT_OUT) == []
 
 
 def matches(expected: Any, answered: Any) -> None:

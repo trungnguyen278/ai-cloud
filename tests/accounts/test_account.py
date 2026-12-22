@@ -2,14 +2,23 @@
 """The account: reading it, changing it, its identities, and deleting it (the app API,
 The account)."""
 
+import asyncio
 import time
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from typing import Any
 
+import httpx2
 import pytest
-from app_api import BREAKING_NAMES, bearer, conforms, problem, spaced
+from app_api import BREAKING_NAMES, Cloud, bearer, conforms, problem, spaced
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from ai_cloud.accounts.adapters import development
 from ai_cloud.accounts.domain.model import MAX_IDENTITIES
+from ai_cloud.shared.database import create_engine
 
 pytestmark = pytest.mark.anyio
 
@@ -144,12 +153,38 @@ async def test_json_the_cloud_cannot_read_is_refused(cloud, body: bytes, why: st
     assert problem(broken, 400)["detail"] == f"the body is not JSON that the cloud reads: {why}"
 
 
+async def link(
+    cloud, tokens: dict[str, Any], email: str, account_id_token: str = ""
+) -> httpx2.Response:
+    """Link the identity ``email`` names, with a fresh sign-in of Linh's own by default."""
+    body = {
+        "id_token": await cloud.id_token(email),
+        "account_id_token": account_id_token or await cloud.id_token("linh@example.com"),
+    }
+    return await cloud.http.post("/app/v1/account/identities", json=body, headers=bearer(tokens))
+
+
+async def remove(cloud, tokens: dict[str, Any], identity_id: str, id_token: str) -> httpx2.Response:
+    return await cloud.http.post(
+        f"/app/v1/account/identities/{identity_id}:delete",
+        json={"id_token": id_token},
+        headers=bearer(tokens),
+    )
+
+
+async def issued_long_ago(cloud, monkeypatch: pytest.MonkeyPatch, email: str) -> str:
+    """An ID token of ``email`` issued longer than ``recent_sign_in`` ago."""
+    nonce = await cloud.nonce()
+    then = time.time() - cloud.settings.accounts.recent_sign_in - 5
+    monkeypatch.setattr(development, "time", SimpleNamespace(time=lambda: then))
+    old = await cloud.id_token(email, nonce=nonce)
+    monkeypatch.undo()
+    return old
+
+
 async def test_linking_another_identity(cloud) -> None:
     tokens = await cloud.sign_in("linh@example.com")
-    id_token = await cloud.id_token("linh.work@example.com")
-    response = await cloud.http.post(
-        "/app/v1/account/identities", json={"id_token": id_token}, headers=bearer(tokens)
-    )
+    response = await link(cloud, tokens, "linh.work@example.com")
     assert response.status_code == 201, response.text
     identity = conforms(response, "identity")
     assert identity["email"] == "linh.work@example.com"
@@ -168,85 +203,251 @@ async def test_an_identity_links_to_one_account(cloud) -> None:
         ("linh@example.com", "identity_linked"),
         ("an@example.com", "identity_taken"),
     ):
-        response = await cloud.http.post(
-            "/app/v1/account/identities",
-            json={"id_token": await cloud.id_token(email)},
-            headers=bearer(mine),
-        )
-        problem(response, 409, code)
+        problem(await link(cloud, mine, email), 409, code)
     assert len((await cloud.account(mine))["identities"]) == 1
 
 
 async def test_linking_needs_a_good_id_token(cloud) -> None:
     tokens = await cloud.sign_in()
     response = await cloud.http.post(
-        "/app/v1/account/identities", json={"id_token": "not.a.token"}, headers=bearer(tokens)
+        "/app/v1/account/identities",
+        json={"id_token": "not.a.token", "account_id_token": await cloud.id_token()},
+        headers=bearer(tokens),
     )
     problem(response, 403)
     used = await cloud.nonce()
     await cloud.exchange(await cloud.id_token("an@example.com", nonce=used))
     response = await cloud.http.post(
         "/app/v1/account/identities",
-        json={"id_token": await cloud.id_token("bao@example.com", nonce=used)},
+        json={
+            "id_token": await cloud.id_token("bao@example.com", nonce=used),
+            "account_id_token": await cloud.id_token(),
+        },
         headers=bearer(tokens),
     )
     assert "nonce" in problem(response, 403)["detail"]
 
 
-async def test_an_account_has_so_many_identities(make_cloud) -> None:
-    # Each identity takes a nonce: more than an address gets in a minute.
-    cloud = await make_cloud(accounts={"nonce_rate": {"limit": 2 * MAX_IDENTITIES}})
-    tokens = await cloud.sign_in("p0@example.com")
-    for n in range(1, MAX_IDENTITIES):
+async def test_linking_needs_a_fresh_sign_in_with_one_of_its_identities(
+    cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Checked before the new identity is read: its ID token works once one passes."""
+    tokens = await cloud.sign_in("linh@example.com")
+    await cloud.sign_in("an@example.com")
+    new = await cloud.id_token("linh.work@example.com")
+    for account_id_token in (
+        await issued_long_ago(cloud, monkeypatch, "linh@example.com"),
+        await cloud.id_token("an@example.com"),
+        await cloud.id_token("someone.new@example.com"),
+        "not.a.token",
+    ):
         response = await cloud.http.post(
             "/app/v1/account/identities",
-            json={"id_token": await cloud.id_token(f"p{n}@example.com")},
+            json={"id_token": new, "account_id_token": account_id_token},
             headers=bearer(tokens),
         )
-        assert response.status_code == 201
+        problem(response, 403, "recent_sign_in_required")
+    assert (await cloud.account(tokens))["etag"] == 'W/"1"'
     response = await cloud.http.post(
         "/app/v1/account/identities",
-        json={"id_token": await cloud.id_token("one.more@example.com")},
+        json={"id_token": new, "account_id_token": await cloud.id_token("linh@example.com")},
         headers=bearer(tokens),
     )
-    problem(response, 409)
+    assert response.status_code == 201, response.text
+
+
+async def test_linking_needs_the_account_s_own_id_token(cloud) -> None:
+    """An app of 1.15 sent none: it gets 400."""
+    tokens = await cloud.sign_in()
+    response = await cloud.http.post(
+        "/app/v1/account/identities",
+        json={"id_token": await cloud.id_token("linh.work@example.com")},
+        headers=bearer(tokens),
+    )
+    problem(response, 400)
+
+
+async def test_an_account_has_so_many_identities(make_cloud) -> None:
+    # Each link takes two nonces: more than an address gets in a minute.
+    cloud = await make_cloud(accounts={"nonce_rate": {"limit": 3 * MAX_IDENTITIES}})
+    tokens = await cloud.sign_in("linh@example.com")
+    for n in range(1, MAX_IDENTITIES):
+        assert (await link(cloud, tokens, f"p{n}@example.com")).status_code == 201
+    problem(await link(cloud, tokens, "one.more@example.com"), 409)
     assert len((await cloud.account(tokens))["identities"]) == MAX_IDENTITIES
 
 
 async def test_removing_an_identity(cloud) -> None:
     tokens = await cloud.sign_in("linh@example.com")
-    await cloud.http.post(
-        "/app/v1/account/identities",
-        json={"id_token": await cloud.id_token("linh.work@example.com")},
-        headers=bearer(tokens),
-    )
+    await link(cloud, tokens, "linh.work@example.com")
     first, second = (await cloud.account(tokens))["identities"]
-    response = await cloud.http.delete(
-        f"/app/v1/account/identities/{first['id']}", headers=bearer(tokens)
+    response = await remove(
+        cloud, tokens, first["id"], await cloud.id_token("linh.work@example.com")
     )
-    assert response.status_code == 204
+    assert response.status_code == 204, response.text
     account = await cloud.account(tokens)
     assert account["identities"] == [second]
     assert account["etag"] == 'W/"3"'
-    last = await cloud.http.delete(
-        f"/app/v1/account/identities/{second['id']}", headers=bearer(tokens)
-    )
-    problem(last, 409, "last_identity")
-    for target in (first["id"], "not-an-id"):
-        missing = await cloud.http.delete(
-            f"/app/v1/account/identities/{target}", headers=bearer(tokens)
+    # The identity removed signs in no more to the account.
+    other = await cloud.sign_in("linh@example.com")
+    assert (await cloud.account(other))["id"] != account["id"]
+
+
+async def test_removing_needs_a_fresh_sign_in_with_one_that_stays(
+    cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tokens = await cloud.sign_in("linh@example.com")
+    await link(cloud, tokens, "linh.work@example.com")
+    await cloud.sign_in("an@example.com")
+    first, _ = (await cloud.account(tokens))["identities"]
+    for id_token in (
+        await cloud.id_token("linh@example.com"),  # the one removed
+        await issued_long_ago(cloud, monkeypatch, "linh.work@example.com"),
+        await cloud.id_token("an@example.com"),
+        "not.a.token",
+    ):
+        problem(await remove(cloud, tokens, first["id"], id_token), 403, "recent_sign_in_required")
+    assert (await cloud.account(tokens))["etag"] == 'W/"2"'
+
+
+async def test_the_last_identity_is_refused_before_the_id_token_is_read(cloud) -> None:
+    tokens = await cloud.sign_in("linh@example.com")
+    [only] = (await cloud.account(tokens))["identities"]
+    unread = await cloud.id_token("linh@example.com")
+    for id_token in ("not.a.token", unread):
+        problem(await remove(cloud, tokens, only["id"], id_token), 409, "last_identity")
+    # Its nonce is still unused.
+    response = await link(cloud, tokens, "linh.work@example.com", account_id_token=unread)
+    assert response.status_code == 201, response.text
+
+
+async def test_two_removals_at_once_leave_one_identity(cloud) -> None:
+    tokens = await cloud.sign_in("linh@example.com")
+    await link(cloud, tokens, "linh.work@example.com")
+    account = await cloud.account(tokens)
+    first, second = account["identities"]
+    async with holding(cloud, account["id"]) as holder:
+        removing = asyncio.create_task(
+            remove(cloud, tokens, first["id"], await cloud.id_token("linh.work@example.com"))
         )
-        problem(missing, 404)
+        await waits_for_the_account(holder)
+        # The other removal, which takes the account first, and removes the identity that
+        # this one would keep.
+        await delete_identity(holder, second["id"])
+    problem(await removing, 409, "last_identity")
+    assert (await cloud.account(tokens))["identities"] == [first]
 
 
-async def test_an_identity_of_another_account_cannot_be_removed(cloud) -> None:
-    mine = await cloud.sign_in("linh@example.com")
+async def test_an_identity_that_goes_while_a_link_waits_proves_nothing(cloud) -> None:
+    tokens = await cloud.sign_in("linh@example.com")
+    await link(cloud, tokens, "linh.work@example.com")
+    account = await cloud.account(tokens)
+    first, second = account["identities"]
+    async with holding(cloud, account["id"]) as holder:
+        proof = await cloud.id_token("linh.work@example.com")
+        linking = asyncio.create_task(link(cloud, tokens, "linh.old@example.com", proof))
+        await waits_for_the_account(holder)
+        # Removed meanwhile, by a removal that takes the account first.
+        await delete_identity(holder, second["id"])
+    problem(await linking, 403, "recent_sign_in_required")
+    assert (await cloud.account(tokens))["identities"] == [first]
+
+
+async def test_a_sign_in_whose_identity_goes_while_it_waits_makes_an_account(cloud) -> None:
+    tokens = await cloud.sign_in("linh@example.com")
+    await link(cloud, tokens, "linh.work@example.com")
+    account = await cloud.account(tokens)
+    first, second = account["identities"]
+    async with holding(cloud, account["id"]) as holder:
+        signing_in = asyncio.create_task(cloud.sign_in("linh.work@example.com"))
+        await waits_for_the_account(holder)
+        # Removed meanwhile, by a removal that takes the account first.
+        await delete_identity(holder, second["id"])
+    # An identity linked to none creates an account (the app API, Signing in).
+    theirs = await cloud.account(await signing_in)
+    assert theirs["id"] != account["id"]
+    [identity] = theirs["identities"]
+    assert identity["email"] == "linh.work@example.com"
+    assert identity["id"] != second["id"]
+    assert (await cloud.account(tokens))["identities"] == [first]
+
+
+async def test_a_sign_in_whose_identity_moves_while_it_waits_follows_it(cloud) -> None:
+    tokens = await cloud.sign_in("linh@example.com")
+    await link(cloud, tokens, "linh.work@example.com")
+    account = await cloud.account(tokens)
+    second = account["identities"][1]
+    theirs = await cloud.account(await cloud.sign_in("an@example.com"))
+    async with holding(cloud, account["id"]) as holder:
+        signing_in = asyncio.create_task(cloud.sign_in("linh.work@example.com"))
+        await waits_for_the_account(holder)
+        # Removed, then linked to another account, meanwhile.
+        await holder.execute(
+            text("UPDATE accounts.identities SET account_id = :account WHERE id = :id"),
+            {"account": uuid.UUID(theirs["id"]), "id": uuid.UUID(second["id"])},
+        )
+    assert (await cloud.account(await signing_in))["id"] == theirs["id"]
+
+
+@asynccontextmanager
+async def holding(cloud: Cloud, account_id: str) -> AsyncIterator[AsyncConnection]:
+    """A transaction of its own that holds the account, as a change to it does, until the
+    block ends."""
+    engine = create_engine(cloud.database, cloud.settings.database, "ai-cloud tests")
+    try:
+        async with engine.begin() as holder:
+            await holder.execute(
+                text("SELECT 1 FROM accounts.accounts WHERE id = :id FOR UPDATE"),
+                {"id": uuid.UUID(account_id)},
+            )
+            yield holder
+    finally:
+        await engine.dispose()
+
+
+async def waits_for_the_account(holder: AsyncConnection) -> None:
+    """Until a request waits for the account that ``holder`` holds."""
+    async with asyncio.timeout(20):
+        while True:
+            async with holder.engine.connect() as watcher:
+                found = await watcher.execute(
+                    text(
+                        "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+                        "AND query LIKE '%FOR UPDATE%' AND query LIKE '%accounts.accounts%'"
+                    )
+                )
+            if found.scalar_one() >= 1:
+                return
+            await asyncio.sleep(0.05)
+
+
+async def delete_identity(holder: AsyncConnection, identity_id: str) -> None:
+    await holder.execute(
+        text("DELETE FROM accounts.identities WHERE id = :id"), {"id": uuid.UUID(identity_id)}
+    )
+
+
+async def test_an_identity_to_remove_is_one_of_the_account_s(cloud) -> None:
+    tokens = await cloud.sign_in("linh@example.com")
+    await link(cloud, tokens, "linh.work@example.com")
     theirs = await cloud.sign_in("an@example.com")
     [their_identity] = (await cloud.account(theirs))["identities"]
+    for target in (their_identity["id"], str(uuid.uuid7()), "not-an-id"):
+        id_token = await cloud.id_token("linh.work@example.com")
+        problem(await remove(cloud, tokens, target, id_token), 404)
+    assert len((await cloud.account(theirs))["identities"]) == 1
+
+
+async def test_an_identity_is_removed_with_post_only(cloud) -> None:
+    """1.15's DELETE, which the cloud serves no more."""
+    tokens = await cloud.sign_in("linh@example.com")
+    await link(cloud, tokens, "linh.work@example.com")
+    first, _ = (await cloud.account(tokens))["identities"]
     response = await cloud.http.delete(
-        f"/app/v1/account/identities/{their_identity['id']}", headers=bearer(mine)
+        f"/app/v1/account/identities/{first['id']}", headers=bearer(tokens)
     )
     problem(response, 404)
+    assert len((await cloud.account(tokens))["identities"]) == 2
 
 
 async def test_deleting_the_account(cloud) -> None:
@@ -275,13 +476,8 @@ async def test_deleting_needs_a_fresh_sign_in_with_one_of_its_identities(
     cloud, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tokens = await cloud.sign_in("linh@example.com")
-    nonce = await cloud.nonce()
-    then = time.time() - cloud.settings.accounts.recent_sign_in - 5
-    monkeypatch.setattr(development, "time", SimpleNamespace(time=lambda: then))
-    old = await cloud.id_token("linh@example.com", nonce=nonce)
-    monkeypatch.undo()
     for id_token in (
-        old,
+        await issued_long_ago(cloud, monkeypatch, "linh@example.com"),
         await cloud.id_token("an@example.com"),
         "not.a.token",
     ):

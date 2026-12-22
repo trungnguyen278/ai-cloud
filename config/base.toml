@@ -107,7 +107,8 @@ max_deliveries = 20
 
 [app_api]
 # What the modules that serve ai-platform's app API share (platform/protocols/app/README.md,
-# whose Settings these are).
+# whose Settings these are). Its address, which the app calls, is each environment's own: the
+# only name of the cloud's that serves the app API (ai-platform's ADR-0022).
 #
 # Seconds a retry with an Idempotency-Key gets the first answer: 24 hours.
 idempotency_retention = 86_400
@@ -129,7 +130,7 @@ refresh_idle = 7_776_000
 # as long as Okta's longest grace period.
 refresh_reuse = 60
 # Seconds since it was issued within which an ID token may delete its account or a home,
-# or hand a home over.
+# hand a home over, or link or remove an identity.
 recent_sign_in = 300
 # How many homes an account may be in: as in Google Home.
 homes_per_account = 5
@@ -169,13 +170,18 @@ default_max_age = 3600
 client_ids = []
 
 [accounts.join]
-# The page at /join, which an invitation's link opens in a browser (the app API, Invitations).
+# The page at /join, which an invitation's link opens in a browser, and the two files that let a
+# phone open the app on it instead (the app API, Invitations; ai-platform's ADR-0022). Each
+# environment gives the address of the public pages, the only name that serves them, and the
+# app's identifier, ai-app's: the page's button opens <app_id>://join, then "#" and the code.
 #
 # The app's name, as people see it on their phone: ai-app's [app] name.
 app_name = "AI App"
-# The app's own link to where a person joins a home, to which the page adds "#" and the
-# invitation's code: ai-app's [app] scheme, and its screen.
-app_link = "aiapp://join"
+# What the two files name: the SHA-256 of each certificate that signs the Android app, as Play
+# Console gives it, and the Apple team that signs the iOS app. None until the app is signed for
+# the stores, and the cloud then serves neither file: the deployment's local.toml names them.
+android_fingerprints = []
+apple_team = ""
 # The app's pages in the stores, as https:// addresses: none until the app is in them, and the
 # page then says to ask the person who sent the invitation.
 google_play = ""

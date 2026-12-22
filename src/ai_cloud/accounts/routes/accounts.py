@@ -53,6 +53,7 @@ def account_routes(service: AccountsService, Authenticated: Any, *, development:
             "revoke_request",
             "account_update",
             "id_token_request",
+            "identity_link_request",
             "development_id_token_request",
         )
     }
@@ -133,13 +134,18 @@ def account_routes(service: AccountsService, Authenticated: Any, *, development:
 
     @routes.post(f"{API}/account/identities")
     async def link_identity(request: Request, principal: Authenticated) -> Response:
-        body = await json_body(request, schemas["id_token_request"])
-        identity = await call(service.link_identity(principal, body["id_token"]))
-        return JSONResponse(_identity(identity), 201, headers=NO_STORE)
+        # Apple's authorization_code may come too: the cloud signs in with no Apple yet.
+        body = await json_body(request, schemas["identity_link_request"])
+        linking = service.link_identity(principal, body["id_token"], body["account_id_token"])
+        return JSONResponse(_identity(await call(linking)), 201, headers=NO_STORE)
 
-    @routes.delete(API + "/account/identities/{identity_id}")
-    async def remove_identity(identity_id: str, principal: Authenticated) -> Response:
-        await call(service.remove_identity(principal, item_id(identity_id)))
+    # A custom method, as deleting the account is, since a DELETE carries no body.
+    @routes.post(API + "/account/identities/{identity_id}:delete")
+    async def remove_identity(
+        identity_id: str, request: Request, principal: Authenticated
+    ) -> Response:
+        body = await json_body(request, schemas["id_token_request"])
+        await call(service.remove_identity(principal, item_id(identity_id), body["id_token"]))
         return Response(status_code=204)
 
     # Sessions.
@@ -157,6 +163,11 @@ def account_routes(service: AccountsService, Authenticated: Any, *, development:
     @routes.delete(API + "/account/sessions/{session_id}")
     async def end_session(session_id: str, principal: Authenticated) -> Response:
         await call(service.end_session(principal, item_id(session_id)))
+        return Response(status_code=204)
+
+    @routes.post(f"{API}/account/sessions:deleteOthers")
+    async def end_other_sessions(principal: Authenticated) -> Response:
+        await call(service.end_other_sessions(principal))
         return Response(status_code=204)
 
     # Development: absent elsewhere, so that it answers 404 (the app API, Development).

@@ -372,5 +372,25 @@ async def test_a_session_of_another_account_cannot_be_ended(cloud) -> None:
     assert (await cloud.refresh(theirs["refresh_token"])).status_code == 200
 
 
+async def test_ending_every_other_session(cloud) -> None:
+    """With no fresh sign-in: the other phones' tokens stop working at once, and the other
+    accounts' sessions stay (the app API 1.16, Sessions)."""
+    here = await cloud.sign_in(label="Here")
+    others = [await cloud.sign_in(label=label) for label in ("There", "Elsewhere")]
+    theirs = await cloud.sign_in("someone.else@example.com")
+    ending = "/app/v1/account/sessions:deleteOthers"
+    response = await cloud.http.post(ending, headers=bearer(here))
+    assert response.status_code == 204, response.text
+    for each in others:
+        oauth_error(await cloud.refresh(each["refresh_token"]), "invalid_grant")
+        problem(await cloud.http.get("/app/v1/account", headers=bearer(each)), 401)
+    sessions = (await cloud.http.get("/app/v1/account/sessions", headers=bearer(here))).json()
+    assert [s["label"] for s in sessions["sessions"]] == ["Here"]
+    assert (await cloud.refresh(theirs["refresh_token"])).status_code == 200
+    # Also when there is none.
+    assert (await cloud.http.post(ending, headers=bearer(here))).status_code == 204
+    assert (await cloud.refresh(here["refresh_token"])).status_code == 200
+
+
 def test_a_wait_is_told_in_whole_seconds_none_of_them_early() -> None:
     assert str(RateLimited(0.2)) == "over the rate: retry after 1 s"

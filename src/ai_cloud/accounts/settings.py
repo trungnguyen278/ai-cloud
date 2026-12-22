@@ -5,7 +5,7 @@ from typing import Annotated, Self
 
 from pydantic import AfterValidator, Field, model_validator
 
-from ai_cloud.shared.config import Settings
+from ai_cloud.shared.config import Address, Settings
 from ai_cloud.shared.jose import JwksSettings
 from ai_cloud.shared.languages import SHORTEST_LIMIT
 from ai_cloud.shared.protocols import protocol_schema
@@ -14,9 +14,26 @@ from ai_cloud.shared.rates import AddressRateSettings, RateSettings
 # Bounds the app API sets on what the cloud answers (platform/protocols/app/schema.json).
 _NONCE_RESPONSE_MAX = 3600  # $defs/nonce_response, expires_in
 _TOKEN_RESPONSE_MAX = 86400  # $defs/token_response, expires_in
+_JOIN_URL_MAX = 2048  # $defs/invitation, join_url
+_INVITATION_CODE_LENGTH = 43  # $defs/invitation_code
+# The longest address of the public pages whose invitations' links stay within it: a link adds
+# the page's path and the code to it (the domain's join_url, which the settings, beside the
+# domain, do not import; tests/accounts/test_join.py checks the sum).
+_PAGES_ADDRESS_MAX = _JOIN_URL_MAX - len("/join#") - _INVITATION_CODE_LENGTH
 
 Text = Annotated[str, Field(min_length=1)]
 StorePage = Annotated[str, Field(pattern=r"^(https://\S+)?$")]
+# The app's identifier, which is its Android package, its iOS bundle identifier and the scheme of
+# its own links (ai-platform's ADR-0022, decision 4): what each of them takes. Android's: two
+# segments or more, each starting with a letter, of letters, digits and _ ("Configure the app
+# module", developer.android.com); Apple's: letters, digits, - and . (CFBundleIdentifier,
+# developer.apple.com); a scheme's: a letter, then letters, digits, +, - and ., written in
+# lowercase (RFC 3986, 3.1). All read 2026-12-22.
+AppId = Annotated[str, Field(pattern=r"^[a-z][a-z0-9]*(\.[a-z][a-z0-9]*)+$")]
+# The SHA-256 of an app's signing certificate, as Google's statement lists write it: 32 bytes in
+# hexadecimal, in capitals, with colons ("Configure website associations and dynamic rules",
+# developer.android.com, read 2026-12-22).
+Fingerprint = Annotated[str, Field(pattern=r"^[0-9A-F]{2}(:[0-9A-F]{2}){31}$")]
 
 
 def _name(value: str) -> str:
@@ -49,11 +66,21 @@ class DevelopmentSettings(Settings):
 
 
 class JoinSettings(Settings):
+    # The address of the cloud's public pages, the only name that serves /join and the two files
+    # that open the app, and that each invitation's link starts with (ai-platform's ADR-0022,
+    # decision 3).
+    address: Annotated[Address, Field(max_length=_PAGES_ADDRESS_MAX)]
     # The app's name, as people see it on their phone.
     app_name: Name
-    # The app's own link to the screen where a person joins a home, to which the page adds "#" and
-    # the invitation's code.
-    app_link: Annotated[str, Field(pattern=r"^[a-z][a-z0-9+.-]*://[^\s#]+$")]
+    # The app's identifier: the page's button opens <app_id>://join#<code>.
+    app_id: AppId
+    # What the two files name, so that a phone opens the app on an invitation's link without a
+    # page: the SHA-256 of each certificate that signs the Android app, and the Apple team that
+    # signs the iOS app (Apple's "Application Identifier Prefix"), "the 10-character Team ID" of
+    # Apple's "Creating a client secret" (read 2026-12-22). Without them, the cloud serves
+    # neither file.
+    android_fingerprints: list[Fingerprint]
+    apple_team: Annotated[str, Field(pattern=r"^([A-Z0-9]{10})?$")]
     # The app's pages in the stores, as https:// addresses; "" where it is not in that store.
     google_play: StorePage
     app_store: StorePage
@@ -77,7 +104,7 @@ class AccountsSettings(Settings):
     # replacement is unused (refresh_reuse): 0 allows no retry.
     refresh_reuse: Annotated[int, Field(ge=0)]
     # Seconds since it was issued within which an ID token may delete its account or a
-    # home, or hand a home over (recent_sign_in).
+    # home, hand a home over, or link or remove an identity (recent_sign_in).
     recent_sign_in: Annotated[int, Field(ge=1)]
     # How many homes an account may be in (homes_per_account).
     homes_per_account: Annotated[int, Field(ge=1)]

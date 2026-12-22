@@ -308,7 +308,7 @@ class Cloud:
         }
         if assertion is not None:
             form["client_assertion"] = assertion
-        return await self.http.post("/device/token", data=form)
+        return await self.http.post(self.token_endpoint, data=form)
 
     async def sql(self, statement: str, **values: Any) -> list[Any]:
         """Run ``statement`` on the database, for what no request does, such as aging a

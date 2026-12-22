@@ -26,13 +26,16 @@ async def expire(cloud) -> None:
     await cloud.sql("UPDATE accounts.invitations SET expire_time = now()")
 
 
-async def test_making_an_invitation(cloud) -> None:
+async def test_making_an_invitation(make_cloud) -> None:
+    cloud = await make_cloud(accounts={"join": {"address": "https://cloud.example"}})
     family = await cloud.family()
     invitation = await cloud.invite(family.admin, family.home)
     assert invitation["invited_by"] == "An"
     lifetime = timedelta(seconds=cloud.settings.accounts.invitation_lifetime)
     assert instant(invitation["expire_time"]) - instant(invitation["create_time"]) == lifetime
     assert len(invitation["code"]) == 43
+    # The page that opens it, at the name of the public pages (ADR-0022, decision 1).
+    assert invitation["join_url"] == f"https://cloud.example/join#{invitation['code']}"
 
 
 async def test_only_its_hash_is_kept(cloud) -> None:
@@ -79,7 +82,7 @@ async def test_seeing_the_open_ones_without_their_codes(cloud) -> None:
     assert token == ""
     assert [each["id"] for each in listed] == [first["id"], second["id"]]
     assert [each["invited_by"] for each in listed] == ["Linh", "An"]
-    assert all("code" not in each for each in listed)
+    assert all("code" not in each and "join_url" not in each for each in listed)
 
 
 async def test_an_expired_invitation_is_not_open(cloud) -> None:

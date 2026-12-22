@@ -750,7 +750,9 @@ async def test_deleting_an_account_races_nothing_into_a_deadlock(make_cloud) -> 
 
 
 async def test_the_example_runs_as_it_says(make_cloud) -> None:
-    cloud = await make_cloud(accounts={"nonce_rate": {"limit": 100}})
+    # The example's public pages, at which the cloud's invitations open.
+    pages = "https://pages.cloud.example"
+    cloud = await make_cloud(accounts={"nonce_rate": {"limit": 100}, "join": {"address": pages}})
     example = json.loads(
         (platform_dir() / "app" / "examples" / "homes.json").read_text(encoding="utf-8")
     )
@@ -806,7 +808,8 @@ async def test_the_example_runs_as_it_says(make_cloud) -> None:
             for each, other in zip(expected, answered, strict=True):
                 learn(each, other)
         else:
-            assert expected == answered
+            # Such as a join_url, which holds a code.
+            assert ours(expected) == answered
 
     messages = iter(example["messages"])
     for message in messages:

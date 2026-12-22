@@ -80,7 +80,7 @@ class Site:
 
 @pytest.fixture
 async def site(make_settings: Any, jwk_set: Callable[[int], str]) -> AsyncIterator[Site]:
-    app = {"app_name": "Example", "app_link": "example://join"}
+    app = {"app_name": "Example", "app_id": "com.example.app"}
     settings = make_settings(accounts={"join": app})
     # The page reaches neither PostgreSQL nor Redis.
     secrets = ApiSecrets(
@@ -148,13 +148,13 @@ async def test_an_invitation_opens_in_the_app(site: Site, locale: str) -> None:
     assert await page.evaluate("innerWidth") == site.phone["viewport"]["width"]
     link = page.get_by_role("link", name=button)
     await expect(link).to_be_visible()
-    await expect(link).to_have_attribute("href", f"example://join#{CODE}")
+    await expect(link).to_have_attribute("href", f"com.example.app://join#{CODE}")
     assert opened == []  # not until the person asks
     await link.click()
     async with asyncio.timeout(5):
         while not opened:
             await asyncio.sleep(0.01)
-    assert opened == [f"example://join#{CODE}"]
+    assert opened == [f"com.example.app://join#{CODE}"]
 
 
 @pytest.mark.parametrize("locale", NOT_INVITED)
@@ -210,12 +210,12 @@ async def test_another_link_in_the_same_tab_is_another_invitation(site: Site) ->
     await page.goto(f"{site.address}#{CODE}")
     await page.goto(f"{site.address}#{ANOTHER}")
     link = page.get_by_role("link", name=f"Open {APP}")
-    await expect(link).to_have_attribute("href", f"example://join#{ANOTHER}")
+    await expect(link).to_have_attribute("href", f"com.example.app://join#{ANOTHER}")
     await page.goto(f"{site.address}#{ANOTHER[:-1]}")
     await sees(page, NOT_INVITED["en-US"])
     await page.goto(f"{site.address}#{CODE}")
     await sees(page, INVITED["en-US"][0])
-    await expect(link).to_have_attribute("href", f"example://join#{CODE}")
+    await expect(link).to_have_attribute("href", f"com.example.app://join#{CODE}")
     assert site.received.paths == ["/join"]
 
 
@@ -232,7 +232,7 @@ async def test_the_code_stays_in_the_browser(site: Site) -> None:
     assert b"/join" in site.received.said
     assert CODE.encode() not in site.received.said
     # The page, the app's link, and the page again: Playwright names them without the fragment.
-    assert site.asked == [site.address, "example://join", site.address]
+    assert site.asked == [site.address, "com.example.app://join", site.address]
     kept = "document.cookie.length + localStorage.length + sessionStorage.length"
     assert await page.evaluate(kept) == 0
 

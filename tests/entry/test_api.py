@@ -27,7 +27,10 @@ def secrets(jwk_set: Callable[[int], str]) -> ApiSecrets:
 
 @pytest.fixture
 def client(make_settings: Any, secrets: ApiSecrets) -> TestClient:
-    return TestClient(create_app(make_settings(), secrets, read_catalogs()))
+    settings = make_settings()
+    return TestClient(
+        create_app(settings, secrets, read_catalogs()), base_url=settings.app_api.address
+    )
 
 
 def test_health(client: TestClient) -> None:
@@ -44,13 +47,15 @@ def test_fastapi_s_description_is_not_served(client: TestClient, path: str) -> N
 
 
 def test_an_error_is_a_problem(make_settings: Any, secrets: ApiSecrets) -> None:
-    app = create_app(make_settings(), secrets, read_catalogs())
+    settings = make_settings()
+    app = create_app(settings, secrets, read_catalogs())
 
-    @app.get("/broken")
+    @app.get("/app/broken")
     async def broken() -> None:
         raise RuntimeError("a bug")
 
-    response = TestClient(app, raise_server_exceptions=False).get("/broken")
+    client = TestClient(app, base_url=settings.app_api.address, raise_server_exceptions=False)
+    response = client.get("/app/broken")
     assert response.status_code == 500
     assert response.json() == {
         "type": "about:blank",

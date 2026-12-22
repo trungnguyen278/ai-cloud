@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MIT
+import re
 import shutil
 from pathlib import Path
 
@@ -15,8 +16,15 @@ from ai_cloud.shared.config import (
 
 ENVIRONMENTS = available_environments(default_config_dir())
 # What a deployment gives in its own local.toml: values for one deployment are never committed
-# (AGENTS.md). Production's devices need the address they reach it at.
-DEPLOYMENTS = {"production": {"devices": {"server": "https://cloud.example"}}}
+# (AGENTS.md). Production's names (ADR-0022, decision 5): the public pages', the app's, and the
+# one that its devices reach it at; and the app that its pages open.
+DEPLOYMENTS = {
+    "production": {
+        "app_api": {"address": "https://api.cloud.example"},
+        "accounts": {"join": {"address": "https://cloud.example", "app_id": "com.example.app"}},
+        "devices": {"server": "https://device.cloud.example"},
+    }
+}
 
 
 @pytest.fixture
@@ -37,7 +45,18 @@ def test_every_environment_is_complete(environment: str, config_dir: Path) -> No
     CloudSettings.from_config(config)
 
 
-def test_production_needs_the_address_its_devices_use(config_dir: Path) -> None:
-    # Otherwise it would give devices an address of a developer's machine.
-    with pytest.raises(ConfigError, match=r"devices\.server"):
-        CloudSettings.from_config(load_config("production", config_dir))
+@pytest.mark.parametrize(
+    "name",
+    ["app_api.address", "accounts.join.address", "accounts.join.app_id", "devices.server"],
+)
+def test_production_needs_its_own_names(config_dir: Path, name: str) -> None:
+    # Otherwise it would serve, and give devices and invitations, the names of a developer's
+    # machine, and open the development app.
+    *tables, key = name.split(".")
+    config = deep_merge(load_config("production", config_dir), DEPLOYMENTS["production"])
+    table = config
+    for each in tables:
+        table = table[each]
+    del table[key]
+    with pytest.raises(ConfigError, match=re.escape(name)):
+        CloudSettings.from_config(config)

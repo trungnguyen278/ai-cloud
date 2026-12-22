@@ -38,6 +38,6 @@ def router(
     authenticated = Annotated[Principal, Depends(principal)]
     routes = APIRouter()
     routes.include_router(account_routes(accounts, authenticated, development=development))
-    routes.include_router(home_routes(homes, authenticated))
+    routes.include_router(home_routes(homes, authenticated, join.address))
     routes.include_router(join_routes(join, catalogs))
     return routes

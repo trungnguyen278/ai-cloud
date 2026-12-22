@@ -2,10 +2,12 @@
 """The devices' table of the configuration, ``[devices]`` (the app API's Settings)."""
 
 from typing import Annotated, Self
+from urllib.parse import urlsplit
 
-from pydantic import Field, model_validator
+from pydantic import AfterValidator, Field, model_validator
 
 from ai_cloud.shared.config import Settings
+from ai_cloud.shared.hostnames import hostname
 from ai_cloud.shared.rates import AddressRateSettings, RateSettings
 
 # Bounds the app API sets on what the cloud answers (platform/protocols/app/schema.json).
@@ -86,10 +88,21 @@ class LinkSettings(Settings):
         return self
 
 
+def _server(value: str) -> str:
+    """``value``, if it names a host that a request can give: a device appends its paths to it,
+    after dropping a trailing slash (platform/protocols/cloud/README.md, Tokens), and the cloud
+    serves them on that name (entry/hosts.py)."""
+    if hostname(urlsplit(value).netloc) is None:
+        raise ValueError("the address names no host that a request can give")
+    return value
+
+
 class DevicesSettings(Settings):
     # The address that devices use to reach the cloud, which the app passes on at set-up:
     # their registrations name it as their audience (the app API's server).
-    server: Annotated[str, Field(pattern=_SERVER_PATTERN, max_length=_SERVER_MAX)]
+    server: Annotated[
+        str, Field(pattern=_SERVER_PATTERN, max_length=_SERVER_MAX), AfterValidator(_server)
+    ]
     # Seconds a challenge to register a device is valid (challenge_lifetime).
     challenge_lifetime: Annotated[int, Field(ge=1, le=_CHALLENGE_RESPONSE_MAX)]
     # How many challenges an account gets (challenge_rate).

@@ -13,6 +13,7 @@ from typing import Any
 
 import httpx2
 import pytest
+from examples import unaccounted
 from pydantic import ValidationError
 from releases import example
 
@@ -31,6 +32,15 @@ CHOOSING = json.loads(
 )["vectors"]
 STABLE = "https://updates.test/v1/stable.json"
 BETA = "https://updates.test/v1/beta.json"
+# The update channels' examples, each the file of a channel, and a test that reads each.
+REPLAYED = {
+    "stable.json": "updates/test_channels.py::test_each_channel_s_file_offers_its_releases",
+    "beta.json": "updates/test_channels.py::test_each_channel_s_file_offers_its_releases",
+}
+
+
+def test_every_channel_example_is_read() -> None:
+    assert unaccounted("updates", REPLAYED, {}) == []
 
 
 def release(version: str, **more: Any) -> dict[str, Any]:
