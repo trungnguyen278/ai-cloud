@@ -88,7 +88,8 @@ batch_size = 1000
 retention = 604_800
 # Seconds between two sweeps of what is past the retention.
 sweep_interval = 3600
-# Seconds the relay and the consumers wait after PostgreSQL or Redis failed them.
+# Seconds the relay and the consumers wait after any failure, whatever failed them, before they
+# try again.
 reconnect_delay = 5
 # Seconds a consumer waits for a new event in one read, before it looks for retries again,
 # or sees that it must stop: less than [redis] timeout, which would cut the read short.

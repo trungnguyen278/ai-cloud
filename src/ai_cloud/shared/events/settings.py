@@ -22,7 +22,8 @@ class EventsSettings(Settings):
     retention: Annotated[float, Field(gt=0)]
     # Seconds between two sweeps of what is past the retention.
     sweep_interval: Annotated[float, Field(gt=0)]
-    # Seconds the relay and the consumers wait after PostgreSQL or Redis failed them.
+    # Seconds the relay and the consumers wait after any failure, whatever failed them, before
+    # they try again.
     reconnect_delay: Annotated[float, Field(gt=0)]
     # Seconds a consumer waits for a new event in one read.
     read_wait: Annotated[float, Field(gt=0)]
