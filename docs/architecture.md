@@ -42,7 +42,7 @@ The same package runs as three processes, each started by its own entry point:
 | `agent` | A LiveKit Agents worker: one job per conversation, in its room | more workers, among which LiveKit spreads the jobs |
 | `worker` | Background work: delivering domain events, schedules (sweeping what is past its time, reminders, rollouts, memory upkeep), notifications | more workers on the queue |
 
-`migrate` runs once for each deployment, before the new processes start: it brings each module's tables to its newest migration ([ADR-0008](decisions/0008-data-and-tokens.md)).
+`migrate` runs once for each deployment, after the old processes stop and before the new ones start: it brings each module's tables to its newest migration ([ADR-0008](decisions/0008-data-and-tokens.md)).
 
 ## Modules
 
@@ -174,11 +174,11 @@ The api serves one page to a browser, `/join`, which an invitation's link opens 
 
 ## Deployment
 
-- **Containers:** `api`, `agent`, `worker`, the LiveKit server, PostgreSQL, Redis and a reverse proxy.
-  - Docker Compose runs them on one host to start, as Luni Cloud did.
+- **Containers:** `api`, `agent`, `worker`, the LiveKit server, PostgreSQL, Redis, and the tunnel's connector, cloudflared, which is the api's proxy.
+  - Docker Compose runs them on one host to start, as Luni Cloud did: [`deploy/`](../deploy/README.md) holds the production deployment, its image and the tunnel's routes. `migrate` runs once the old `api` and `worker` have stopped.
   - The same images run later on a rented server or on Kubernetes.
 - **Phase one** runs on a machine at home, reached through a Cloudflare Tunnel (HTTPS and WebSockets only), with media through LiveKit Cloud's free plan. No port opens at home ([ADR-0004](decisions/0004-hosting.md)). Devices at home would talk through a LiveKit server at home instead, and reach the cloud on the home network: proposed in [ADR-0007](decisions/0007-media-at-home.md).
-  - **The tunnel's ingress** is `http://` or `https://`, to the reverse proxy. cloudflared then copies a WebSocket's bytes each way once the origin answers `101`, and frames pass as they came: `proxyHTTPRequest` in `proxy/proxy.go` hands the connection to `stream.Pipe`, one `cfio.Copy` a direction in `stream/stream.go` ([cloudflared](https://github.com/cloudflare/cloudflared), `master`, read 2026-11-23). A `tcp://` or `ssh://` ingress would carry TCP inside a WebSocket of cloudflared's own instead (`websocket/connection.go`), which reads whole messages and sends Pings every 54 s.
+  - **The tunnel's ingress** is `http://`, to the api over Compose's network, and keeps the `Host` that the client sent, by which the api routes. cloudflared then copies a WebSocket's bytes each way once the origin answers `101`, and frames pass as they came: `proxyHTTPRequest` in `proxy/proxy.go` hands the connection to `stream.Pipe`, one `cfio.Copy` a direction in `stream/stream.go` ([cloudflared](https://github.com/cloudflare/cloudflared), `master`, read 2026-11-23). A `tcp://` or `ssh://` ingress would carry TCP inside a WebSocket of cloudflared's own instead (`websocket/connection.go`), which reads whole messages and sends Pings every 54 s.
   - **The edge is closed source.** Cloudflare's [WebSockets](https://developers.cloudflare.com/network/websockets/) page says nothing of whether its edge splits or joins fragments, or sends or answers Pings (read 2026-11-23). The cloud link's Frames stay enforced, with 1008 past them ([ADR-0012](decisions/0012-what-one-device-can-exhaust.md)). Before production, a test through a real tunnel, from a client built as the device's is (aiohttp), sends messages whole and in fragments, under 1 KiB among them, and Pings at the rate the link allows; the `api`'s logs show what came, and a session that ends `flooded` there names the edge.
   - **The edge's idle timeout.** Cloudflare closes a WebSocket "when no data is transmitted in either direction for a period of time", gives no value, and asks for a heartbeat (WebSockets). Its [connection limits](https://developers.cloudflare.com/fundamentals/reference/connection-limits/) give a proxy read timeout of 125 s and an idle timeout of 900 s, the shorter of a Tunnel's and the edge's applying (read 2026-11-23); about 100 s for WebSockets comes from community reports only, unconfirmed. The device's `ping` every `[devices.link] ping_interval`, 20 s, and the cloud's `pong` are text messages, data whatever the edge makes of WebSocket's own Pings, so a quiet session sends some every 20 s, a fifth of 100 s: the interval stays well under it. Cloudflare's restarts end WebSockets too (WebSockets), and the device connects again (the cloud link's Resuming a session).
 - **Environments:** development, with simulated providers and no accounts; production.
@@ -206,7 +206,7 @@ How each part grows, should the project grow a lot. None of it changes a module'
 
 | Part | To start | When it grows |
 |---|---|---|
-| `api` | One replica | More replicas, behind the proxy |
+| `api` | One replica, behind cloudflared | More replicas, behind a reverse proxy between the tunnel and them |
 | `agent` | One worker | More workers, among which LiveKit spreads the jobs |
 | LiveKit | One server | A cluster, then servers in several regions. Each conversation's start already names the server the device joins, so it can choose by region. |
 | PostgreSQL | One database, a schema per module | A connection pooler and read replicas; a module's schema moved to a database of its own; then tables sharded by home |
@@ -231,7 +231,7 @@ ai-cloud/
 ├── config/              base.toml, and one file per environment
 ├── locales/             the texts that people read, one catalog per language
 ├── tests/               per module, and end to end against a simulated device
-├── deploy/              Compose files and container images
+├── deploy/              Compose files: development's stores, and the production deployment
 └── docs/
 ```
 

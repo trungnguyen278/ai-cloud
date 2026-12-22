@@ -156,6 +156,17 @@ The linters and the tests the README lists, as CI runs them. A failing check is 
 - A replay sends what an example leaves out where it says "and so on", by the rule that the example gives, and each of a device's messages once the one before is handled: `update.json`'s progress, sent at once, overflowed the session's backlog.
 - A test calls the name that its paths are served at (`entry/hosts.py`): the api's for `/app/`, the devices' for `/device/`, the public pages' for the rest. Starlette's `TestClient` takes it as `base_url`, but its `websocket_connect` does not, and sends `testserver`, which the cloud refuses: a WebSocket test gives a whole `ws://<name>/...` address. A served cloud's connection goes to `127.0.0.1` with the name as its `Host` (websockets' `connect(..., host=...)`).
 
+### The deployment (deploy/)
+
+- Nothing publishes a port, and the stores stay on the internal network, which cloudflared is not on (`tests/test_deploy.py`).
+- A container's check exits with `0` or `1` only, whatever fails it, a bad configuration too: Docker reserves `2`. Docker kills a check that outlasts its `timeout`, so the check's own wait is shorter, and its error says what failed (the Dockerfile reference, HEALTHCHECK).
+- Each check or probe of the api sends one of its configured names as `Host`: it answers `400` to any other.
+- A service that takes a secret drawn from a variable is not `read_only`: Compose copies the secret into its container, and refuses to in a read-only one (compose's `pkg/compose/secrets.go`), which only `up` shows, not `config`.
+- A secret that Compose takes from a variable stops `up` when the variable is unset, with an error that names it, and is no file at all when the variable is empty (compose's `pkg/compose/secrets.go`); `docker compose config` says neither. Each service refuses a missing or empty one itself: `redis-server --requirepass ""` would run without a password.
+- A change to `deploy/.env` reaches a service only through `up -d --wait --force-recreate <services>` (deploy/README.md): Compose writes a secret into a container when it starts it, and makes a container again only when its configuration's hash changes, which holds the names of its secrets, not their values (compose's `internal/confighash`). `up -d` alone keeps the old value running.
+- A setting that a library reinterprets without a word is checked when the process starts: uvicorn keeps a malformed proxy address as a literal that no peer matches, and so trusts no proxy.
+- A migration runs once the old `api` and `worker` have stopped (deploy/README.md): a plain `CREATE INDEX` holds the table's writes while it builds. Once a deployment cannot stop them, an index on a table with rows is built `CONCURRENTLY`, outside the migration's transaction.
+
 ### Repository rules (CONTRIBUTING.md, AGENTS.md)
 
 - English everywhere; SPDX header on new source files; no personal or machine-specific values; no product name.

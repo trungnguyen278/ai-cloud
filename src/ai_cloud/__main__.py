@@ -5,7 +5,8 @@ Each process role runs from the same package (docs/decisions/0001-architecture.m
 ``api`` serves, ``worker`` relays the modules' events and hands them to their consumers,
 and ``migrate`` brings the database's tables up to date before a deployment's processes
 start. ``lowest`` shows or changes the lowest versions that the cloud allows, while it runs;
-``signing-key`` makes a key for the cloud's tokens.
+``health`` checks the api on this machine, for its container; ``signing-key`` makes a key for
+the cloud's tokens.
 """
 
 import argparse
@@ -18,7 +19,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from ai_cloud import software_version
-from ai_cloud.entry import api, lowests, migrate, worker
+from ai_cloud.entry import api, health, lowests, migrate, worker
 from ai_cloud.entry.settings import CloudSettings
 from ai_cloud.shared.catalog import CatalogError, read_catalogs
 from ai_cloud.shared.config import CONFIG_DIR_ENV, ConfigError, load_config
@@ -36,13 +37,17 @@ log = logging.getLogger("ai_cloud")
 def main(argv: Sequence[str] | None = None) -> int:
     """Run a command; return the exit status (0: done, or stopped normally; 1: no such lowest
     to clear; 2: a bad configuration or catalog, or a lowest that the cloud cannot hold devices to).
-    uvicorn exits with 3 itself when the api cannot start serving."""
+    uvicorn exits with 3 itself when the api cannot start serving. ``health`` exits with 1 for
+    whatever fails it, a bad configuration too, as a container's check must: Docker reserves 2."""
     args = _parse_args(argv)
     if args.command == "signing-key":
         print(json.dumps({"keys": [new_signing_key()]}, indent=2))
         return 0
     try:
         settings = CloudSettings.from_config(load_config(args.environment, args.config_dir))
+        if args.command == "health":
+            health.check(settings)
+            return 0
         if args.command == "api":
             secrets = api.ApiSecrets.read()
             catalogs = read_catalogs()
@@ -51,9 +56,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             url = read_secret(DATABASE_URL_ENV)
             database_url(url)
-    except (ConfigError, CatalogError) as error:
+    except (ConfigError, CatalogError, health.Unhealthy) as error:
         print(f"error: {error}", file=sys.stderr)
-        return 2
+        return 1 if args.command == "health" else 2
     configure_logging(settings.logging)
     if args.command == "lowest":
         return _lowest(url, settings, args)
@@ -102,6 +107,9 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         ),
         "lowest": commands.add_parser(
             "lowest", help="show or change the lowest versions that the cloud allows"
+        ),
+        "health": commands.add_parser(
+            "health", help="check that the api on this machine serves, for its container"
         ),
     }
     for role in roles.values():

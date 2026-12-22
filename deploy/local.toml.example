@@ -1,0 +1,25 @@
+# The production deployment's own configuration, over config/base.toml and
+# config/environments/production.toml. Copy this file to deploy/local.toml, which git ignores;
+# deploy/compose.production.yaml gives it to the cloud's processes.
+#
+# The names are the project's (ai-platform's ADR-0022, decisions 1 and 4): each of the three
+# addresses serves its own paths, and the api answers 400 to a request for any other name.
+
+[app_api]
+# The app API's, which the app reaches.
+address = "https://api.orbitai.io.vn"
+
+[accounts.join]
+# The public pages': /join and the files that open the app.
+address = "https://orbitai.io.vn"
+# The released app's identifier.
+app_id = "vn.io.orbitai.app"
+# The app's identities, which the files that open it name: until they are set, the two files
+# answer 404. The Apple Team ID, and the SHA-256 of the Play app-signing certificate, as Play
+# Console shows them.
+# apple_team = ""
+# android_fingerprints = []
+
+[devices]
+# The cloud link's, which devices keep from their set-up.
+server = "https://device.orbitai.io.vn"

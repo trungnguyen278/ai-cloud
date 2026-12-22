@@ -24,13 +24,13 @@ ai-cloud/
 ├── config/        base.toml, and a file per environment
 ├── locales/       The texts that people read: a catalog per language, English the source
 ├── tests/         The tests, by package
-├── deploy/        Compose files: PostgreSQL and Redis for development
+├── deploy/        Compose files: PostgreSQL and Redis for development, and production's
 ├── docs/          The architecture, decision records (ADRs) and the dev log
 ├── platform/      ai-platform, pinned: the protocols, and the decisions that span the repositories
 └── .claude/       Task checklists for AI assistants (see AGENTS.md)
 ```
 
-The code's layout is set in the [architecture](docs/architecture.md#repository-layout). Clone with `git clone --recurse-submodules`, or run `git submodule update --init` after a plain clone.
+The code's layout is set in the [architecture](docs/architecture.md#repository-layout). The production deployment, its image and its tunnel are in [deploy/](deploy/README.md). Clone with `git clone --recurse-submodules`, or run `git submodule update --init` after a plain clone.
 
 ## Development
 

@@ -23,7 +23,7 @@ from fastapi import FastAPI
 
 from ai_cloud.accounts.api import Accounts
 from ai_cloud.devices.api import LINK_VERSION, MAX_MESSAGE, Devices
-from ai_cloud.entry.hosts import HostRouting, Kind, names
+from ai_cloud.entry.hosts import HostRouting, addresses, names
 from ai_cloud.entry.settings import CloudSettings
 from ai_cloud.entry.websocket import WebSocketProtocol
 from ai_cloud.shared import problems
@@ -121,14 +121,7 @@ def create_app(settings: CloudSettings, secrets: ApiSecrets, catalogs: Catalogs)
     # The app API's, which the cloud link's token endpoint, which names none, keeps too.
     app.add_middleware(BodyLimit, limit=MAX_BODY)
     # Outermost, as the last added: a name that is not the cloud's reaches nothing else.
-    served = names(
-        [
-            (Kind.PAGES, settings.accounts.join.address),
-            (Kind.APP, settings.app_api.address),
-            (Kind.DEVICES, settings.devices.server),
-        ]
-    )
-    app.add_middleware(HostRouting, served=served)
+    app.add_middleware(HostRouting, served=names(addresses(settings)))
     app.include_router(accounts.router)
     app.include_router(devices.router)
 

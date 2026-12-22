@@ -1,0 +1,14 @@
+# Only what the image runs, named one by one: a file that is not named here, such as .env or
+# a local.toml, never reaches the build.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!src
+!config/base.toml
+!config/environments
+!locales
+!platform/LICENSE
+!platform/protocols
+**/__pycache__
