@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 """The devices' control channels: each connection's session, from the device's hello to its
-end, and what a replica of the api does for the sessions it holds (the cloud link 3.12,
+end, and what a replica of the api does for the sessions it holds (the cloud link 3.14,
 platform/protocols/cloud/README.md; docs/decisions/0011-control-channels.md,
 docs/decisions/0013-resuming-sessions.md, docs/decisions/0014-updates.md and
 docs/decisions/0015-update-notices-and-requests.md).

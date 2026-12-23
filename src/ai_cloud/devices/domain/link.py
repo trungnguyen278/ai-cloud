@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""The control channel's session, as the cloud link 3.12 has it, without I/O
+"""The control channel's session, as the cloud link 3.14 has it, without I/O
 (platform/protocols/cloud/README.md: The control channel, Staying connected, Resuming a
 session, Messages, The session, Errors, Updates, Update notices, Update requests, A device
 that lost its data, Update required).
@@ -18,6 +18,12 @@ its first hello set, with what each side sent after the other's ``received`` sen
 The cloud refuses a hello below the lowest version that it allows, of the link or of the
 device's software, with ``bye`` ``update_required``, and keeps what the device said it is and
 how its updates go all the same (Update required; docs/decisions/0014-updates.md).
+
+A hello comes before the session's version is agreed, so that its fields keep the meaning
+that every minor of its major reads, as ``progress`` does since 3.14 (The session, hello;
+Updates). The cloud reads it at the minor that it names, which comes to reading it at the
+lower of that and its own: each rule that a minor added holds from that minor, at or below
+the cloud's own (``CHANNELS_MINOR``, ``CHOICES_MINOR``).
 
 A device's report of its updates names the choices that it holds only as its defaults, since
 3.12. The cloud keeps those that it does not name, its owner's, apart from the report, and its
@@ -46,7 +52,7 @@ from ai_cloud.shared.protocols import Schema, Unreadable, read_json
 
 # Fixed by the cloud link (platform/protocols/cloud/README.md).
 PROTOCOL = "cloud"  # its schema, platform/protocols/cloud/schema.json
-MAJOR, MINOR = 3, 13  # the version the cloud speaks
+MAJOR, MINOR = 3, 14  # the version the cloud speaks
 # Update required: the handshake of a major that the cloud no longer speaks gets 410 Gone.
 GONE = "This version of the cloud link is no longer spoken: update the device."
 
