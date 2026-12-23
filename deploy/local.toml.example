@@ -20,6 +20,10 @@ app_id = "vn.io.orbitai.app"
 # apple_team = ""
 # android_fingerprints = []
 
+# No [livekit]: this deployment names no LiveKit server, so its cloud offers no Drop In,
+# whatever its switch. Where production's server runs, and how its keys reach the api and the
+# worker, is the owner's choice (docs/decisions/0021-livekit-rooms.md, Open).
+
 [devices]
 # The cloud link's, which devices keep from their set-up.
 server = "https://device.orbitai.io.vn"

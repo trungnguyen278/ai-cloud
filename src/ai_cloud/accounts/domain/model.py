@@ -208,6 +208,8 @@ class Membership:
     role: Role
     # Whether they may change the home and what is in it (may_manage).
     manages: bool
+    # The home's name for them, which a Drop In keeps as it was then.
+    display_name: str
 
 
 @dataclass(frozen=True)

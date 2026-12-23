@@ -13,8 +13,15 @@ from uuid import UUID
 
 from redis.asyncio import Redis
 
-from ai_cloud.devices.domain.link import Claim, Handing, Keeping, Record
-from ai_cloud.devices.domain.requests import TYPES, Answered, DeviceRequest, Relayed, Reply
+from ai_cloud.devices.domain.link import CONVERSATION_START, Claim, Handing, Keeping, Record
+from ai_cloud.devices.domain.requests import (
+    TYPES,
+    Answered,
+    ConversationStart,
+    DeviceRequest,
+    Relayed,
+    Reply,
+)
 
 PREFIX = "devices:assertion:"
 
@@ -465,6 +472,13 @@ def _relayed(said: dict[str, object]) -> Relayed:
         id=UUID(str(said["id"])),
         device_id=UUID(str(said["device"])),
         connection=UUID(str(said["connection"])),
-        request=DeviceRequest(request["type"], version, automatic, channel, on),
+        request=DeviceRequest(
+            request["type"],
+            version,
+            automatic,
+            channel,
+            on,
+            ConversationStart.read(request) if request["type"] == CONVERSATION_START else None,
+        ),
         asker=UUID(str(said["asker"])),
     )

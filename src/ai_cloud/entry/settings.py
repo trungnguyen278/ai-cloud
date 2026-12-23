@@ -13,11 +13,13 @@ from pydantic import AfterValidator, Field, model_validator
 
 from ai_cloud.accounts.api import AccountsSettings
 from ai_cloud.devices.api import DevicesSettings
+from ai_cloud.drop_ins.api import DropInsSettings
 from ai_cloud.shared.app_api import AppApiSettings
 from ai_cloud.shared.config import Settings
 from ai_cloud.shared.database import DatabaseSettings
 from ai_cloud.shared.events import EventsSettings
 from ai_cloud.shared.jose import TokenSettings
+from ai_cloud.shared.livekit import LiveKitSettings
 from ai_cloud.shared.logs import LoggingSettings
 from ai_cloud.shared.redis import RedisSettings
 from ai_cloud.shared.sweeps import SweepsSettings
@@ -86,12 +88,14 @@ class CloudSettings(Settings):
     logging: LoggingSettings
     database: DatabaseSettings
     redis: RedisSettings
+    livekit: LiveKitSettings
     tokens: TokenSettings
     events: EventsSettings
     sweeps: SweepsSettings
     app_api: AppApiSettings
     accounts: AccountsSettings
     devices: DevicesSettings
+    drop_ins: DropInsSettings
     updates: UpdatesSettings
 
     @model_validator(mode="after")
@@ -99,4 +103,13 @@ class CloudSettings(Settings):
         # Redis's client would cut a longer read short, as if Redis had failed.
         if self.events.read_wait >= self.redis.timeout:
             raise ValueError("events.read_wait must be less than redis.timeout")
+        return self
+
+    @model_validator(mode="after")
+    def _requests_end_before_their_drop_ins_are_abandoned(self) -> Self:
+        # The sweep would end a Drop In that a request still waits for.
+        if self.drop_ins.abandoned_after <= self.devices.device_answer_timeout:
+            raise ValueError(
+                "drop_ins.abandoned_after must be longer than devices.device_answer_timeout"
+            )
         return self

@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from rooms import KEYS as LIVEKIT_KEYS
 from starlette.testclient import WebSocketDenialResponse
 from starlette.types import Message, Scope
 
@@ -46,6 +47,7 @@ def cloud(make_settings: Any, jwk_set: Callable[[int], str]) -> Cloud:
         "postgresql://cloud@127.0.0.1:1/cloud",
         "redis://127.0.0.1:1/0",
         SigningKeys.from_jwk_set(jwk_set(1)),
+        LIVEKIT_KEYS,
     )
     app = create_app(settings, secrets, read_catalogs())
     return lambda address: TestClient(app, base_url=address)

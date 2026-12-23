@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 from events_module import EVENTS, until
+from rooms import KEYS as LIVEKIT_KEYS
 
 from ai_cloud.accounts.api import OUTBOX, HomeDeleted
 from ai_cloud.entry import worker
@@ -18,16 +19,27 @@ from ai_cloud.entry.worker import STOP_SIGNALS, WorkerSecrets, serve
 from ai_cloud.shared.config import ConfigError
 from ai_cloud.shared.database import create_engine
 from ai_cloud.shared.events import Consumer, Event
+from ai_cloud.shared.livekit import LiveKitKeys
+from ai_cloud.shared.redis import create_redis
 from ai_cloud.shared.sweeps import Sweep
 
 # Connections open as they are first used: the tests that name these reach neither.
 DATABASE = "postgresql://cloud:hunter2@127.0.0.1:1/cloud"
 REDIS = "redis://:hunter2@127.0.0.1:1/0"
+LIVEKIT = {"AI_CLOUD_LIVEKIT_API_KEY": "key", "AI_CLOUD_LIVEKIT_API_SECRET": "hunter2"}
 
 
-def test_the_secrets_are_read_and_checked() -> None:
-    secrets = WorkerSecrets.read({"AI_CLOUD_DATABASE_URL": DATABASE, "AI_CLOUD_REDIS_URL": REDIS})
-    assert (secrets.database_url, secrets.redis_url) == (DATABASE, REDIS)
+def test_the_secrets_are_read_and_checked(make_settings: Any) -> None:
+    settings = make_settings()
+    both = {"AI_CLOUD_DATABASE_URL": DATABASE, "AI_CLOUD_REDIS_URL": REDIS}
+    secrets = WorkerSecrets.read(settings, both | LIVEKIT)
+    assert secrets == WorkerSecrets(DATABASE, REDIS, LiveKitKeys("key", "hunter2"))
+    # A configuration that names no LiveKit server reads no keys of one.
+    unnamed = make_settings(livekit={"url": "", "api_url": ""})
+    assert WorkerSecrets.read(unnamed, both).livekit is None
+    with pytest.raises(ConfigError, match="AI_CLOUD_LIVEKIT_API_KEY") as caught:
+        WorkerSecrets.read(settings, both | {"AI_CLOUD_LIVEKIT_API_SECRET": "hunter2"})
+    assert "hunter2" not in str(caught.value)
     for environ, problem in (
         ({"AI_CLOUD_REDIS_URL": REDIS}, "AI_CLOUD_DATABASE_URL"),
         ({"AI_CLOUD_DATABASE_URL": DATABASE}, "AI_CLOUD_REDIS_URL"),
@@ -44,7 +56,7 @@ def test_the_secrets_are_read_and_checked() -> None:
         ),
     ):
         with pytest.raises(ConfigError, match=problem) as caught:
-            WorkerSecrets.read(environ)
+            WorkerSecrets.read(settings, environ | LIVEKIT)
         assert "hunter2" not in str(caught.value)
 
 
@@ -69,10 +81,12 @@ async def test_the_worker_relays_and_consumes_until_it_is_stopped(
     running = asyncio.create_task(
         serve(
             settings,
-            WorkerSecrets(database, redis_url),
+            WorkerSecrets(database, redis_url, LIVEKIT_KEYS),
             stop,
-            consumers=lambda _settings, _engine, _redis: [consumer],
-            sweeps=lambda _settings, _engine: [Sweep("tests.rows", 3600, removing)],
+            consumers=lambda _settings, _engine, _redis, _livekit: [consumer],
+            sweeps=lambda _settings, _engine, _redis, _livekit: [
+                Sweep("tests.rows", 3600, removing)
+            ],
             heartbeat=beat,
         )
     )
@@ -115,7 +129,7 @@ async def test_a_worker_that_cannot_write_its_heartbeat_fails_at_once(
     if heartbeat is None:
         monkeypatch.setattr(tempfile, "tempdir", str(gone))
     stop = asyncio.Event()
-    secrets = WorkerSecrets(DATABASE, REDIS)
+    secrets = WorkerSecrets(DATABASE, REDIS, LIVEKIT_KEYS)
     with pytest.raises(FileNotFoundError):
         await asyncio.wait_for(serve(make_settings(), secrets, stop, heartbeat=heartbeat), 5)
 
@@ -125,11 +139,14 @@ async def test_the_worker_runs_every_module_s_sweeps(make_settings: Any) -> None
     settings = make_settings(
         accounts={"sweeps": {"idle_sessions": 1, "expired_invitations": 2, "first_answers": 3}},
         devices={"sweeps": {"expired_challenges": 4, "first_answers": 5}},
+        drop_ins={"sweeps": {"abandoned": 6, "unstarted": 7, "orphans": 8}},
     )
     engine = create_engine(DATABASE, settings.database, "ai-cloud tests")
+    redis = create_redis(REDIS, settings.redis)
     try:
-        sweeps = worker.module_sweeps(settings, engine)
+        sweeps = worker.module_sweeps(settings, engine, redis, None)
     finally:
+        await redis.aclose()
         await engine.dispose()
     # Each with its own interval.
     assert [(sweep.name, sweep.interval) for sweep in sweeps] == [
@@ -138,6 +155,9 @@ async def test_the_worker_runs_every_module_s_sweeps(make_settings: Any) -> None
         ("accounts.first_answers", 3),
         ("devices.expired_challenges", 4),
         ("devices.first_answers", 5),
+        ("drop_ins.abandoned", 6),
+        ("drop_ins.unstarted", 7),
+        ("drop_ins.orphans", 8),
     ]
 
 
@@ -155,7 +175,7 @@ def test_a_signal_stops_the_worker(
         await asyncio.wait_for(stop.wait(), 5)
 
     monkeypatch.setattr(worker, "serve", told_to_stop)
-    worker.run(make_settings(), WorkerSecrets(DATABASE, REDIS))
+    worker.run(make_settings(), WorkerSecrets(DATABASE, REDIS, LIVEKIT_KEYS))
     # What handled the signal before handles it again.
     assert signal.getsignal(signum) == before
     [stopping] = [r for r in caplog.records if r.getMessage() == "the worker process stops"]

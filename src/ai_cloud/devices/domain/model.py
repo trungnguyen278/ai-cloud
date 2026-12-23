@@ -293,6 +293,32 @@ class Device:
 
 
 @dataclass(frozen=True)
+class Target:
+    """What the cloud knows of a device that a person of its home would drop in on, in the
+    order in which the app API 1.17 answers its problems (Dropping in)."""
+
+    device_id: UUID
+    # Its name, if it has one, which the Drop In's record keeps as it was then.
+    name: str | None
+    # Whether it takes Drop Ins (takes_drop_ins); then whether its setting is on, and whether
+    # its owner allows its privacy class, as it last reported.
+    takes: bool
+    on: bool
+    allowed: bool
+    # The connection that holds its session, if its control channel is open.
+    connection: UUID | None
+
+
+@dataclass(frozen=True)
+class Held:
+    """The conversation that the cloud holds with a device, as the module that opened it keeps
+    it: whether the device has joined its room yet."""
+
+    conversation: UUID
+    started: bool
+
+
+@dataclass(frozen=True)
 class Shown:
     """A device as the app sees it: the registry's record, whether its control channel is
     open now, and whether it must update."""

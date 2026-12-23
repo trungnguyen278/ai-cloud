@@ -16,11 +16,14 @@ import pytest
 import yaml
 from app_api import ADDRESS, Cloud
 from docker.errors import DockerException
+from rooms import KEYS as LIVEKIT_KEYS
+from rooms import Rooms
 from sqlalchemy import text
 from testcontainers.community.postgres import PostgresContainer
 from testcontainers.community.redis import RedisContainer
 
 from ai_cloud.__main__ import ENVIRONMENT_ENV
+from ai_cloud.entry import api
 from ai_cloud.entry.api import ApiSecrets, create_app
 from ai_cloud.entry.migrate import MODULES, migrate
 from ai_cloud.entry.settings import CloudSettings
@@ -140,16 +143,26 @@ def redis_url(redis_container: RedisContainer) -> Iterator[str]:
 
 @pytest.fixture
 async def make_cloud(
-    database: str, redis_url: str, make_settings: Any, jwk_set: Callable[[int], str]
+    database: str,
+    redis_url: str,
+    make_settings: Any,
+    jwk_set: Callable[[int], str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncIterator[MakeCloud]:
     """Serve an api with these changes to the development settings, and give an app that
-    reaches it."""
+    reaches it; its LiveKit server's rooms are ``rooms``, if given, kept in memory."""
     opened: list[tuple[AbstractAsyncContextManager[None], httpx2.AsyncClient]] = []
 
-    async def make(*, keys: SigningKeys | None = None, **changes: Any) -> Cloud:
+    async def make(
+        *, keys: SigningKeys | None = None, rooms: Rooms | None = None, **changes: Any
+    ) -> Cloud:
         keys = keys or SigningKeys.from_jwk_set(jwk_set(1))
         settings = make_settings(**changes)
-        app = create_app(settings, ApiSecrets(database, redis_url, keys), read_catalogs())
+        secrets = ApiSecrets(database, redis_url, keys, LIVEKIT_KEYS)
+        with monkeypatch.context() as patched:
+            if rooms is not None:
+                patched.setattr(api, "livekit_client", lambda *_: rooms)
+            app = create_app(settings, secrets, read_catalogs())
         lifespan = app.router.lifespan_context(app)
         await lifespan.__aenter__()
         transport = httpx2.ASGITransport(app=app, client=(ADDRESS, 50000))

@@ -29,6 +29,19 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
       - name: Install, exactly as uv.lock has it
         run: uv sync --locked
+      # For the tests of the cloud's client of LiveKit (tests/rooms.py), as ai-robot's CI runs
+      # one: the release's own binary, checked against its checksums.txt (v1.14.1, 2026-12-16,
+      # read 2026-12-24).
+      - name: LiveKit server
+        env:
+          VERSION: "1.14.1"
+          SHA256: 29343c0fec9fd0ef87e68fd339eb7aae4b8c9c22217db7b5695bb0290f91eb54
+        run: |
+          archive="$RUNNER_TEMP/livekit.tar.gz"
+          curl -sSfL -o "$archive" "https://github.com/livekit/livekit/releases/download/v${VERSION}/livekit_${VERSION}_linux_amd64.tar.gz"
+          echo "${SHA256}  ${archive}" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" livekit-server
+          echo "LIVEKIT_SERVER=$RUNNER_TEMP/livekit-server" >> "$GITHUB_ENV"
       - name: Lint
         run: |
           uv run --locked ruff check .

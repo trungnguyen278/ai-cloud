@@ -78,6 +78,11 @@ CHOICES_MINOR = 12
 # A device's drop_in, drop_in.configure, and the hello's choices' drop_in: a hello "which a
 # cloud of before ignores", and the rest "only in a session of 3.15 or later" (Drop In).
 DROP_IN_MINOR = 15
+# The media of the conversations that the cloud opens: LiveKit's rooms, which a hello offers
+# in its media (Conversations, The room; docs/decisions/0021-livekit-rooms.md).
+LIVEKIT = "livekit"
+CONVERSATION_START = "conversation.start"
+CONVERSATION_END = "conversation.end"
 MAX_MESSAGE = 1 << 20  # Messages, Sizes: "A message holds up to 1 MiB of UTF-8"
 UNNUMBERED = frozenset({"hello", "ping", "pong", "reconnect", "bye"})  # Resuming, Numbers
 LARGEST_SEQ = 2**53 - 1  # $defs/seq: what a JSON number holds exactly
@@ -131,6 +136,23 @@ class Bye(StrEnum):
     # The device needs an update: its version of the link, or its software, is below the
     # lowest that the cloud allows (Update required).
     UPDATE_REQUIRED = "update_required"
+
+
+class EndReason(StrEnum):
+    """Why the cloud ends a conversation, as its conversation.end says (Conversations,
+    Ending): the reasons that the cloud gives. A device's own, the cloud keeps as it says
+    them."""
+
+    # The person of a Drop In hung up, or its record was deleted.
+    USER = "user"
+    # What allowed a Drop In went: the service's switch, the person's place in the home, the
+    # session of their app, or the device's place in the home. Since 3.15.
+    NOT_ALLOWED = "not_allowed"
+    # The cloud no longer knows the conversation.
+    LOST = "lost"
+    # Anything else: a Drop In that the device neither joined nor refused in time, one that a
+    # device's new session left out, or one whose room LiveKit closed.
+    ERROR = "error"
 
 
 class Code(StrEnum):
@@ -236,6 +258,9 @@ class DeviceHello:
     drop_in: DropIn | None
     # The conversation it is in, if it is in one.
     conversation: UUID | None
+    # Whether it holds conversations in the cloud's media: its hello says conversations, and
+    # offers livekit among its media (The session, hello).
+    conversations: bool
     # The session it resumes, if it resumes one.
     resume: Resume | None
     # The terms that a session's first hello sets, which a hello that resumes it keeps: its
@@ -344,7 +369,8 @@ def numbered(message: dict[str, Any], seq: int) -> str:
     return encode({"type": message["type"], "seq": seq, **message})
 
 
-_ENDING = encode({"type": "conversation.end"})[:-1]  # how a numbered conversation.end begins
+_ENDING = encode({"type": CONVERSATION_END})[:-1]  # how a numbered conversation.end begins
+_STARTING = encode({"type": CONVERSATION_START})[:-1]  # and a numbered conversation.start
 
 
 def ended(kept: Iterable[str]) -> set[UUID]:
@@ -352,6 +378,23 @@ def ended(kept: Iterable[str]) -> set[UUID]:
     Only a conversation.end is read whole: its beginning tells it, so that a resume does not
     parse every large message it sends again."""
     return {UUID(json.loads(text)["conversation"]) for text in kept if text.startswith(_ENDING)}
+
+
+def starts(kept: Iterable[str]) -> dict[UUID, int]:
+    """The conversations that the cloud's ``kept`` messages start, with the number of each
+    start, read as ``ended`` reads the ends."""
+    started: dict[UUID, int] = {}
+    for text in kept:
+        if text.startswith(_STARTING):
+            message = json.loads(text)
+            started[UUID(message["conversation"])] = message["seq"]
+    return started
+
+
+def conversation_end(conversation: UUID, reason: str) -> dict[str, Any]:
+    """The cloud's end of ``conversation``, for ``reason``, to number and send (Conversations,
+    Ending)."""
+    return {"type": CONVERSATION_END, "conversation": str(conversation), "reason": reason}
 
 
 def read_message(frame: str | bytes) -> Message | Unanswerable:
@@ -431,6 +474,7 @@ def read_hello(first: Message, schema: Schema) -> DeviceHello | Bye | Unanswerab
         update=None if update is None else read_update(update, minor),
         drop_in=None if drop_in is None else DropIn.read(drop_in),
         conversation=None if conversation is None else UUID(conversation),
+        conversations=message["conversations"] and LIVEKIT in message["media"],
         resume=None
         if resume is None
         # $defs/count is an integer, which JSON Schema also reads in a number such as 1.0.
@@ -499,8 +543,9 @@ def cloud_hello(
     """The cloud's hello in the session ``session`` of version ``minor``: a new one, or one
     resumed after the device's message ``received``. It gives the device back its owner's
     ``choices``, if there are any: those of its updates in a session of 3.12 or later, and its
-    Drop In setting in one of 3.15 or later. The cloud holds no conversations yet, and
-    subscribes to no event, in any session: a resumed one keeps them as they were."""
+    Drop In setting in one of 3.15 or later. The cloud holds conversations in a session of
+    3.15 or later, where it opens Drop Ins, and subscribes to no event: a resumed session
+    keeps them as they were, as its version keeps them."""
     given: dict[str, Any] = {}
     if choices is not None:
         if minor >= CHOICES_MINOR and (update := choices.update.fields()):
@@ -519,7 +564,7 @@ def cloud_hello(
         **said,
         "time": instant(now),
         "ping_interval": ping_interval,
-        "conversations": False,
+        "conversations": minor >= DROP_IN_MINOR,
         "events": [],
         **({"choices": given} if given else {}),
     }

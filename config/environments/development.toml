@@ -27,6 +27,14 @@ app_id = "vn.io.orbitai.app.dev"
 # Test people sign in without Google or Apple.
 enabled = true
 
+[livekit]
+# The LiveKit server of this machine, as `livekit-server --dev` runs it: on 127.0.0.1:7880, its
+# signal and its server API on the same port, with the API key devkey and the secret secret,
+# which .env.example gives (docs.livekit.io/transport/self-hosting/local, read 2026-12-24). A
+# device or a phone elsewhere on the network takes a wss:// address, which local.toml names.
+url = "ws://127.0.0.1:7880"
+api_url = "http://127.0.0.1:7880"
+
 [devices]
 # The address that devices use to reach the cloud, which the app passes on to them at
 # set-up, and which their registrations name: this machine's api, as [api] has it. A device

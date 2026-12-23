@@ -26,3 +26,4 @@ Each significant decision is a short file: context, decision, alternatives consi
 | [0018](0018-deployment-hardening.md) | The deployment, hardened: read-only containers with file secrets, a worker's heartbeat, pinned images that Dependabot renews, and a CI job that upgrades over rows | Accepted | 2026-12-23 |
 | [0019](0019-what-a-request-may-bring.md) | What a request may bring: its head bounded in the api's own HTTP protocol, its body in the app | Accepted | 2026-12-23 |
 | [0020](0020-drop-in.md) | Drop In in the cloud: its own module, the service's switch in PostgreSQL, the device's setting in the registry | Accepted | 2026-12-23 |
+| [0021](0021-livekit-rooms.md) | Drop In's rooms: one LiveKit room for each, made and closed by the cloud, a token for each participant, the device's join seen through the server API | Accepted | 2026-12-24 |

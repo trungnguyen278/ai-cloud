@@ -50,10 +50,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             health.CHECKS[args.role](settings)
             return 0
         if args.command == "api":
-            secrets = api.ApiSecrets.read()
+            secrets = api.ApiSecrets.read(settings)
             catalogs = read_catalogs()
         elif args.command == "worker":
-            worker_secrets = worker.WorkerSecrets.read()
+            worker_secrets = worker.WorkerSecrets.read(settings)
         else:
             url = read_secret(DATABASE_URL_ENV)
             database_url(url)
@@ -64,7 +64,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "lowest":
         return _lowest(url, settings, args)
     if args.command == "drop-in":
-        print(json.dumps(asyncio.run(drop_ins.run(url, settings.database, args)), indent=2))
+        print(json.dumps(asyncio.run(drop_ins.run(url, settings, args)), indent=2))
         return 0
     log.info(
         "starting the %s process",

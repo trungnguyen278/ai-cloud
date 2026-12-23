@@ -116,9 +116,9 @@ class Accounts:
         return await self._service.authenticate(access_token)
 
     async def membership(self, account_id: UUID, home_id: UUID) -> Membership | None:
-        """The account's person in the home: their role, and whether they manage the home.
-        ``None`` if the account is not in it, or the home does not exist: the other modules
-        then answer as if it did not exist (SEC-6)."""
+        """The account's person in the home: their role, whether they manage the home, and
+        the home's name for them. ``None`` if the account is not in it, or the home does not
+        exist: the other modules then answer as if it did not exist (SEC-6)."""
         return await self._homes.membership(account_id, home_id)
 
 

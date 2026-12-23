@@ -21,6 +21,7 @@ from events_module import EVENTS, until
 from lowests import Lowests
 from records import Records
 from releases import Releases
+from rooms import KEYS as LIVEKIT_KEYS
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -223,7 +224,7 @@ async def test_the_worker_revokes_a_deleted_home_s_devices(cloud, make_settings)
     home = await cloud.create_home(tokens)
     await cloud.add_device(tokens, home, Device())
     stop = asyncio.Event()
-    secrets = WorkerSecrets(cloud.database, cloud.redis_url)
+    secrets = WorkerSecrets(cloud.database, cloud.redis_url, LIVEKIT_KEYS)
     running = asyncio.create_task(serve(make_settings(events=EVENTS), secrets, stop))
     try:
         await delete_home(cloud, tokens, home)
@@ -587,6 +588,7 @@ async def test_a_leave_takes_a_device_s_answers_before_the_device(cloud, engine)
         lowests=Lowests(),
         releases=Releases(),
         relay=None,  # type: ignore[arg-type]  # no update request here
+        conversations=None,  # type: ignore[arg-type]  # no conversation here
         answer_timeout=1,
     )
     # What a session knows of its device's registration.

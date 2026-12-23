@@ -2,8 +2,9 @@
 """The requests that the cloud relays to the device's session wherever a replica holds it,
 and their answers, without I/O: the owner's update requests (the cloud link 3.9, Update
 requests; the app API 1.11, Updating a device; docs/decisions/0015-update-notices-and-requests.md),
-and the Drop In's setting, which the cloud relays as one (the cloud link 3.15, Drop In; the app
-API 1.17, Dropping in; ai-platform's ADR-0027, decision 2).
+the Drop In's setting, which the cloud relays as one (the cloud link 3.15, Drop In; the app API
+1.17, Dropping in; ai-platform's ADR-0027, decision 2), and a Drop In's conversation.start,
+which the device answers only to refuse it: it joins the room otherwise.
 
 The app asks the replica that it reaches; the presence names the connection that holds the
 device's session, on whichever replica. The request goes to every replica, and the one that
@@ -13,10 +14,12 @@ within ``device_answer_timeout`` stops waiting: the device's answer, should it c
 still sets what it reports, as every ``device.changed`` does.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 from uuid import UUID
+
+from ai_cloud.devices.domain.link import CONVERSATION_START, LIVEKIT
 
 # The types of the requests (Update requests; Drop In).
 INSTALL = "update.install"
@@ -24,8 +27,15 @@ CANCEL = "update.cancel"
 CONFIGURE = "update.configure"
 DROP_IN_CONFIGURE = "drop_in.configure"
 # The field that the device.changed answering each type carries, which schema.json takes there:
-# update, for an update request, and drop_in, for drop_in.configure (device.changed).
-_ANSWERS = {INSTALL: "update", CANCEL: "update", CONFIGURE: "update", DROP_IN_CONFIGURE: "drop_in"}
+# update, for an update request, and drop_in, for drop_in.configure (device.changed). No
+# device.changed answers a conversation.start.
+_ANSWERS = {
+    INSTALL: "update",
+    CANCEL: "update",
+    CONFIGURE: "update",
+    DROP_IN_CONFIGURE: "drop_in",
+    CONVERSATION_START: None,
+}
 TYPES = frozenset(_ANSWERS)
 
 
@@ -38,9 +48,14 @@ class Reply(StrEnum):
     UPDATE_UNAVAILABLE = "update_unavailable"
     UPDATE_IN_PROGRESS = "update_in_progress"
     UNKNOWN_CHANNEL = "unknown_channel"
+    # The device refused a Drop In: its privacy class, its setting or its mute does not allow
+    # it, which it does not tell apart; or it is in another conversation (Drop In).
+    NOT_ALLOWED = "not_allowed"
+    BUSY = "busy"
     # The device does not take it: it answered not_supported, or its session takes no such
-    # request: an update request in one of 3.8 or earlier, or without update, and
-    # drop_in.configure in one of 3.14 or earlier, or without drop_in.
+    # request: an update request in one of 3.8 or earlier, or without update, drop_in.configure
+    # in one of 3.14 or earlier, or without drop_in, and a Drop In's conversation.start in a
+    # session without conversations too.
     UNSUPPORTED = "unsupported"
     # The connection that the presence named holds no session that can take it now: it has
     # not started yet, or it ends.
@@ -50,20 +65,67 @@ class Reply(StrEnum):
     FAILED = "failed"
 
 
-# The device's error codes that answer a request (Errors, since 3.9), as the reply they give.
-_REFUSALS = {
+# The device's error codes that answer each type of request (Errors: since 3.9, and since 3.15
+# for drop_in.configure and a Drop In), as the reply they give.
+_UPDATE_REFUSALS = {
     "update_unavailable": Reply.UPDATE_UNAVAILABLE,
     "update_in_progress": Reply.UPDATE_IN_PROGRESS,
     "unknown_channel": Reply.UNKNOWN_CHANNEL,
     "not_supported": Reply.UNSUPPORTED,
 }
+_REFUSALS = {
+    INSTALL: _UPDATE_REFUSALS,
+    CANCEL: _UPDATE_REFUSALS,
+    CONFIGURE: _UPDATE_REFUSALS,
+    DROP_IN_CONFIGURE: {"not_supported": Reply.UNSUPPORTED},
+    CONVERSATION_START: {
+        "not_allowed": Reply.NOT_ALLOWED,
+        "busy": Reply.BUSY,
+        "not_supported": Reply.UNSUPPORTED,
+    },
+}
 
 
-def refused(code: str) -> Reply:
-    """The reply to a request that the device answered with ``error`` ``code``: any code
-    that the requests do not name is a failure, as a code that a side does not know is
-    ``internal`` (Errors)."""
-    return _REFUSALS.get(code, Reply.FAILED)
+def refused(request_type: str, code: str) -> Reply:
+    """The reply to a request of ``request_type`` that the device answered with ``error``
+    ``code``: any code that its type does not name is a failure, as a code that a side does not
+    know is ``internal`` (Errors)."""
+    return _REFUSALS[request_type].get(code, Reply.FAILED)
+
+
+@dataclass(frozen=True)
+class ConversationStart:
+    """What a Drop In's conversation.start carries: the conversation, which names its room;
+    the device's way into the room, a token for it alone; and the person who drops in, whom
+    the device lets alone hear it (Drop In). The token is a secret, which no log shows
+    (SEC-5)."""
+
+    conversation: UUID
+    url: str
+    token: str = field(repr=False)
+    identity: str
+    name: str
+
+    def fields(self) -> dict[str, Any]:
+        """Its fields, as the message carries them: the device listens, which a Drop In asks."""
+        return {
+            "conversation": str(self.conversation),
+            "listen": True,
+            "media": {LIVEKIT: {"url": self.url, "token": self.token}},
+            "drop_in": {"identity": self.identity, "name": self.name},
+        }
+
+    @classmethod
+    def read(cls, message: dict[str, Any]) -> ConversationStart:
+        """The start that ``message``, as ``fields`` wrote it, carries; ``ValueError`` (or the
+        ``KeyError`` or ``TypeError`` of a message that is not one) otherwise."""
+        media = message["media"][LIVEKIT]
+        person = message["drop_in"]
+        said = (media["url"], media["token"], person["identity"], person["name"])
+        if not all(isinstance(value, str) for value in said):
+            raise ValueError("not a conversation.start")
+        url, token, identity, name = said
+        return cls(UUID(message["conversation"]), url, token, identity, name)
 
 
 @dataclass(frozen=True)
@@ -78,10 +140,13 @@ class DeviceRequest:
     channel: str | None = None
     # With drop_in.configure: the Drop In's setting.
     on: bool | None = None
+    # With conversation.start: the Drop In that it opens.
+    start: ConversationStart | None = None
 
     @property
-    def answer(self) -> str:
-        """The field that the device.changed answering it carries: ``update`` or ``drop_in``."""
+    def answer(self) -> str | None:
+        """The field that the device.changed answering it carries: ``update`` or ``drop_in``;
+        None for a conversation.start, which none answers."""
         return _ANSWERS[self.type]
 
     def message(self) -> dict[str, Any]:
@@ -92,7 +157,8 @@ class DeviceRequest:
             ("channel", self.channel),
             ("on", self.on),
         )
-        return {"type": self.type} | {name: value for name, value in fields if value is not None}
+        said = {"type": self.type} | {name: value for name, value in fields if value is not None}
+        return said if self.start is None else said | self.start.fields()
 
 
 @dataclass(frozen=True)

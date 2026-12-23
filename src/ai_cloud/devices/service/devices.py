@@ -60,6 +60,7 @@ from ai_cloud.devices.domain.model import (
     IssuedChallenge,
     Registered,
     Shown,
+    Target,
     TokenHolder,
     binding,
     challenge_hash,
@@ -68,7 +69,12 @@ from ai_cloud.devices.domain.model import (
     new_challenge,
     renamed,
 )
-from ai_cloud.devices.domain.requests import DROP_IN_CONFIGURE, DeviceRequest, Reply
+from ai_cloud.devices.domain.requests import (
+    DROP_IN_CONFIGURE,
+    ConversationStart,
+    DeviceRequest,
+    Reply,
+)
 from ai_cloud.devices.ports import (
     Assertions,
     DropInSwitch,
@@ -335,7 +341,8 @@ class DevicesService:
                 raise DeviceUnsupported("the device takes no update request")
             case Reply.NOT_CONNECTED:
                 raise DeviceNotConnected("the device's control channel is not open")
-            case Reply.FAILED:
+            case _:
+                # Reply.FAILED: another error, or an answer that could not be kept.
                 raise DeviceFailed("the device's answer could not be taken")
         # As its answer left it, which the registry now keeps.
         return (await self._shown([await self._device_in(home_id, device_id)]))[0]
@@ -377,15 +384,39 @@ class DevicesService:
                 raise DropInUnavailable("the device takes no Drop In")
             case Reply.NOT_CONNECTED:
                 raise DeviceNotConnected("the device's control channel is not open")
-            case (
-                Reply.FAILED
-                | Reply.UPDATE_UNAVAILABLE
-                | Reply.UPDATE_IN_PROGRESS
-                | Reply.UNKNOWN_CHANNEL
-            ):
-                # An error that this request does not name (the app API 1.17, Dropping in).
+            case _:
+                # Reply.FAILED: an error that this request does not name (the app API 1.17,
+                # Dropping in), or an answer that could not be kept.
                 raise DeviceFailed("the device's answer could not be taken")
         return (await self._shown([await self._device_in(home_id, device_id)]))[0]
+
+    # Drop Ins, which the drop-ins module opens and keeps.
+
+    async def target(self, home_id: UUID, device_id: UUID) -> Target | None:
+        """What the cloud knows of one of the home's devices for a Drop In on it; None if the
+        home holds no such device."""
+        async with self._store.transaction() as store:
+            device = await store.device(device_id)
+        if device is None or device.home_id != home_id:
+            return None
+        return Target(
+            device_id=device.id,
+            name=device.name,
+            takes=link.takes_drop_ins(device),
+            on=device.drop_in is True,
+            allowed=device.privacy_allowed,
+            connection=await self._presence.connection(device_id),
+        )
+
+    async def start(
+        self, device_id: UUID, connection: UUID, start: ConversationStart, *, by: float
+    ) -> Reply:
+        """Send a Drop In's conversation.start in the session that ``connection`` holds, as an
+        update request is relayed; why the session could not take it, or the device's refusal.
+        ``DeviceTimedOut`` if none came by the loop's time ``by``: a device that joins the room
+        answers nothing (the cloud link 3.15, Drop In)."""
+        request = DeviceRequest(link.CONVERSATION_START, start=start)
+        return await self._requests.ask(device_id, connection, request, by=by)
 
     # Helpers.
 

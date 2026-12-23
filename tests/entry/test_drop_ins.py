@@ -4,11 +4,14 @@ off, while the cloud runs (ai-platform's ADR-0027, decision 6; docs/decisions/00
 
 import asyncio
 import json
+import shutil
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from ai_cloud.__main__ import main
+from ai_cloud.shared.config import CONFIG_DIR_ENV, default_config_dir
 
 pytestmark = pytest.mark.anyio
 
@@ -53,3 +56,19 @@ async def test_the_command_needs_the_database(
     status, shown, err = await drop_in("show")
     assert (status, shown) == (2, None)
     assert "AI_CLOUD_DATABASE_URL" in err
+
+
+async def test_the_command_warns_of_a_switch_on_that_no_server_serves(
+    drop_in: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A deployment that names no LiveKit server offers no Drop In, whatever the switch."""
+    config = Path(shutil.copytree(default_config_dir(), tmp_path / "config"))
+    (config / "local.toml").write_bytes(b'[livekit]\nurl = ""\napi_url = ""\n')
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(config))
+    unserved = "no LiveKit server is named"
+    status, shown, err = await drop_in("show")
+    assert (status, shown) == (0, {"on": False})
+    assert unserved not in err
+    status, shown, err = await drop_in("on")
+    assert (status, shown) == (0, {"on": True})
+    assert unserved in err

@@ -471,14 +471,14 @@ async def test_another_module_learns_what_an_account_is_in_a_home(cloud) -> None
                 http=http,
             )
             home_id = uuid.UUID(family.home["id"])
-            for person, role, manages in (
-                ("owner", Role.OWNER, True),
-                ("admin", Role.ADMIN, True),
-                ("member", Role.MEMBER, False),
+            for person, role, manages, name in (
+                ("owner", Role.OWNER, True, "Linh"),
+                ("admin", Role.ADMIN, True, "An"),
+                ("member", Role.MEMBER, False, "Minh"),
             ):
                 account_id = uuid.UUID((await cloud.account(getattr(family, person)))["id"])
                 member_id = uuid.UUID(family.ids[person])
-                expected = Membership(member_id, role, manages)
+                expected = Membership(member_id, role, manages, name)
                 assert await accounts.membership(account_id, home_id) == expected
             outsider = uuid.UUID((await cloud.account(family.outsider))["id"])
             assert await accounts.membership(outsider, home_id) is None

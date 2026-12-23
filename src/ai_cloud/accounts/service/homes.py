@@ -152,7 +152,7 @@ class HomesService:
         if member is None:
             return None
         assert member.role is not None  # a person with an account has a role
-        return Membership(member.id, member.role, may_manage(member))
+        return Membership(member.id, member.role, may_manage(member), member.display_name)
 
     async def update_home(
         self, principal: Principal, home_id: UUID, changes: HomeChanges, condition: Condition

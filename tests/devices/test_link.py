@@ -217,7 +217,8 @@ async def test_the_hellos_open_a_session(cloud) -> None:
             assert answer["resumed"] is False
             assert uuid.UUID(answer["session"]).version == 7
             assert answer["ping_interval"] == cloud.settings.devices.link.ping_interval
-            assert answer["conversations"] is False
+            # The cloud holds the Drop Ins from 3.15.
+            assert answer["conversations"] is (minor >= DROP_IN_MINOR)
             assert answer["events"] == []
             assert abs(datetime.fromisoformat(answer["time"]) - datetime.now(UTC)).seconds < 5
             seen = await shown(cloud, tokens, home, device)
@@ -1918,7 +1919,7 @@ async def switch(cloud: Cloud) -> AsyncIterator[DropIns]:
     """The service's switch of Drop In, as an operator's ``ai-cloud drop-in`` turns it."""
     engine = create_engine(cloud.database, cloud.settings.database, "ai-cloud tests")
     try:
-        yield DropIns(engine)
+        yield DropIns(engine, rooms=None)
     finally:
         await engine.dispose()
 

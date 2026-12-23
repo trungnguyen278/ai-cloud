@@ -87,6 +87,23 @@ timeout = 5
 # Connections each process may keep open.
 max_connections = 50
 
+[livekit]
+# LiveKit, which carries the sound of the Drop Ins (docs/decisions/0003-conversation-pipeline.md,
+# docs/decisions/0021-livekit-rooms.md). Its addresses are each deployment's, which its
+# local.toml names: url, as devices and apps reach it, wss://; and api_url, its server API's, as
+# the cloud reaches it, both or neither. Its keys are secrets, read only when a server is named:
+# AI_CLOUD_LIVEKIT_API_KEY and AI_CLOUD_LIVEKIT_API_SECRET. None until a deployment names one,
+# as for the app's files in [accounts.join]: it then offers no Drop In, whatever its switch.
+url = ""
+api_url = ""
+#
+# Seconds a participant's token lets it join its room: 10 minutes, as long as the tokens that
+# LiveKit itself gives each participant to connect again (docs.livekit.io, Tokens & grants,
+# Token refresh, read 2026-12-23), so that one leaked is worth no more than theirs.
+token_lifetime = 600
+# Seconds a call of its server API may take, as an answer of Redis.
+timeout = 5
+
 [tokens]
 # The cloud's own tokens: people's sessions, and devices' access tokens. Their keys are
 # a secret: AI_CLOUD_SIGNING_KEYS.
@@ -369,6 +386,34 @@ takeover_timeout = 2
 expired_challenges = 3600
 # The first answers older than [app_api] idempotency_retention.
 first_answers = 3600
+
+[drop_ins]
+# Drop In (ai-platform's ADR-0027; platform/protocols/app/README.md, Dropping in;
+# docs/decisions/0021-livekit-rooms.md).
+#
+# Seconds between two looks at whether the device joined the room of a Drop In that a request
+# waits for, within [devices] device_answer_timeout: the most that the answer comes late.
+join_poll_interval = 0.25
+# Seconds after which a Drop In that its device neither joined nor refused ends, error: for a
+# request whose replica stopped, since a request waits device_answer_timeout at most, and
+# ends it then. A minute, more than device_answer_timeout, as the settings check.
+abandoned_after = 60
+# Seconds the cloud keeps a Drop In that ended before its device joined, which is no record:
+# for the device's session to read why it ended, should the device name it in its next hello.
+# An hour: a device ends a Drop In that it holds after its longest, whatever the cloud does
+# (platform/protocols/cloud/README.md, Ending).
+unstarted_retention = 3600
+
+[drop_ins.sweeps]
+# Seconds between two of each of the worker's sweeps of Drop In.
+#
+# The Drop Ins past abandoned_after: every minute, as their time.
+abandoned = 60
+# Those past unstarted_retention: every hour, as the devices' sweeps.
+unstarted = 3600
+# Those that nothing holds any more: on a device that its home no longer holds, and under way
+# in a room that LiveKit closed. Every minute: a minute more of a record under way.
+orphans = 60
 
 [updates]
 # The update channels' files, which the cloud reads to tell each device of the release that
