@@ -56,6 +56,22 @@ class ApiSettings(Settings):
     shutdown_timeout: Annotated[int, Field(ge=1)]
     # Seconds ``ai-cloud health api`` waits for the process's answer, for its container's check.
     health_timeout: Annotated[float, Field(gt=0)]
+    # Bytes a request's target may hold, before the process answers 414: less than
+    # max_request_head, which holds it (docs/decisions/0019).
+    max_request_target: Annotated[int, Field(ge=1)]
+    # Bytes a request's head may hold, from its request line to the blank line after its
+    # fields, before the process answers 431; and a chunked body's trailer section, with the
+    # chunk framing before it.
+    max_request_head: Annotated[int, Field(ge=1)]
+    # Header and trailer fields a request may hold, before the process answers 431.
+    max_request_fields: Annotated[int, Field(ge=1)]
+
+    @model_validator(mode="after")
+    def _targets_fit_in_heads(self) -> Self:
+        # A longer target would pass the head's limit first, and be answered 431.
+        if self.max_request_target >= self.max_request_head:
+            raise ValueError("max_request_target must be less than max_request_head")
+        return self
 
 
 class WorkerSettings(Settings):

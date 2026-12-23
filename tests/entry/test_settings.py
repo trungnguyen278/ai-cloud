@@ -87,6 +87,23 @@ def test_the_health_check_waits_for_some_time(make_settings: Any, seconds: float
     assert str(error.value) == "api.health_timeout: Input should be greater than 0"
 
 
+@pytest.mark.parametrize("name", ["max_request_target", "max_request_head", "max_request_fields"])
+def test_a_request_may_hold_something(make_settings: Any, name: str) -> None:
+    with pytest.raises(ConfigError) as error:
+        make_settings(api={name: 0})
+    assert str(error.value) == f"api.{name}: Input should be greater than or equal to 1"
+
+
+def test_a_request_s_target_fits_in_its_head(make_settings: Any) -> None:
+    head = make_settings().api.max_request_head
+    assert make_settings(api={"max_request_target": head - 1}).api.max_request_target == head - 1
+    with pytest.raises(ConfigError) as error:
+        make_settings(api={"max_request_target": head})
+    assert str(error.value) == (
+        "api: Value error, max_request_target must be less than max_request_head"
+    )
+
+
 @pytest.mark.parametrize("seconds", [0, -1])
 def test_the_worker_s_heartbeat_lasts_some_time(make_settings: Any, seconds: float) -> None:
     with pytest.raises(ConfigError) as error:

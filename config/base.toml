@@ -34,6 +34,20 @@ shutdown_timeout = 3
 # than the check's own timeout (deploy/compose.production.yaml), so that its error says what
 # failed.
 health_timeout = 5
+# What a request's head may hold, which the api bounds itself, as it is also reached without
+# the proxy in front of it, whose limits are larger (docs/decisions/0019). Bytes of its target,
+# its path and query, before it answers 414 (RFC 9112, 3): 8 KiB, as Kestrel, nginx and Apache
+# bound the request line, above the 8,000 that RFC 9112 asks every recipient to take.
+max_request_target = 8192
+# Bytes of its head, from its request line to the blank line after its fields, before it
+# answers 431 (RFC 6585, 5): 16 KiB, as Node.js bounds a head by default, and h11, uvicorn's
+# other parser. A chunked body's trailer section, with the chunk framing before it, holds as
+# many. The longest field that the api reads is a bearer token, of 8 KiB at most (the app
+# API's schema.json).
+max_request_head = 16384
+# Header and trailer fields a request may hold, before it answers 431: 100, as Kestrel and
+# Apache allow.
+max_request_fields = 100
 
 [worker]
 # Seconds the worker's heartbeat may be old before `ai-cloud health worker`, its container's

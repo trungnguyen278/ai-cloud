@@ -9,6 +9,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from ai_cloud.entry.api import ApiSecrets, ApiServer, create_app, run
+from ai_cloud.entry.http import HttpProtocol
 from ai_cloud.shared.catalog import read_catalogs
 from ai_cloud.shared.config import ConfigError
 from ai_cloud.shared.jose import SigningKeys
@@ -81,7 +82,14 @@ def test_run_serves_as_the_settings_say(
     served: list[ApiServer] = []
     monkeypatch.setattr(ApiServer, "run", lambda server, sockets=None: served.append(server))
     settings = make_settings(
-        api={"host": "192.0.2.1", "forwarded_allow_ips": ["10.0.0.0/8"], "shutdown_timeout": 7}
+        api={
+            "host": "192.0.2.1",
+            "forwarded_allow_ips": ["10.0.0.0/8"],
+            "shutdown_timeout": 7,
+            "max_request_target": 4000,
+            "max_request_head": 9000,
+            "max_request_fields": 50,
+        }
     )
     run(settings, secrets, read_catalogs())
     [server] = served
@@ -98,6 +106,9 @@ def test_run_serves_as_the_settings_say(
     assert config.ws_ping_interval is None
     # A connection that never closes holds the stop no longer than the configuration says.
     assert config.timeout_graceful_shutdown == 7
+    # uvicorn's protocol on httptools, with the limits on what a request's head holds.
+    assert config.http.func is HttpProtocol
+    assert config.http.keywords == {"max_target": 4000, "max_head": 9000, "max_fields": 50}
 
 
 def test_the_secrets_are_read_and_checked(jwk_set: Callable[[int], str]) -> None:
