@@ -40,9 +40,9 @@ jobs:
   deployment:
     name: Deployment
     runs-on: ubuntu-latest
-    # A hung step fails here, not at GitHub's 6-hour default. Its first passing run, on
-    # 2026-12-23, took 1.0 min; 10 min is twice that, rounded up to ten. A change that makes
-    # the job slower measures it again.
+    # A hung step fails here, not at GitHub's 6-hour default. Its first passing run with the
+    # upgrade over rows, the restart and the probes, on 2026-12-23, took 1.8 min; 10 min is
+    # twice that, rounded up to ten. A change that makes the job slower measures it again.
     timeout-minutes: 10
     defaults:
       run:
@@ -51,26 +51,84 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: true  # ai-platform, at platform/: the protocols, which the image holds
-      - name: Build the image
-        run: docker compose -f compose.production.yaml build
-      # deploy/README.md's steps, with secrets made for this run, and without the tunnel.
-      - name: Set it up as deploy/README.md says, with secrets of this run's own
+      # The version this one upgrades: the pull request's base, or what main held before the push.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.event.before }}
+          path: previous
+          submodules: true
+      # deploy/README.md's steps, without the tunnel, and with secrets of this run's own.
+      - name: Set it up as deploy/README.md says
         run: |
           cp local.toml.example local.toml
-          sed -e "s/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=/" \
-              -e "s/^AI_CLOUD_POSTGRES_PASSWORD=$/&$(openssl rand -hex 32)/" \
-              -e "s/^AI_CLOUD_REDIS_PASSWORD=$/&$(openssl rand -hex 32)/" \
-              -e "/^AI_CLOUD_SIGNING_KEYS=$/d" \
-              -e "s/^TUNNEL_TOKEN=$/&unused/" .env.example > .env
-          printf "AI_CLOUD_SIGNING_KEYS='%s'\n" "$(docker run --rm ai-cloud signing-key)" >> .env
-      - name: Start it, every service healthy
-        run: docker compose -f compose.production.yaml up --wait --wait-timeout 300
-      - name: The api's check
-        run: docker compose -f compose.production.yaml exec -T api ai-cloud health
+          sed "s/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=/" .env.example > .env
+      # Every image that the deployment pulls, the tunnel's too, which this job never starts.
+      # Again only when the registry limits the pulls (Docker Hub answers 429,
+      # toomanyrequests: "Docker Hub usage and limits", docs.docker.com, 2026-12-23).
+      - name: Pull every image
+        run: |
+          for wait in 30 60 120 240 0; do
+            if docker compose -f compose.production.yaml --profile tunnel pull --ignore-buildable --quiet 2> "$RUNNER_TEMP/pull.log"; then
+              exit 0
+            fi
+            cat "$RUNNER_TEMP/pull.log" >&2
+            grep -Eqi 'toomanyrequests|rate limit' "$RUNNER_TEMP/pull.log" || exit 1
+            sleep "$wait"
+          done
+          exit 1
+      # The previous version's image, which makes the signing keys and migrates the empty
+      # database, before rows are written as it would keep them.
+      - name: Build the previous version's image
+        run: docker build --tag ai-cloud ../previous
+      - name: Make the secrets
+        run: sh secrets.sh < /dev/null
+      - name: Migrate with the previous version, then write rows
+        run: |
+          docker compose -f compose.production.yaml up -d --wait --wait-timeout 300 postgres
+          docker compose -f compose.production.yaml run --rm migrate
+          seed=../previous/tests/deployment/seed.sql
+          [ -f "$seed" ] || seed=../tests/deployment/seed.sql
+          docker compose -f compose.production.yaml exec -T postgres \
+            sh -c 'psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB"' < "$seed"
       - name: Upgrade it as deploy/README.md says
         run: |
+          docker compose -f compose.production.yaml build
+          sh secrets.sh < /dev/null
           docker compose -f compose.production.yaml stop api worker
-          docker compose -f compose.production.yaml up --wait --wait-timeout 300
+          docker compose -f compose.production.yaml up -d --wait --wait-timeout 300
+          python3 ../tests/deployment/state.py
+      # Every container made again, PostgreSQL's too, as after the machine restarts: the rows
+      # are in its volume, and each service starts on what the last one left.
+      - name: Start it again, and the rows are kept
+        run: |
+          docker compose -f compose.production.yaml down
+          docker compose -f compose.production.yaml up -d --wait --wait-timeout 300
+          docker compose -f compose.production.yaml exec -T postgres \
+            sh -c 'psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB"' < ../tests/deployment/check.sql
+      # A service that fails once it has started, after --wait saw it healthy, restarts: a
+      # while later, each must still run, healthy, never restarted, and the cloud's services
+      # have logged nothing at WARNING or worse, as a worker that cannot reach its stores would.
+      - name: It keeps running, read-only
+        run: |
+          sleep 30
+          python3 ../tests/deployment/state.py
+      # Only its configuration sets Redis's password, and the cloud would not see it missing:
+      # its client authenticates with HELLO, which any password passes for a user that has none
+      # (redis-py 8.1, asyncio/connection.py; "ACL", redis.io, nopass).
+      - name: Redis lets in no client without its password
+        run: |
+          answer=$(docker compose -f compose.production.yaml exec -T redis redis-cli ping || :)
+          echo "$answer"
+          case $answer in
+            *NOAUTH*) ;;
+            *) echo "error: Redis answers a client without its password" >&2; exit 1 ;;
+          esac
+      - name: cloudflared's route reaches the api over the edge network
+        run: |
+          docker run --rm -i --pull never --network ai-cloud_edge \
+            --volume "$PWD/local.toml:/app/config/local.toml:ro" \
+            --env AI_CLOUD_ENVIRONMENT=production --entrypoint python \
+            ai-cloud - http://api:8000 < ../tests/deployment/edge.py
       - name: What ran
         if: always()
         run: docker compose -f compose.production.yaml ps --all

@@ -5,8 +5,14 @@
 #
 #   docker compose -f deploy/compose.production.yaml up -d --build --wait
 #
-# Its secrets come from deploy/.env, which git ignores, as deploy/.env.example lists them; its
-# configuration from config/, then deploy/local.toml, which git ignores too.
+# Its secrets come from deploy/secrets/, a file each, which deploy/secrets.sh writes and git
+# ignores; its configuration from config/, then deploy/local.toml, which git ignores too; and
+# its profiles from deploy/.env, as deploy/.env.example gives them.
+#
+# Each service runs on a file system it cannot change, writing only where it must, on a tmpfs
+# or a volume of its own (OWASP's Docker Security Cheat Sheet, rule 8; CIS Docker Benchmark
+# 5.13). Each tmpfs is bounded, as Docker's default is half the host's memory, and runs no
+# program ("tmpfs mounts", docs.docker.com, 2026-12-23).
 name: ai-cloud
 
 # Logs rotated, as Docker's default driver does not: 100 MB a container, compressed
@@ -23,13 +29,15 @@ x-cloud: &cloud
     - source: local_toml
       target: /app/config/local.toml
   # They run as a user of the image's own, which changes none of its files, and gain no
-  # privilege (OWASP's Docker Security Cheat Sheet, rules 2, 3 and 4). Not `read_only` (rule
-  # 8): Compose copies a secret drawn from a variable into the container, and refuses to in a
-  # read-only one, where `file` is the sole source it takes (compose's pkg/compose/secrets.go).
+  # privilege (OWASP's Docker Security Cheat Sheet, rules 2, 3 and 4).
   cap_drop:
     - ALL
   security_opt:
     - no-new-privileges:true
+  # Python's temporary directory, which holds the worker's heartbeat (entry/health.py).
+  read_only: true
+  tmpfs:
+    - /tmp:noexec,nosuid,nodev,size=64m
   logging: *logging
 
 x-cloud-environment: &cloud-environment
@@ -37,7 +45,7 @@ x-cloud-environment: &cloud-environment
 
 services:
   postgres:
-    image: postgres:18-alpine
+    image: postgres:18.7-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
     # Errors logged without their DETAIL, which names a row's values, as the cloud's own logs
     # leave it out (shared/database.py; PostgreSQL 18, "Error Reporting and Logging").
     command: ["postgres", "-c", "log_error_verbosity=terse"]
@@ -50,6 +58,11 @@ services:
     volumes:
       # From PostgreSQL 18, the image keeps its data under /var/lib/postgresql/18.
       - postgres:/var/lib/postgresql
+    # Its socket and its lock, where the image's server keeps them; its entrypoint gives the
+    # directory to its user as it starts (docker-library/postgres, 18/alpine3.25).
+    read_only: true
+    tmpfs:
+      - /run/postgresql:noexec,nosuid,nodev,size=1m
     networks:
       - data
     healthcheck:
@@ -66,20 +79,21 @@ services:
     logging: *logging
 
   redis:
-    image: redis:8-alpine
+    image: redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
     # The image's own user, as its entrypoint would switch to for redis-server itself.
     user: redis
-    # Nothing saved to disk: Redis holds only what the cloud can lose (ADR-0008, ADR-0009).
-    # Its password from its secret, as redis-server reads none from a file.
-    command:
-      - sh
-      - -c
-      - >-
-        password="$$(cat /run/secrets/redis_password)";
-        [ -n "$$password" ] || { echo "error: AI_CLOUD_REDIS_PASSWORD is empty" >&2; exit 1; };
-        exec redis-server --requirepass "$$password" --save "" --appendonly no
+    # Its password in its configuration, a secret that deploy/secrets.sh derives, and not on
+    # its command line, which any user of the host sees; one that is empty, it refuses
+    # (redis 8.12.2, config.c). redis-server itself, with no shell, and not through the image's
+    # entrypoint, which would load each of its modules (docker-library-redis v8.12.2,
+    # alpine/docker-entrypoint.sh). Nothing saved to disk: Redis holds only what the cloud can
+    # lose (ADR-0008, ADR-0009).
+    entrypoint: ["redis-server", "/run/secrets/redis_conf", "--save", "", "--appendonly", "no"]
     secrets:
-      - redis_password
+      - redis_conf
+      - redis_password  # its check's
+    # It writes nothing, and its image declares no volume.
+    read_only: true
     networks:
       - data
     healthcheck:
@@ -135,7 +149,7 @@ services:
         condition: service_healthy
     healthcheck:
       # /health, as one of the names the api serves: it answers 400 to any other.
-      test: ["CMD", "ai-cloud", "health"]
+      test: ["CMD", "ai-cloud", "health", "api"]
       interval: 30s
       # Longer than [api] health_timeout, so that the check's own error says what failed.
       timeout: 10s
@@ -144,7 +158,6 @@ services:
       start_interval: 2s
     restart: unless-stopped
 
-  # It serves nothing, so it has no check: Compose restarts it when it exits.
   worker:
     <<: *cloud
     command: ["worker"]
@@ -164,13 +177,21 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+    healthcheck:
+      # Its heartbeat, which it renews while it runs: it serves nothing to ask.
+      test: ["CMD", "ai-cloud", "health", "worker"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+      start_interval: 2s
     restart: unless-stopped
 
   # The tunnel's connector, remotely managed: its routes are set in Cloudflare's dashboard, to
   # http://api:8000 (deploy/README.md). On only with the profile tunnel, which deploy/.env
   # turns on with COMPOSE_PROFILES.
   cloudflared:
-    image: cloudflare/cloudflared:2026.12.2
+    image: cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4
     profiles:
       - tunnel
     # As the dashboard's own command runs it, with its token from a file and its readiness on
@@ -180,6 +201,13 @@ services:
       TUNNEL_TOKEN_FILE: /run/secrets/tunnel_token
     secrets:
       - tunnel_token
+    # As Cloudflare's own chart runs a remotely managed tunnel: no capability, no privilege,
+    # nothing written (cloudflare/helm-charts, charts/cloudflare-tunnel-remote, 2026-12-23).
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
     networks:
       - edge
     depends_on:
@@ -214,16 +242,22 @@ configs:
   local_toml:
     file: ./local.toml
 
+# Each a file that deploy/secrets.sh writes, which Compose mounts read-only at
+# /run/secrets/<name>: the one source that a read-only service takes, since Compose copies a
+# secret of any other into the container (compose's pkg/compose/secrets.go, v5.8.1).
 secrets:
   postgres_password:
-    environment: AI_CLOUD_POSTGRES_PASSWORD
+    file: ./secrets/postgres_password
   database_url:
-    environment: AI_CLOUD_DATABASE_URL
+    file: ./secrets/database_url
+  redis_conf:
+    file: ./secrets/redis_conf
   redis_password:
-    environment: AI_CLOUD_REDIS_PASSWORD
+    file: ./secrets/redis_password
   redis_url:
-    environment: AI_CLOUD_REDIS_URL
+    file: ./secrets/redis_url
   signing_keys:
-    environment: AI_CLOUD_SIGNING_KEYS
+    file: ./secrets/signing_keys
+  # Read only by cloudflared, with the profile tunnel.
   tunnel_token:
-    environment: TUNNEL_TOKEN
+    file: ./secrets/tunnel_token

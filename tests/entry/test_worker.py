@@ -4,7 +4,9 @@ until it is told to stop."""
 
 import asyncio
 import signal
+import tempfile
 import uuid
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -48,11 +50,12 @@ def test_the_secrets_are_read_and_checked() -> None:
 
 @pytest.mark.anyio
 async def test_the_worker_relays_and_consumes_until_it_is_stopped(
-    database: str, redis_url: str, make_settings: Any
+    database: str, redis_url: str, make_settings: Any, tmp_path: Path
 ) -> None:
-    settings = make_settings(events=EVENTS)
+    settings = make_settings(events=EVENTS, worker={"heartbeat_timeout": 0.2})
     seen: list[Event] = []
     limits: list[int] = []
+    beat = tmp_path / "beat"
 
     async def handle(event: Event) -> None:
         seen.append(event)
@@ -70,6 +73,7 @@ async def test_the_worker_relays_and_consumes_until_it_is_stopped(
             stop,
             consumers=lambda _settings, _engine, _redis: [consumer],
             sweeps=lambda _settings, _engine: [Sweep("tests.rows", 3600, removing)],
+            heartbeat=beat,
         )
     )
     home_id = uuid.uuid7()
@@ -84,11 +88,36 @@ async def test_the_worker_relays_and_consumes_until_it_is_stopped(
         return len(seen) == 1 and len(limits) == 1
 
     await until(handled)
+    # Its heartbeat, from its start, renewed every half of its timeout while it works, and gone
+    # once it stops.
+    first = beat.stat().st_mtime_ns
+
+    async def renewed() -> bool:
+        return beat.stat().st_mtime_ns > first
+
+    await until(renewed)
     stop.set()
     await asyncio.wait_for(running, 5)
+    assert not beat.exists()
     assert HomeDeleted.from_data(seen[0].data) == HomeDeleted(home_id)
     # The sweep ran as the worker started, with the worker's batch_size.
     assert limits == [settings.sweeps.batch_size]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("where", ["given", "by default"])
+async def test_a_worker_that_cannot_write_its_heartbeat_fails_at_once(
+    make_settings: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    # In a directory that is not there: the one given, or the temporary directory by default.
+    gone = tmp_path / "gone"
+    heartbeat = gone / "beat" if where == "given" else None
+    if heartbeat is None:
+        monkeypatch.setattr(tempfile, "tempdir", str(gone))
+    stop = asyncio.Event()
+    secrets = WorkerSecrets(DATABASE, REDIS)
+    with pytest.raises(FileNotFoundError):
+        await asyncio.wait_for(serve(make_settings(), secrets, stop, heartbeat=heartbeat), 5)
 
 
 @pytest.mark.anyio

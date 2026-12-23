@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: MIT
+# Dependabot's pull requests, which renew what the cloud is built and checked from: the images
+# that its deployment runs and builds on, pinned by version and digest, its Python packages,
+# and CI's actions (docs/decisions/0018-deployment-hardening.md). As GitHub documents each key
+# ("Dependabot options reference", docs.github.com, 2026-12-23).
+#
+# Each ecosystem comes once a week, as one pull request, which CI checks as any other; each
+# release only once it is a week old, so that a release that is withdrawn, or found bad,
+# reaches none (cooldown).
+version: 2
+updates:
+  # PostgreSQL, Redis and cloudflared (deploy/compose.production.yaml), and the stores of
+  # development and the tests (deploy/compose.development.yaml), which a test holds equal.
+  - package-ecosystem: docker-compose
+    directory: /deploy
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    ignore:
+      # A new major of PostgreSQL needs its data upgraded, and one of Redis may change what
+      # the cloud relies on: each is a decision of its own, made by hand.
+      - dependency-name: postgres
+        update-types: ["version-update:semver-major"]
+      - dependency-name: redis
+        update-types: ["version-update:semver-major"]
+    groups:
+      images:
+        patterns: ["*"]
+
+  # Python and uv, which the cloud's image is built from (Dockerfile).
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    ignore:
+      # Python's minor is .python-version's, which CI's tests run: a change of it is made there.
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+    groups:
+      images:
+        patterns: ["*"]
+
+  # The cloud's Python packages (uv.lock).
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      packages:
+        patterns: ["*"]
+
+  # CI's actions (.github/workflows/).
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]

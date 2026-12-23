@@ -7,6 +7,9 @@ each event reaches its stream once, and each consumer once at least. It runs eve
 sweeps, which remove what is past its time (docs/decisions/0016-sweeps.md): each worker runs
 each of them, and they share the rows.
 
+While it runs, it renews its heartbeat, which its container's check reads
+(``entry/health.py``).
+
 It stops on SIGINT or SIGTERM, and on Ctrl+Break on Windows, which has no SIGTERM to send:
 the relay finishes its round, each consumer the event it handles, within its
 ``handler_timeout``, and each sweep its batch.
@@ -17,6 +20,7 @@ import logging
 import signal
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from types import FrameType
 from typing import Self
 
@@ -27,6 +31,7 @@ from ai_cloud.accounts.api import OUTBOX as ACCOUNTS
 from ai_cloud.accounts.api import sweeps as accounts_sweeps
 from ai_cloud.devices.api import consumers as devices_consumers
 from ai_cloud.devices.api import sweeps as devices_sweeps
+from ai_cloud.entry.health import Heartbeat, heartbeat_path
 from ai_cloud.entry.settings import CloudSettings
 from ai_cloud.shared.database import DATABASE_URL_ENV, create_engine, database_url
 from ai_cloud.shared.events import Consumer, Outbox
@@ -90,14 +95,20 @@ async def serve(
     outboxes: Sequence[Outbox] = OUTBOXES,
     consumers: Consumers = module_consumers,
     sweeps: Sweeps = module_sweeps,
+    heartbeat: Path | None = None,
 ) -> None:
     """Relay the outboxes' events, and run the consumers that ``consumers`` makes and the
-    sweeps that ``sweeps`` makes, until ``stop`` is set."""
+    sweeps that ``sweeps`` makes, until ``stop`` is set, renewing the heartbeat at
+    ``heartbeat``, or in the temporary directory, meanwhile. ``OSError`` when the heartbeat
+    cannot be written as the worker starts."""
+    beats = Heartbeat(heartbeat or heartbeat_path(), settings.worker.heartbeat_timeout)
     engine = create_engine(secrets.database_url, settings.database, APPLICATION_NAME)
     redis = create_redis(secrets.redis_url, settings.redis)
     queue = RedisEventQueue(redis)
     try:
+        beats.beat()
         async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(beats.run(stop))
             tasks.create_task(Relay(engine, queue, outboxes, settings.events).run(stop))
             for consumer in consumers(settings, engine, redis):
                 tasks.create_task(Subscription(consumer, queue, settings.events).run(stop))

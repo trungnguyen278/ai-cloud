@@ -5,8 +5,8 @@ Each process role runs from the same package (docs/decisions/0001-architecture.m
 ``api`` serves, ``worker`` relays the modules' events and hands them to their consumers,
 and ``migrate`` brings the database's tables up to date before a deployment's processes
 start. ``lowest`` shows or changes the lowest versions that the cloud allows, while it runs;
-``health`` checks the api on this machine, for its container; ``signing-key`` makes a key for
-the cloud's tokens.
+``health`` checks the api or the worker on this machine, for its container; ``signing-key``
+makes a key for the cloud's tokens.
 """
 
 import argparse
@@ -46,7 +46,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         settings = CloudSettings.from_config(load_config(args.environment, args.config_dir))
         if args.command == "health":
-            health.check(settings)
+            health.CHECKS[args.role](settings)
             return 0
         if args.command == "api":
             secrets = api.ApiSecrets.read()
@@ -109,7 +109,8 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
             "lowest", help="show or change the lowest versions that the cloud allows"
         ),
         "health": commands.add_parser(
-            "health", help="check that the api on this machine serves, for its container"
+            "health",
+            help="check that the api or the worker on this machine works, for its container",
         ),
     }
     for role in roles.values():
@@ -133,6 +134,7 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     roles["migrate"].add_argument(
         "--module", choices=[each.schema for each in migrate.MODULES], help="with --revision"
     )
+    roles["health"].add_argument("role", choices=list(health.CHECKS), help="the process to check")
     lowests.add_commands(roles["lowest"])
     commands.add_parser(
         "signing-key",

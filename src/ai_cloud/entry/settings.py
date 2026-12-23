@@ -54,12 +54,19 @@ class ApiSettings(Settings):
     # its devices were asked to connect again, before it cancels what is left (uvicorn's
     # timeout_graceful_shutdown, whole seconds).
     shutdown_timeout: Annotated[int, Field(ge=1)]
-    # Seconds ``ai-cloud health`` waits for the process's answer, for its container's check.
+    # Seconds ``ai-cloud health api`` waits for the process's answer, for its container's check.
     health_timeout: Annotated[float, Field(gt=0)]
+
+
+class WorkerSettings(Settings):
+    # Seconds the worker's heartbeat may be old before ``ai-cloud health worker`` fails it;
+    # the worker renews it every half of this.
+    heartbeat_timeout: Annotated[float, Field(gt=0)]
 
 
 class CloudSettings(Settings):
     api: ApiSettings
+    worker: WorkerSettings
     logging: LoggingSettings
     database: DatabaseSettings
     redis: RedisSettings

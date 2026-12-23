@@ -23,3 +23,4 @@ Each significant decision is a short file: context, decision, alternatives consi
 | [0015](0015-update-notices-and-requests.md) | Update notices and requests: the channels' files read by each replica, and the owner's requests relayed over Redis to the session's replica | Accepted; decision 2's logs revised | 2026-12-03 |
 | [0016](0016-sweeps.md) | The worker's sweeps: what is past its time, removed in every worker by batches that skip what a request holds | Accepted | 2026-12-22 |
 | [0017](0017-voice-models.md) | The voice conversation's models: Gemini 4 Live first, a cascade of free tiers behind it, each turn's silence inferred | Accepted | 2026-12-23 |
+| [0018](0018-deployment-hardening.md) | The deployment, hardened: read-only containers with file secrets, a worker's heartbeat, pinned images that Dependabot renews, and a CI job that upgrades over rows | Accepted | 2026-12-23 |
