@@ -30,10 +30,16 @@ ws_close_timeout = 2
 # Compose waits for a container to stop before it kills it (stop_grace_period), and a
 # connection that the stop closes is cut within ws_close_timeout.
 shutdown_timeout = 3
-# Seconds `ai-cloud health`, the container's check, waits for the process's answer: less
+# Seconds `ai-cloud health api`, the container's check, waits for the process's answer: less
 # than the check's own timeout (deploy/compose.production.yaml), so that its error says what
 # failed.
 health_timeout = 5
+
+[worker]
+# Seconds the worker's heartbeat may be old before `ai-cloud health worker`, its container's
+# check, fails it. The worker renews it every half of this, as systemd asks of a watchdog's
+# keep-alives, so one late renewal fails no check.
+heartbeat_timeout = 30
 
 [logging]
 # The least severe records kept: DEBUG, INFO, WARNING or ERROR.
@@ -93,7 +99,7 @@ retention = 604_800
 # Seconds between two sweeps of what is past the retention.
 sweep_interval = 3600
 # Seconds the relay and the consumers wait after any failure, whatever failed them, before they
-# try again.
+# try again; but a consumer whose group is gone, which joins it again at once.
 reconnect_delay = 5
 # Seconds a consumer waits for a new event in one read, before it looks for retries again,
 # or sees that it must stop: less than [redis] timeout, which would cut the read short.

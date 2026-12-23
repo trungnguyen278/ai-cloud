@@ -85,3 +85,10 @@ def test_the_health_check_waits_for_some_time(make_settings: Any, seconds: float
     with pytest.raises(ConfigError) as error:
         make_settings(api={"health_timeout": seconds})
     assert str(error.value) == "api.health_timeout: Input should be greater than 0"
+
+
+@pytest.mark.parametrize("seconds", [0, -1])
+def test_the_worker_s_heartbeat_lasts_some_time(make_settings: Any, seconds: float) -> None:
+    with pytest.raises(ConfigError) as error:
+        make_settings(worker={"heartbeat_timeout": seconds})
+    assert str(error.value) == "worker.heartbeat_timeout: Input should be greater than 0"

@@ -1,23 +1,46 @@
 # SPDX-License-Identifier: MIT
-"""``ai-cloud health``: whether the api on this machine serves, for its container's check
-(deploy/compose.production.yaml). It asks for ``/health`` as one of the names that the api
-serves, since the api answers 400 to any other (``entry/hosts.py``), at the address and port
-that its configuration gives it."""
+"""``ai-cloud health api|worker``: whether a process on this machine works, for its
+container's check (deploy/compose.production.yaml).
 
+The api's check asks for ``/health`` as one of the names that the api serves, since the api
+answers 400 to any other (``entry/hosts.py``), at the address and port that its configuration
+gives it. The worker serves nothing: it renews a file's time while its tasks run, its
+``Heartbeat``, and its check reads how old that time is, as Kubernetes' own example of a
+liveness command does with ``touch`` ("Configure Liveness, Readiness and Startup Probes",
+kubernetes.io, 2026-12-23)."""
+
+import asyncio
 import http.client
 import ipaddress
+import logging
+import tempfile
+import time
+from collections.abc import Callable
+from contextlib import suppress
+from pathlib import Path
 
 from ai_cloud.entry.hosts import addresses, names
 from ai_cloud.entry.settings import CloudSettings
 
 PATH = "/health"
 
+# The worker's heartbeat, in the directory that Python's tempfile takes: /tmp in the
+# container, a tmpfs of its own (deploy/compose.production.yaml).
+HEARTBEAT_NAME = "ai-cloud-worker.beat"
+
+log = logging.getLogger(__name__)
+
 
 class Unhealthy(Exception):
-    """The api did not answer that it serves; the message names no value that it gave."""
+    """The process did not show that it works; the message names no value that it gave."""
 
 
-def check(settings: CloudSettings) -> None:
+def heartbeat_path() -> Path:
+    """Where the worker on this machine keeps its heartbeat."""
+    return Path(tempfile.gettempdir(), HEARTBEAT_NAME)
+
+
+def check_api(settings: CloudSettings) -> None:
     """Return once the api answers ``200`` for ``/health``; ``Unhealthy`` otherwise."""
     api = settings.api
     name = next(iter(names(addresses(settings))))
@@ -28,14 +51,74 @@ def check(settings: CloudSettings) -> None:
         connection.request("GET", PATH, headers={"Host": f"[{name}]" if ":" in name else name})
         status = connection.getresponse().status
     except OSError as error:
-        reason = error.strerror or type(error).__name__
-        raise Unhealthy(f"the api does not answer: {reason}") from None
+        raise Unhealthy(f"the api does not answer: {_reason(error)}") from None
     except http.client.HTTPException:
         raise Unhealthy("the api's answer is not HTTP") from None
     finally:
         connection.close()
     if status != 200:
         raise Unhealthy(f"the api answered {status}")
+
+
+def check_worker(
+    settings: CloudSettings,
+    path: Path | None = None,
+    clock: Callable[[], float] = time.time,
+) -> None:
+    """Return when the worker's heartbeat is at most ``[worker] heartbeat_timeout`` old;
+    ``Unhealthy`` otherwise."""
+    try:
+        beat = (path or heartbeat_path()).stat().st_mtime
+    except FileNotFoundError:
+        raise Unhealthy("the worker has no heartbeat") from None
+    except OSError as error:
+        raise Unhealthy(f"the worker's heartbeat cannot be read: {_reason(error)}") from None
+    age = clock() - beat
+    if age > settings.worker.heartbeat_timeout:
+        raise Unhealthy(f"the worker's heartbeat is {age:.0f} s old")
+
+
+# Each process's check, by the role that ``ai-cloud health`` names.
+CHECKS: dict[str, Callable[[CloudSettings], None]] = {"api": check_api, "worker": check_worker}
+
+
+class Heartbeat:
+    """The worker's sign of life: the time of the file at ``path``, renewed every half of
+    ``timeout``, as systemd asks of a service's keep-alives to its watchdog
+    (sd_watchdog_enabled(3), 2026-12-23), so that one late renewal fails no check."""
+
+    def __init__(self, path: Path, timeout: float) -> None:
+        self._path = path
+        self._timeout = timeout
+
+    def beat(self) -> None:
+        """Renew the heartbeat; ``OSError`` when it cannot be written."""
+        self._path.touch()
+
+    async def run(self, stop: asyncio.Event) -> None:
+        """Renew the heartbeat until ``stop`` is set, then remove it: a worker that stops is
+        not healthy. A renewal that fails is logged, and the check sees it."""
+        try:
+            while True:
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(stop.wait(), self._timeout / 2)
+                if stop.is_set():
+                    return
+                try:
+                    self.beat()
+                except OSError as error:
+                    log.error(
+                        "the worker's heartbeat cannot be written",
+                        extra={"reason": _reason(error)},
+                    )
+        finally:
+            with suppress(OSError):
+                self._path.unlink(missing_ok=True)
+
+
+def _reason(error: OSError) -> str:
+    """The system's words for ``error``, which name no value."""
+    return error.strerror or type(error).__name__
 
 
 def _reachable(host: str) -> str:

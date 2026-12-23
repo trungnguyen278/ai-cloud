@@ -7,6 +7,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from collections.abc import Callable
@@ -22,6 +23,7 @@ from ai_cloud import software_version
 from ai_cloud.__main__ import ENVIRONMENT_ENV, main
 from ai_cloud.accounts.api import OUTBOX, HomeDeleted
 from ai_cloud.entry import api, migrate, worker
+from ai_cloud.entry.health import Heartbeat, heartbeat_path
 from ai_cloud.entry.settings import ApiSettings
 from ai_cloud.entry.worker import WorkerSecrets
 from ai_cloud.shared.catalog import LOCALES_DIR_ENV
@@ -242,13 +244,41 @@ def test_a_bad_configuration_stops_before_serving(
     assert served == []
 
 
+@pytest.mark.parametrize("role", ["api", "worker"])
 def test_health_fails_with_1_whatever_fails_it(
-    capsys: pytest.CaptureFixture[str], config_dir: Path
+    capsys: pytest.CaptureFixture[str], config_dir: Path, role: str
 ) -> None:
     # Docker reserves 2: a container's check exits with 0 or 1 only.
     (config_dir / "local.toml").write_text("[api]\nport = 0\n", encoding="utf-8")
-    assert main(["health", "--environment", "development", "--config-dir", str(config_dir)]) == 1
+    health = ["health", role, "--environment", "development", "--config-dir", str(config_dir)]
+    assert main(health) == 1
     assert capsys.readouterr().err.startswith("error: api.port: ")
+
+
+def test_health_checks_the_worker_by_its_heartbeat(
+    capsys: pytest.CaptureFixture[str],
+    config_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    health = ["health", "worker", "--environment", "development", "--config-dir", str(config_dir)]
+    assert main(health) == 1
+    assert capsys.readouterr().err == "error: the worker has no heartbeat\n"
+    Heartbeat(heartbeat_path(), 30).beat()
+    assert main(health) == 0
+
+
+def test_health_names_the_process_it_checks(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["health", "--environment", "development"])
+    assert "the following arguments are required: role" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        main(["health", "relay", "--environment", "development"])
+    # The choices as the usage line gives them, which Python's patch releases quote alike.
+    error = capsys.readouterr().err
+    assert "argument role: invalid choice: 'relay'" in error
+    assert "{api,worker}" in error
 
 
 def test_version(capsys: pytest.CaptureFixture[str]) -> None:
@@ -272,7 +302,7 @@ def test_the_api_process_serves_and_logs(
         f'[api]\nport = {port}\n[logging]\nformat = "json"\n', encoding="utf-8"
     )
     command = [sys.executable, "-m", "ai_cloud", "api", "--environment", "development"]
-    health = ["health", "--environment", "development"]
+    health = ["health", "api", "--environment", "development"]
     process = subprocess.Popen(
         [*command, "--config-dir", str(config_dir)],
         env={**os.environ, **secrets},

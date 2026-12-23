@@ -23,7 +23,7 @@ class EventsSettings(Settings):
     # Seconds between two sweeps of what is past the retention.
     sweep_interval: Annotated[float, Field(gt=0)]
     # Seconds the relay and the consumers wait after any failure, whatever failed them, before
-    # they try again.
+    # they try again; but a consumer whose group is gone, which joins it again at once.
     reconnect_delay: Annotated[float, Field(gt=0)]
     # Seconds a consumer waits for a new event in one read.
     read_wait: Annotated[float, Field(gt=0)]

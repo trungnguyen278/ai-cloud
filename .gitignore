@@ -30,7 +30,7 @@ htmlcov/
 
 # ---- Settings for one machine (config/base.toml says how they merge) ----
 config/local.toml
-# The deployment's own, beside its secrets in deploy/.env (deploy/README.md).
+# The deployment's own, beside its secrets in deploy/secrets/ (deploy/README.md).
 deploy/local.toml
 
 # ---- Claude Code: local settings (skills in .claude/skills/ are shared) ----

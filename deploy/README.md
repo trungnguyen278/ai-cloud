@@ -9,16 +9,18 @@ The cloud runs on one machine that the owner has, under Docker Compose, and the 
 
 | Service | What it does | Networks | Check |
 |---|---|---|---|
-| `postgres` | PostgreSQL 18, its data in the volume `ai-cloud_postgres`. Errors logged without their DETAIL (`log_error_verbosity = terse`), as the cloud's own logs leave it out | `data` | `pg_isready` over TCP |
-| `redis` | Redis 8, with a password, saving nothing to disk: it holds only what the cloud can lose ([ADR-0008](../docs/decisions/0008-data-and-tokens.md), [ADR-0009](../docs/decisions/0009-domain-events.md)) | `data` | `redis-cli ping` |
+| `postgres` | PostgreSQL 18.7, its data in the volume `ai-cloud_postgres`. Errors logged without their DETAIL (`log_error_verbosity = terse`), as the cloud's own logs leave it out | `data` | `pg_isready` over TCP |
+| `redis` | Redis 8.12, with a password, saving nothing to disk: it holds only what the cloud can lose ([ADR-0008](../docs/decisions/0008-data-and-tokens.md), [ADR-0009](../docs/decisions/0009-domain-events.md)) | `data` | `redis-cli ping` |
 | `migrate` | Each module's tables at their newest migration; it runs, then exits | `data` | its exit status |
-| `api` | The app API, the cloud link and the public pages, on port 8000 | `data`, `edge` | `ai-cloud health` |
-| `worker` | The modules' events and sweeps | `data` | none: it serves nothing, and restarts when it exits |
+| `api` | The app API, the cloud link and the public pages, on port 8000 | `data`, `edge` | `ai-cloud health api` |
+| `worker` | The modules' events and sweeps | `data` | `ai-cloud health worker` |
 | `cloudflared` | The tunnel's connector, 2026.12.2, only with the profile `tunnel` | `edge` | `cloudflared tunnel ready` |
 
 - **`data` is internal:** it reaches nothing outside, and cloudflared is not on it. `edge` goes out to the internet, for cloudflared and for what the api fetches.
 - **The image** is the repository's [Dockerfile](../Dockerfile): one image for every role, which runs as a user of its own, with no capability and no new privilege: its code and configuration stay root's, so it changes neither.
-- **`ai-cloud health`** asks the api for `/health` as one of the names that it serves, since the api answers `400` to any other, and exits with `1` when it does not answer `200`.
+- **Nothing can change its own files:** each service runs on a read-only file system, and writes only to a small `tmpfs` that runs no program, or to PostgreSQL's volume: the cloud's `/tmp`, PostgreSQL's `/run/postgresql` for its socket. Redis writes nothing ([ADR-0018](../docs/decisions/0018-deployment-hardening.md)).
+- **Each image** is pinned by its version and its digest. Dependabot proposes each new release as a pull request once it is a week old ([.github/dependabot.yml](../.github/dependabot.yml)), but no new major of PostgreSQL or Redis, which is upgraded by hand.
+- **`ai-cloud health api`** asks the api for `/health` as one of the names that it serves, since the api answers `400` to any other. **`ai-cloud health worker`** reads how old the worker's heartbeat is, a file in its `/tmp` that it renews while it runs: older than `[worker] heartbeat_timeout`, 30 s, fails it. Each exits with `1` when it fails.
 - **Logs** stay with Docker, rotated: 100 MB a container, compressed (Docker's `local` driver).
 
 ## The names
@@ -41,25 +43,27 @@ The tunnel is remotely managed, as Cloudflare recommends "for most use cases" (i
 
 ## Setting it up
 
-It needs Docker with Compose, and this repository cloned with its submodule (`git clone --recurse-submodules`). Each command runs from the checkout's root.
+It needs Docker with Compose, a POSIX shell, and this repository cloned with its submodule (`git clone --recurse-submodules`). On Windows, that is Docker Desktop, and Git for Windows' Git Bash for the shell; keep the checkout in your user folder, such as `C:\Users\<you>\ai-cloud` (step 3 says why). Each command runs from the checkout's root.
 
-1. **The configuration:** copy `deploy/local.toml.example` to `deploy/local.toml`, which git ignores. Its values are the project's.
+1. **The configuration:** copy `deploy/local.toml.example` to `deploy/local.toml`, and `deploy/.env.example` to `deploy/.env`; git ignores both. The first holds the project's values; the second the profiles that Compose starts, `tunnel` among them, and no secret.
 2. **The image:**
 
    ```sh
    docker compose -f deploy/compose.production.yaml build
    ```
 
-3. **The secrets:** copy `deploy/.env.example` to `deploy/.env`, which git ignores, and set:
-   - `AI_CLOUD_POSTGRES_PASSWORD` and `AI_CLOUD_REDIS_PASSWORD`: each a new random hex string, which this prints:
+3. **The secrets:**
 
-     ```sh
-     docker run --rm --entrypoint python ai-cloud -c "import secrets; print(secrets.token_hex(32))"
-     ```
+   ```sh
+   sh deploy/secrets.sh
+   ```
 
-     The two URLs below them take them as they are. PostgreSQL keeps the password it was first started with: changing it later means changing it in PostgreSQL too.
-   - `AI_CLOUD_SIGNING_KEYS`: what `docker run --rm ai-cloud signing-key` prints, in single quotes.
-   - `TUNNEL_TOKEN`: the tunnel's token, from Cloudflare's dashboard: **Networking** > **Tunnels**, the tunnel, its **Overview** tab, the **Tunnel token** card. "Anyone with access to the token will be able to run the tunnel" ([Tunnel permissions](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/remote-tunnel-permissions/), 2026-12-03): it stays in `deploy/.env` only. A token kept in the checkout's own `.env` moves here, and leaves that file.
+   It writes each secret to a file of its own in `deploy/secrets/`, which git ignores: the passwords of PostgreSQL and Redis, random, the cloud's URLs of each, Redis's configuration, which holds its password off its command line, and the keys that sign the cloud's tokens, which the image of step 2 makes. Then it asks for the tunnel's token, which it does not show as you paste it: in Cloudflare's dashboard, **Networking** > **Tunnels**, the tunnel, its **Overview** tab, the **Tunnel token** card. "Anyone with access to the token will be able to run the tunnel" ([Tunnel permissions](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/remote-tunnel-permissions/), 2026-12-03): a token kept anywhere else, such as a `.env` of an earlier set-up, is given here, then deleted from there.
+
+   It prints only the names of the files it made, and keeps each file already there: run it again to give a token skipped with Enter. Each file is readable through Docker by the service that takes it, whatever its user, in a folder that only you may open. On Windows, the folder's permissions are what keeps other users out, and they come from where the checkout is:
+   - Docker Desktop shows each file as readable by anyone ([docker/for-win#4824](https://github.com/docker/for-win/issues/4824), 2020-06-16);
+   - the script's `chmod` changes no permission there: Git Bash mounts the drives with `noacl` (its `/etc/fstab`), with which it "ignores filesystem ACLs and only fakes a subset of permission bits based on the DOS readonly attribute" ([The Cygwin Mount Table](https://cygwin.com/cygwin-ug-net/using.html), 2026-12-23);
+   - your user folder lets in only you, the system and administrators, where a drive's root, such as `D:\`, lets every user who signs in to the machine change what is in it (`icacls D:\` shows Authenticated Users with Modify).
 4. **The routes,** in Cloudflare's dashboard ([Create a tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/), 2026-06-23): **Networking** > **Tunnels**, the tunnel, the **Routes** tab, **Add route**, **Published application**, once for each of the three names of the table above:
    - **Subdomain:** `api`, `device`, or nothing for the bare domain; **Domain:** `orbitai.io.vn`; **Path:** nothing;
    - **Service URL:** `http://api:8000`;
@@ -83,13 +87,16 @@ Stop the api and the worker, migrate, then start the new version:
 ```sh
 git pull --recurse-submodules
 docker compose -f deploy/compose.production.yaml build
+sh deploy/secrets.sh
 docker compose -f deploy/compose.production.yaml stop api worker
 docker compose -f deploy/compose.production.yaml up -d --wait
 ```
 
 - **Why they stop first:** a migration must not run under the old processes. One that renames or removes what they still write could lose a write or deadlock with them (#57's review), and while a migration builds an index, writes to its table "will block until the index build is finished" ([PostgreSQL 18, CREATE INDEX](https://www.postgresql.org/docs/18/sql-createindex.html#SQL-CREATEINDEX-CONCURRENTLY)). `up -d` alone would not stop them before `migrate` runs: Compose recreates each service once those it depends on are done, and `migrate` comes first.
+- **The secrets:** a new version may add one, which `deploy/secrets.sh` makes from the passwords already there, keeping the rest. `up -d` then makes again each service whose definition changed, the names of its secrets included, as Running it says below.
 - **Meanwhile,** cloudflared answers `502` for the api, and devices connect again once it is back (the cloud link's Resuming a session).
-- **cloudflared** is pinned, and updates itself never in a container (`--no-autoupdate`): a pull request moves its version here.
+- **cloudflared** updates itself never in a container (`--no-autoupdate`): Dependabot's pull requests move each image's version here, as above.
+- **CI's Deployment job** upgrades from the version before, these same commands, over rows that it wrote with that version (`tests/deployment/`). It then makes every container again, as a restart of the machine would, checks that the rows are kept, that Redis lets in no client without its password, and that every service still runs a while later, never restarted, with no warning from the cloud in its logs.
 
 ## Running it
 
@@ -98,7 +105,14 @@ docker compose -f deploy/compose.production.yaml up -d --wait
 - **Stop:** `docker compose -f deploy/compose.production.yaml down` stops everything and keeps the data; with `--volumes`, it deletes the data too.
 - **The tunnel alone:** `docker compose -f deploy/compose.production.yaml stop cloudflared` takes the cloud off the internet, and `start cloudflared` puts it back.
 - **Each service restarts** when it exits, and when Docker starts, unless it was stopped by hand.
-- **After any change to `deploy/.env`,** `docker compose -f deploy/compose.production.yaml up -d --wait --force-recreate <services>`, naming each service that reads what changed. Compose writes a secret into a container when it starts it, and makes a container again only when its configuration's hash changes, which holds the names of its secrets, not their values (compose's `internal/confighash` and `pkg/compose/reconcile.go`, read 2026-12-23): `up -d` alone keeps the old value running, such as a signing key removed after a leak.
+- **After any change to a secret,** `docker compose -f deploy/compose.production.yaml up -d --wait --force-recreate <services>`, naming each service that reads what changed. Each service reads its secrets as it starts, and Compose makes a container again only when its configuration's hash changes, which holds the names of its secrets, not their contents (compose's `internal/confighash` and `pkg/compose/reconcile.go`, read 2026-12-23): `up -d` alone keeps the old value running, such as a signing key removed after a leak.
+- **A new password:** remove its file from `deploy/secrets/`, and run `sh deploy/secrets.sh` again, which makes it anew, and what holds it: its URL, and Redis's configuration. PostgreSQL keeps the password it was first started with: a new one is set in PostgreSQL too, before the cloud is recreated with it, with psql's `\password`, which asks for it twice; paste the new `deploy/secrets/postgres_password`:
+
+  ```sh
+  docker compose -f deploy/compose.production.yaml exec postgres psql --username ai_cloud --dbname ai_cloud --command '\password ai_cloud'
+  ```
+
+  It sends PostgreSQL the password hashed, where an `ALTER ROLE` that names it "might also be logged in the client's command history or the server log" ([PostgreSQL 18, ALTER ROLE](https://www.postgresql.org/docs/18/sql-alterrole.html); [psql](https://www.postgresql.org/docs/18/app-psql.html), `\password`, 2026-12-23). Then `up -d --wait --force-recreate migrate api worker`, as above.
 
 ## The admin page's place
 

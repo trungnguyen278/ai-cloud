@@ -1,17 +1,27 @@
 # SPDX-License-Identifier: MIT
-"""``ai-cloud health`` asks the api on its own machine for ``/health``, as one of the names
-that the api serves, and fails with a message that names no value the api gave."""
+"""``ai-cloud health api`` asks the api on its own machine for ``/health``, as one of the names
+that the api serves, and fails with a message that names no value the api gave. ``ai-cloud
+health worker`` reads how old the worker's heartbeat is, which the worker renews while it
+runs."""
 
+import asyncio
+import errno
+import logging
+import os
 import socket
+import tempfile
 import threading
+import time
 from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 import pytest
+from events_module import until
 
 from ai_cloud.entry import health
-from ai_cloud.entry.health import Unhealthy
+from ai_cloud.entry.health import HEARTBEAT_NAME, Heartbeat, Unhealthy
 
 # Production's three names, each its own, as a deployment's local.toml gives them.
 NAMES = {
@@ -88,7 +98,7 @@ def raw() -> Iterator[Callable[[bytes | None], int]]:
 
 def test_it_asks_for_health_as_a_name_the_api_serves(api: Any, make_settings: Any) -> None:
     port, asked = api(200)
-    health.check(make_settings(api={"host": "0.0.0.0", "port": port}, **NAMES))
+    health.check_api(make_settings(api={"host": "0.0.0.0", "port": port}, **NAMES))
     # The public pages' name, the first of the three, rather than the address it reaches.
     assert asked == [("/health", "cloud.example")]
 
@@ -97,7 +107,7 @@ def test_a_name_that_is_an_ipv6_address_goes_in_brackets(api: Any, make_settings
     port, asked = api(200)
     every = "http://[::1]:8000"
     names = {"accounts": {"join": {"address": every}}, "app_api": {"address": every}}
-    health.check(make_settings(api={"port": port}, devices={"server": every}, **names))
+    health.check_api(make_settings(api={"port": port}, devices={"server": every}, **names))
     assert asked == [("/health", "[::1]")]
 
 
@@ -105,7 +115,7 @@ def test_a_name_that_is_an_ipv6_address_goes_in_brackets(api: Any, make_settings
 def test_any_other_answer_fails_it(api: Any, make_settings: Any, status: int) -> None:
     port, _ = api(status)
     with pytest.raises(Unhealthy, match=f"^the api answered {status}$"):
-        health.check(make_settings(api={"port": port}, **NAMES))
+        health.check_api(make_settings(api={"port": port}, **NAMES))
 
 
 def test_an_api_that_is_not_there_fails_it(make_settings: Any) -> None:
@@ -116,7 +126,7 @@ def test_an_api_that_is_not_there_fails_it(make_settings: Any) -> None:
         socket.create_connection(("127.0.0.1", port), timeout=5)
     assert refused.value.strerror
     with pytest.raises(Unhealthy) as error:
-        health.check(make_settings(api={"port": port}, **NAMES))
+        health.check_api(make_settings(api={"port": port}, **NAMES))
     assert str(error.value) == f"the api does not answer: {refused.value.strerror}"
 
 
@@ -126,7 +136,7 @@ def test_an_api_that_says_nothing_fails_it_in_time(raw: Any, make_settings: Any)
 
     def check() -> None:
         try:
-            health.check(settings)
+            health.check_api(settings)
         except Exception as error:
             failed.append(error)
 
@@ -143,7 +153,7 @@ def test_an_api_that_says_nothing_fails_it_in_time(raw: Any, make_settings: Any)
 def test_an_answer_that_is_not_http_fails_it(raw: Any, make_settings: Any) -> None:
     port = raw(b"nothing like HTTP\r\n\r\n")
     with pytest.raises(Unhealthy, match=r"^the api's answer is not HTTP$"):
-        health.check(make_settings(api={"port": port}, **NAMES))
+        health.check_api(make_settings(api={"port": port}, **NAMES))
 
 
 @pytest.mark.parametrize(
@@ -159,3 +169,106 @@ def test_an_answer_that_is_not_http_fails_it(raw: Any, make_settings: Any) -> No
 )
 def test_it_reaches_the_api_where_it_listens(listening: str, reached: str) -> None:
     assert health._reachable(listening) == reached
+
+
+# The worker's.
+
+
+class _Unreadable(Path):
+    def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+
+def test_a_heartbeat_younger_than_its_timeout_passes(tmp_path: Path, make_settings: Any) -> None:
+    beat = tmp_path / "beat"
+    beat.touch()
+    renewed = beat.stat().st_mtime
+    settings = make_settings(worker={"heartbeat_timeout": 30})
+    health.check_worker(settings, beat, clock=lambda: renewed + 30)
+    with pytest.raises(Unhealthy, match=r"^the worker's heartbeat is 31 s old$"):
+        health.check_worker(settings, beat, clock=lambda: renewed + 30.6)
+
+
+def test_a_worker_without_a_heartbeat_fails_it(tmp_path: Path, make_settings: Any) -> None:
+    with pytest.raises(Unhealthy, match=r"^the worker has no heartbeat$"):
+        health.check_worker(make_settings(), tmp_path / "beat")
+
+
+def test_a_heartbeat_that_cannot_be_read_fails_it(tmp_path: Path, make_settings: Any) -> None:
+    with pytest.raises(
+        Unhealthy, match=r"^the worker's heartbeat cannot be read: Permission denied$"
+    ):
+        health.check_worker(make_settings(), _Unreadable(tmp_path / "beat"))
+
+
+def test_the_heartbeat_is_in_the_temporary_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_settings: Any
+) -> None:
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    assert health.heartbeat_path() == tmp_path / HEARTBEAT_NAME
+    Heartbeat(health.heartbeat_path(), 30).beat()
+    health.check_worker(make_settings())
+
+
+def test_each_role_has_its_check() -> None:
+    assert dict(health.CHECKS) == {"api": health.check_api, "worker": health.check_worker}
+
+
+@pytest.mark.anyio
+async def test_the_heartbeat_is_renewed_every_half_of_its_timeout(tmp_path: Path) -> None:
+    beat = tmp_path / "beat"
+    beats = Heartbeat(beat, 2)
+    beats.beat()
+    os.utime(beat, (0, 0))
+    stop = asyncio.Event()
+    started = time.monotonic()
+    running = asyncio.create_task(beats.run(stop))
+
+    async def renewed() -> bool:
+        return beat.stat().st_mtime > 0
+
+    await until(renewed)
+    # After half of the timeout, not at once nor after all of it.
+    assert 1 <= time.monotonic() - started < 1.9
+    stop.set()
+    await asyncio.wait_for(running, 5)
+    # A worker that stops is not healthy.
+    assert not beat.exists()
+
+
+@pytest.mark.anyio
+async def test_a_renewal_that_fails_is_logged_and_the_next_tried(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    beat = tmp_path / "gone" / "beat"
+    stop = asyncio.Event()
+    running = asyncio.create_task(Heartbeat(beat, 0.1).run(stop))
+
+    async def failed() -> bool:
+        return any(
+            r.getMessage() == "the worker's heartbeat cannot be written" for r in caplog.records
+        )
+
+    with caplog.at_level(logging.ERROR, logger=health.__name__):
+        await until(failed)
+    [record, *_] = [r for r in caplog.records if r.name == health.__name__]
+    assert record.levelno == logging.ERROR
+    assert record.reason == os.strerror(errno.ENOENT)
+    beat.parent.mkdir()
+
+    async def renewed() -> bool:
+        return beat.exists()
+
+    await until(renewed)
+    stop.set()
+    await asyncio.wait_for(running, 5)
+    assert not beat.exists()
+
+
+@pytest.mark.anyio
+async def test_a_heartbeat_that_cannot_be_removed_lets_the_worker_stop(tmp_path: Path) -> None:
+    # A directory, which unlink does not remove.
+    stop = asyncio.Event()
+    stop.set()
+    await asyncio.wait_for(Heartbeat(tmp_path, 30).run(stop), 5)
+    assert tmp_path.is_dir()

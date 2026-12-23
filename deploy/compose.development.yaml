@@ -9,7 +9,7 @@ name: ai-cloud-development
 
 services:
   postgres:
-    image: postgres:18-alpine
+    image: postgres:18.7-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
     environment:
       # A database for development only; .env.example's AI_CLOUD_DATABASE_URL matches.
       POSTGRES_USER: ai_cloud
@@ -27,7 +27,7 @@ services:
       retries: 10
 
   redis:
-    image: redis:8-alpine
+    image: redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
     ports:
       - "127.0.0.1:6379:6379"
     healthcheck:
