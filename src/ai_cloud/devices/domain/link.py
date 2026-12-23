@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
-"""The control channel's session, as the cloud link 3.14 has it, without I/O
+"""The control channel's session, as the cloud link 3.15 has it, without I/O
 (platform/protocols/cloud/README.md: The control channel, Staying connected, Resuming a
 session, Messages, The session, Errors, Updates, Update notices, Update requests, A device
-that lost its data, Update required).
+that lost its data, Update required, Drop In).
 
 A device opens a WebSocket with its access token and says its ``hello`` first; the cloud
 answers with its own. Each side numbers what it sends in the session, but for the messages
@@ -28,7 +28,9 @@ the cloud's own (``CHANNELS_MINOR``, ``CHOICES_MINOR``).
 A device's report of its updates names the choices that it holds only as its defaults, since
 3.12. The cloud keeps those that it does not name, its owner's, apart from the report, and its
 hello gives them back to a device whose hello names them (A device that lost its data;
-ai-platform's ADR-0023).
+ai-platform's ADR-0023). So it does with a device's Drop In setting, since 3.15, which the
+device reports in ``drop_in``, and which the cloud keeps as its owner's unless the device names
+it a ``default`` (Drop In; ai-platform's ADR-0027, decision 2).
 """
 
 import hashlib
@@ -43,16 +45,18 @@ from uuid import UUID
 
 from ai_cloud.devices.domain.model import (
     Allowed,
-    Choices,
     Description,
     Device,
+    DropIn,
+    Kept,
+    Reported,
     UpdateReport,
 )
 from ai_cloud.shared.protocols import Schema, Unreadable, read_json
 
 # Fixed by the cloud link (platform/protocols/cloud/README.md).
 PROTOCOL = "cloud"  # its schema, platform/protocols/cloud/schema.json
-MAJOR, MINOR = 3, 14  # the version the cloud speaks
+MAJOR, MINOR = 3, 15  # the version the cloud speaks
 # Update required: the handshake of a major that the cloud no longer speaks gets 410 Gone.
 GONE = "This version of the cloud link is no longer spoken: update the device."
 
@@ -71,6 +75,9 @@ CHANNELS_MINOR = 9
 # An update's defaults, and the hello's choices: "a report of a session below 3.12 names
 # nothing", and the choices go "in a session of 3.12 or later" (A device that lost its data).
 CHOICES_MINOR = 12
+# A device's drop_in, drop_in.configure, and the hello's choices' drop_in: a hello "which a
+# cloud of before ignores", and the rest "only in a session of 3.15 or later" (Drop In).
+DROP_IN_MINOR = 15
 MAX_MESSAGE = 1 << 20  # Messages, Sizes: "A message holds up to 1 MiB of UTF-8"
 UNNUMBERED = frozenset({"hello", "ping", "pong", "reconnect", "bye"})  # Resuming, Numbers
 LARGEST_SEQ = 2**53 - 1  # $defs/seq: what a JSON number holds exactly
@@ -225,6 +232,8 @@ class DeviceHello:
     allowed_classes: tuple[str, ...]
     # Its updates, if it updates itself: since 3.8.
     update: UpdateReport | None
+    # Its Drop In setting, if it takes Drop Ins: since 3.15.
+    drop_in: DropIn | None
     # The conversation it is in, if it is in one.
     conversation: UUID | None
     # The session it resumes, if it resumes one.
@@ -241,12 +250,19 @@ class DeviceHello:
         """The minor version of a new session: the lower of its own and the cloud's."""
         return min(MINOR, self.minor)
 
-    def changed(self, message: dict[str, Any], update: UpdateReport | None) -> DeviceHello:
-        """The hello as a valid ``device.changed`` changes it, with ``update``, what the cloud
-        keeps of the message's ``update`` in the session, if anything."""
+    @property
+    def reported(self) -> Reported:
+        """What it reports that the registry keeps."""
+        return Reported(self.update, self.drop_in, self.allowed_classes)
+
+    def changed(self, message: dict[str, Any], reported: Reported) -> DeviceHello:
+        """The hello as a valid ``device.changed`` changes it, with ``reported``, what the
+        cloud reads of the message's ``update`` and ``drop_in`` in the session."""
         changes: dict[str, Any] = {}
-        if update is not None:
-            changes["update"] = update
+        if reported.update is not None:
+            changes["update"] = reported.update
+        if reported.drop_in is not None:
+            changes["drop_in"] = reported.drop_in
         if "time_zone" in message:
             changes["time_zone"] = message["time_zone"]
         for name in ("languages", "allowed_classes"):
@@ -403,6 +419,7 @@ def read_hello(first: Message, schema: Schema) -> DeviceHello | Bye | Unanswerab
     minor = int(message["protocol"].partition(".")[2])
     device = message["device"]
     update = message.get("update")
+    drop_in = message.get("drop_in") if minor >= DROP_IN_MINOR else None
     conversation = message.get("conversation")
     resume = message.get("resume")
     return DeviceHello(
@@ -412,6 +429,7 @@ def read_hello(first: Message, schema: Schema) -> DeviceHello | Bye | Unanswerab
         languages=tuple(message["languages"]),
         allowed_classes=tuple(message["allowed_classes"]),
         update=None if update is None else read_update(update, minor),
+        drop_in=None if drop_in is None else DropIn.read(drop_in),
         conversation=None if conversation is None else UUID(conversation),
         resume=None
         if resume is None
@@ -446,6 +464,17 @@ def takes_requests(device: Device) -> bool:
     )
 
 
+def takes_drop_ins(device: Device) -> bool:
+    """Whether ``device`` takes Drop Ins, and its owner's changes of their setting: its latest
+    hello is of the cloud link 3.15 or later, and carries ``drop_in`` (Drop In; the app API
+    1.17, Reading a home's devices: drop_in)."""
+    return (
+        device.link is not None
+        and device.link >= (MAJOR, DROP_IN_MINOR)
+        and device.drop_in is not None
+    )
+
+
 def required(allowed: Allowed, link: tuple[int, int] | None, description: Description) -> bool:
     """Whether the cloud would refuse a hello of the cloud link ``link``, major and minor, from
     a device that ``description`` describes, under ``allowed``: one of a major that it no
@@ -465,14 +494,19 @@ def cloud_hello(
     now: datetime,
     ping_interval: float,
     received: int | None = None,
-    choices: Choices | None = None,
+    choices: Kept | None = None,
 ) -> dict[str, Any]:
     """The cloud's hello in the session ``session`` of version ``minor``: a new one, or one
     resumed after the device's message ``received``. It gives the device back its owner's
-    ``choices``, if there are any, in a session of 3.12 or later. The cloud holds no
-    conversations yet, and subscribes to no event, in any session: a resumed one keeps them
-    as they were."""
-    given = choices.fields() if choices is not None and minor >= CHOICES_MINOR else {}
+    ``choices``, if there are any: those of its updates in a session of 3.12 or later, and its
+    Drop In setting in one of 3.15 or later. The cloud holds no conversations yet, and
+    subscribes to no event, in any session: a resumed one keeps them as they were."""
+    given: dict[str, Any] = {}
+    if choices is not None:
+        if minor >= CHOICES_MINOR and (update := choices.update.fields()):
+            given["update"] = update
+        if minor >= DROP_IN_MINOR and choices.drop_in is not None:
+            given["drop_in"] = {"on": choices.drop_in}
     said: dict[str, Any] = {
         "type": "hello",
         "protocol": f"{MAJOR}.{minor}",
@@ -487,7 +521,7 @@ def cloud_hello(
         "ping_interval": ping_interval,
         "conversations": False,
         "events": [],
-        **({"choices": {"update": given}} if given else {}),
+        **({"choices": given} if given else {}),
     }
 
 

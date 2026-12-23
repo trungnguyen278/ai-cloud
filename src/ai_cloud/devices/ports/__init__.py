@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
 """What the devices need from outside: their store, the assertions they have seen, what the
 accounts know of people, the lowest versions that the updates allow and the releases that
-their channels offer, and, for the control channel, its connections, the presence of the
-devices whose channel is open, the sessions that they may resume, the hints that reach the
-replica that holds one, and the update requests relayed to it."""
+their channels offer, whether the service allows Drop In, and, for the control channel, its
+connections, the presence of the devices whose channel is open, the sessions that they may
+resume, the hints that reach the replica that holds one, and the requests relayed to it."""
 
 from collections.abc import AsyncIterator, Collection, Sequence
 from contextlib import AbstractAsyncContextManager
@@ -17,15 +17,15 @@ from ai_cloud.devices.domain.model import (
     Allowed,
     Answer,
     Challenge,
-    Choices,
     Description,
     Device,
     DeviceKey,
     FirstAnswer,
     HeldKey,
-    UpdateReport,
+    Kept,
+    Reported,
 )
-from ai_cloud.devices.domain.requests import Answered, Relayed, Reply, UpdateRequest
+from ai_cloud.devices.domain.requests import Answered, DeviceRequest, Relayed, Reply
 from ai_cloud.shared.app_api import IdempotencyKey
 
 
@@ -109,19 +109,20 @@ class Transaction(Protocol):
         registered: datetime,
         description: Description,
         link: tuple[int, int],
-        update: UpdateReport | None,
-    ) -> Choices | None:
+        reported: Reported,
+    ) -> Kept | None:
         """Keep what the device's hello says: what it is, the version of the cloud link that
-        it speaks, its updates, and those of their choices that it reports as its owner's, if
-        it is still under the registration of ``registered``. Its owner's choices, as they are
-        kept after it: for each, the value last reported as the owner's. None if the device is
-        no longer under that registration."""
+        it speaks, what it ``reported``, each part that it lacks as none, and those of its
+        choices that it reports as its owner's, if it is still under the registration of
+        ``registered``. Its owner's choices, as they are kept after it: for each, the value
+        last reported as the owner's. None if the device is no longer under that
+        registration."""
         ...
 
-    async def report(self, device_id: UUID, registered: datetime, update: UpdateReport) -> bool:
-        """Keep the device's updates, as its device.changed reports them, and those of their
-        choices that it reports as its owner's, if it is still under the registration of
-        ``registered``; whether it is."""
+    async def report(self, device_id: UUID, registered: datetime, reported: Reported) -> bool:
+        """Keep what the device's device.changed ``reported``, of which it holds at least one
+        part, each other part as it was, and those of its choices that it reports as its
+        owner's, if it is still under the registration of ``registered``; whether it is."""
         ...
 
     async def registrations(self, device_ids: Collection[UUID]) -> dict[UUID, datetime]:
@@ -211,6 +212,15 @@ class Lowests(Protocol):
 
     async def allowed(self, models: Collection[tuple[str, str]]) -> Allowed:
         """The lowests that apply to devices of ``models``, a kind and a model each."""
+        ...
+
+
+class DropInSwitch(Protocol):
+    """The service's switch of Drop In, which the drop-ins module keeps: the entry points give
+    its api (ai-platform's ADR-0027, decision 6)."""
+
+    async def allowed(self) -> bool:
+        """Whether the service allows Drop In now, as every replica reads it."""
         ...
 
 
@@ -393,10 +403,10 @@ class Relay(Protocol):
 
 
 class Requests(Protocol):
-    """The update requests that the devices' sessions carry, on whichever replica of the api
-    holds each: the control channels' own."""
+    """The requests that the devices' sessions carry, on whichever replica of the api holds
+    each: the control channels' own."""
 
-    async def ask(self, device_id: UUID, connection: UUID, request: UpdateRequest) -> Reply:
+    async def ask(self, device_id: UUID, connection: UUID, request: DeviceRequest) -> Reply:
         """Relay ``request`` to the session of ``device_id`` that ``connection`` holds; the
         device's reply, or why the session could not take it. ``DeviceTimedOut`` if none came
         within ``device_answer_timeout``."""

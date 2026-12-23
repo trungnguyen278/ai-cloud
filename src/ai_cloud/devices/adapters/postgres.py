@@ -37,6 +37,8 @@ from ai_cloud.devices.domain.model import (
     DeviceKey,
     FirstAnswer,
     HeldKey,
+    Kept,
+    Reported,
     UpdateReport,
 )
 from ai_cloud.shared.app_api import IdempotencyKey
@@ -151,32 +153,39 @@ class PostgresTransaction:
         registered: datetime,
         description: Description,
         link: tuple[int, int],
-        update: UpdateReport | None,
-    ) -> Choices | None:
+        reported: Reported,
+    ) -> Kept | None:
+        said = {
+            "kind": description.kind,
+            "model": description.model,
+            "software": description.software,
+            "link_major": link[0],
+            "link_minor": link[1],
+            # A hello says all of it: what it lacks, the device no longer has.
+            "update_report": None,
+            "drop_in": None,
+            "allowed_classes": None,
+        }
         described = await self._db.execute(
             _update(devices)
             .where(devices.c.id == device_id, devices.c.create_time == registered)
-            .values(
-                kind=description.kind,
-                model=description.model,
-                software=description.software,
-                link_major=link[0],
-                link_minor=link[1],
-                update_report=None if update is None else update.fields(),
-                **({} if update is None else _chosen(update)),
+            .values(said | _reported(reported))
+            .returning(
+                devices.c.chosen_channel, devices.c.chosen_automatic, devices.c.chosen_drop_in
             )
-            .returning(devices.c.chosen_channel, devices.c.chosen_automatic)
         )
         row = described.one_or_none()
-        return None if row is None else Choices(row.chosen_channel, row.chosen_automatic)
+        if row is None:
+            return None
+        return Kept(Choices(row.chosen_channel, row.chosen_automatic), row.chosen_drop_in)
 
-    async def report(self, device_id: UUID, registered: datetime, update: UpdateReport) -> bool:
-        reported = await self._db.execute(
+    async def report(self, device_id: UUID, registered: datetime, reported: Reported) -> bool:
+        done = await self._db.execute(
             _update(devices)
             .where(devices.c.id == device_id, devices.c.create_time == registered)
-            .values(update_report=update.fields(), **_chosen(update))
+            .values(**_reported(reported))
         )
-        return reported.rowcount == 1
+        return done.rowcount == 1
 
     async def registrations(self, device_ids: Collection[UUID]) -> dict[UUID, datetime]:
         # One array, however many devices a replica holds: IN would take a parameter for each,
@@ -355,13 +364,25 @@ def _device(row: Row[Any]) -> Device:
         version=row.version,
         link=(row.link_major, row.link_minor) if spoken else None,
         update=None if row.update_report is None else UpdateReport.read(row.update_report),
+        drop_in=row.drop_in,
+        allowed_classes=None if row.allowed_classes is None else tuple(row.allowed_classes),
     )
 
 
-def _chosen(update: UpdateReport) -> dict[str, Any]:
-    """The columns that ``update`` changes of its owner's choices: those that it reports as the
-    owner's. Another keeps what it had."""
-    return {f"chosen_{name}": value for name, value in update.chosen().fields().items()}
+def _reported(reported: Reported) -> dict[str, Any]:
+    """The columns that ``reported`` sets: each part that it holds, and of its owner's choices
+    those that it reports as the owner's. Another keeps what it had."""
+    columns: dict[str, Any] = {}
+    if (update := reported.update) is not None:
+        columns["update_report"] = update.fields()
+        columns |= {f"chosen_{name}": value for name, value in update.chosen().fields().items()}
+    if (drop_in := reported.drop_in) is not None:
+        columns["drop_in"] = drop_in.on
+        if drop_in.chosen is not None:
+            columns["chosen_drop_in"] = drop_in.chosen
+    if reported.allowed_classes is not None:
+        columns["allowed_classes"] = list(reported.allowed_classes)
+    return columns
 
 
 def _unique_violation(error: IntegrityError) -> bool:

@@ -35,10 +35,17 @@ _IDENTIFIER = re.compile(
 
 class Access(Enum):
     """What a person in a home may do with its devices (the app API's What each role may
-    do): everyone sees them; the owner and admins add, rename and remove them."""
+    do): everyone sees them; the owner and admins add, rename and remove them, and turn their
+    Drop In off; the owner alone turns it on (since 1.17)."""
 
     SEE = "see"
     MANAGE = "manage"
+    OWN = "own"
+
+    @property
+    def manages(self) -> bool:
+        """Whether it adds, renames and removes the devices: the owner's or an admin's."""
+        return self is not Access.SEE
 
 
 @dataclass(frozen=True)
@@ -184,6 +191,52 @@ class UpdateReport:
         return said
 
 
+@dataclass(frozen=True)
+class Kept:
+    """The owner's choices that the cloud keeps of a device, to give them back to it after it
+    lost its data: those of its updates, and its Drop In setting, None while there is none (the
+    cloud link 3.12, A device that lost its data, and 3.15, Drop In)."""
+
+    update: Choices = Choices()
+    drop_in: bool | None = None
+
+
+# The safety class that a Drop In needs, besides the device's own setting, which the cloud
+# never sets (the cloud link 3.15, Drop In; Capabilities).
+PRIVACY = "privacy"
+
+
+@dataclass(frozen=True)
+class DropIn:
+    """A device's Drop In setting, as it reports it in ``drop_in`` (the cloud link 3.15, Drop
+    In): on or off, and whether it holds it only as its default, off, for it lost its data or
+    was never given it."""
+
+    on: bool
+    default: bool = False
+
+    @classmethod
+    def read(cls, drop_in: Mapping[str, Any]) -> DropIn:
+        """The setting from a valid ``drop_in``."""
+        return cls(drop_in["on"], drop_in.get("default", False))
+
+    @property
+    def chosen(self) -> bool | None:
+        """The setting as its owner's, which the cloud keeps: None while it is a default."""
+        return None if self.default else self.on
+
+
+@dataclass(frozen=True)
+class Reported:
+    """What a device reports of itself that the registry keeps, besides what it is: its
+    updates, its Drop In setting and the safety classes that its owner allows. In a hello, each
+    that it lacks the device no longer has; in a device.changed, each None stays as it was."""
+
+    update: UpdateReport | None = None
+    drop_in: DropIn | None = None
+    allowed_classes: tuple[str, ...] | None = None
+
+
 class Allowed(Protocol):
     """The lowest versions that the cloud allows, which the updates module keeps (the cloud
     link 3.8, Update required)."""
@@ -221,10 +274,22 @@ class Device:
     # Its updates, as its latest hello or device.changed reported them: None while it
     # reports none.
     update: UpdateReport | None = None
+    # Its Drop In setting, on or off, as its latest hello or device.changed reported it: None
+    # while it reports none, as a device that takes no Drop In does (the cloud link 3.15).
+    drop_in: bool | None = None
+    # The safety classes that its owner allows, as its latest hello or device.changed reported
+    # them: None for one kept before the cloud kept them, until its next hello.
+    allowed_classes: tuple[str, ...] | None = None
 
     @property
     def etag(self) -> str:
         return weak_etag(self.version)
+
+    @property
+    def privacy_allowed(self) -> bool:
+        """Whether its owner allows its ``privacy`` class, which a Drop In needs, as it last
+        reported (the app API 1.17, Reading a home's devices: drop_in)."""
+        return self.allowed_classes is not None and PRIVACY in self.allowed_classes
 
 
 @dataclass(frozen=True)
@@ -240,6 +305,9 @@ class Shown:
     # The address of the release notes of the version that the device reports as available,
     # from its channel's file, if the file gives one.
     notes: str | None = None
+    # Whether the app sees its Drop In: the service allows Drop In, and the device takes them
+    # (the app API 1.17, Reading a home's devices: drop_in).
+    drop_in: bool = False
 
 
 @dataclass(frozen=True)

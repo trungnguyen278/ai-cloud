@@ -14,7 +14,7 @@ from uuid import UUID
 from redis.asyncio import Redis
 
 from ai_cloud.devices.domain.link import Claim, Handing, Keeping, Record
-from ai_cloud.devices.domain.requests import TYPES, Answered, Relayed, Reply, UpdateRequest
+from ai_cloud.devices.domain.requests import TYPES, Answered, DeviceRequest, Relayed, Reply
 
 PREFIX = "devices:assertion:"
 
@@ -396,7 +396,7 @@ ANSWERS_PREFIX = "devices:answers:"
 
 
 class RedisRelay:
-    """Update requests and their answers on Redis's publish and subscribe, which reach the
+    """Requests to devices and their answers on Redis's publish and subscribe, which reach the
     replicas listening at the time, once at most. Only the cloud publishes there: what it
     cannot read, it skips, as a hint."""
 
@@ -447,22 +447,24 @@ def _relayed(said: dict[str, object]) -> Relayed:
     """A request as ``RedisRelay.ask`` wrote it; ``ValueError`` if it is not one."""
     request = said["request"]
     if not isinstance(request, dict) or request.get("type") not in TYPES:
-        raise ValueError("not an update request")
-    version, automatic, channel = (
+        raise ValueError("not a request")
+    version, automatic, channel, on = (
         request.get("version"),
         request.get("automatic"),
         request.get("channel"),
+        request.get("on"),
     )
     if not (
         isinstance(version, str | None)
         and isinstance(automatic, bool | None)
         and isinstance(channel, str | None)
+        and isinstance(on, bool | None)
     ):
-        raise ValueError("not an update request")
+        raise ValueError("not a request")
     return Relayed(
         id=UUID(str(said["id"])),
         device_id=UUID(str(said["device"])),
         connection=UUID(str(said["connection"])),
-        request=UpdateRequest(request["type"], version, automatic, channel),
+        request=DeviceRequest(request["type"], version, automatic, channel, on),
         asker=UUID(str(said["asker"])),
     )

@@ -23,6 +23,7 @@ from fastapi import FastAPI
 
 from ai_cloud.accounts.api import Accounts
 from ai_cloud.devices.api import LINK_VERSION, MAX_MESSAGE, Devices
+from ai_cloud.drop_ins.api import DropIns
 from ai_cloud.entry.hosts import HostRouting, addresses, names
 from ai_cloud.entry.http import INVALID, HttpProtocol, Refusal
 from ai_cloud.entry.settings import CloudSettings
@@ -90,9 +91,10 @@ def create_app(settings: CloudSettings, secrets: ApiSecrets, catalogs: Catalogs)
         engine=engine,
         redis=redis,
         # The devices ask the updates which versions the cloud allows, and what the channels
-        # offer, through their ports.
+        # offer, and Drop In whether the service allows it, through their ports.
         lowests=Updates(engine, link=LINK_VERSION),
         releases=channels,
+        drop_ins=DropIns(engine),
     )
     if accounts.development:
         log.warning("the development provider is on: whoever reaches the api signs in as anyone")

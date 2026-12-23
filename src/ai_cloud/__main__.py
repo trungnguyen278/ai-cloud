@@ -4,7 +4,8 @@
 Each process role runs from the same package (docs/decisions/0001-architecture.md):
 ``api`` serves, ``worker`` relays the modules' events and hands them to their consumers,
 and ``migrate`` brings the database's tables up to date before a deployment's processes
-start. ``lowest`` shows or changes the lowest versions that the cloud allows, while it runs;
+start. ``lowest`` shows or changes the lowest versions that the cloud allows, while it runs,
+and ``drop-in`` the service's switch of Drop In;
 ``health`` checks the api or the worker on this machine, for its container; ``signing-key``
 makes a key for the cloud's tokens.
 """
@@ -19,7 +20,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from ai_cloud import software_version
-from ai_cloud.entry import api, health, lowests, migrate, worker
+from ai_cloud.entry import api, drop_ins, health, lowests, migrate, worker
 from ai_cloud.entry.settings import CloudSettings
 from ai_cloud.shared.catalog import CatalogError, read_catalogs
 from ai_cloud.shared.config import CONFIG_DIR_ENV, ConfigError, load_config
@@ -62,6 +63,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     configure_logging(settings.logging)
     if args.command == "lowest":
         return _lowest(url, settings, args)
+    if args.command == "drop-in":
+        print(json.dumps(asyncio.run(drop_ins.run(url, settings.database, args)), indent=2))
+        return 0
     log.info(
         "starting the %s process",
         args.command,
@@ -108,6 +112,9 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         "lowest": commands.add_parser(
             "lowest", help="show or change the lowest versions that the cloud allows"
         ),
+        "drop-in": commands.add_parser(
+            "drop-in", help="show the service's switch of Drop In, or turn it on or off"
+        ),
         "health": commands.add_parser(
             "health",
             help="check that the api or the worker on this machine works, for its container",
@@ -136,6 +143,7 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     )
     roles["health"].add_argument("role", choices=list(health.CHECKS), help="the process to check")
     lowests.add_commands(roles["lowest"])
+    drop_ins.add_commands(roles["drop-in"])
     commands.add_parser(
         "signing-key",
         help=f"print a new key for the cloud's tokens, as a JWK set ({SIGNING_KEYS_ENV})",

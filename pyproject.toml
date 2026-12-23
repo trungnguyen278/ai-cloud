@@ -77,7 +77,7 @@ name = "Layers: the entry points, then the modules, then shared"
 type = "layers"
 layers = [
   "ai_cloud.entry",
-  "ai_cloud.updates",
+  "ai_cloud.updates | ai_cloud.drop_ins",
   "ai_cloud.devices",
   "ai_cloud.accounts",
   "ai_cloud.shared",
@@ -125,12 +125,24 @@ protected_modules = [
 ]
 allowed_importers = ["ai_cloud.updates"]
 
+[[tool.importlinter.contracts]]
+name = "Drop In's insides are its own"
+type = "protected"
+protected_modules = [
+  "ai_cloud.drop_ins.adapters",
+  "ai_cloud.drop_ins.db",
+  "ai_cloud.drop_ins.domain",
+  "ai_cloud.drop_ins.ports",
+  "ai_cloud.drop_ins.service",
+]
+allowed_importers = ["ai_cloud.drop_ins"]
+
 # A module writes its events and declares its consumers; only the worker relays and delivers
 # them, so that the queue can change beneath the modules (docs/decisions/0009-domain-events.md).
 [[tool.importlinter.contracts]]
 name = "The modules know nothing of the events' queue"
 type = "forbidden"
-source_modules = ["ai_cloud.accounts", "ai_cloud.devices", "ai_cloud.updates"]
+source_modules = ["ai_cloud.accounts", "ai_cloud.devices", "ai_cloud.updates", "ai_cloud.drop_ins"]
 forbidden_modules = [
   "ai_cloud.shared.events.consumers",
   "ai_cloud.shared.events.queue",
@@ -143,7 +155,7 @@ forbidden_modules = [
 [[tool.importlinter.contracts]]
 name = "A module's own layers"
 type = "layers"
-containers = ["ai_cloud.accounts", "ai_cloud.devices", "ai_cloud.updates"]
+containers = ["ai_cloud.accounts", "ai_cloud.devices", "ai_cloud.updates", "ai_cloud.drop_ins"]
 # A module without HTTP endpoints, or without settings, has no routes or settings.
 layers = ["api", "(routes)", "service | adapters", "ports | db", "domain | (settings)"]
 

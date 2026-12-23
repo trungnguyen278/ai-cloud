@@ -23,10 +23,18 @@ SCHEMA = Schema(
 )
 
 
+# The marks and isolates of direction, which MF2 allows between its tokens and around a name
+# (UTS #35, MessageFormat, Whitespace, and its grammar's ``bidi``, CLDR 49).
+MF2_BIDI = "\u061c\u200e\u200f\u2066\u2067\u2068\u2069"
 # The MF2 option ``timeZone``, its name then ``=``, with what MF2 allows between them: spaces, and
-# the marks and isolates of direction (UTS #35, MessageFormat, Whitespace, CLDR 49). As
-# ai-platform's tools/check.py has it: not ``timeZoneStyle``, which names the value's zone.
-TIME_ZONE_OPTION = re.compile(r"\btimeZone[\s\u061c\u200e\u200f\u2066-\u2069]*=")
+# the marks. As ai-platform's tools/check.py has it: not ``timeZoneStyle``, which names the
+# value's zone.
+TIME_ZONE_OPTION = re.compile(rf"\btimeZone[\s{MF2_BIDI}]*=")
+# MF2's function ``:datetime``, which joins a date and a time by a pattern that each side's library
+# chooses apart (ai-platform's catalogs/README.md, Messages): its colon after the ``{``, a space
+# or a mark, then its name, which a mark may open, then the name's end. As tools/check.py has it:
+# not a namespace's function, ``:x:datetime``, nor the namespace ``datetime``, nor a longer one.
+DATETIME_FUNCTION = re.compile(rf"(?<=[{{\s{MF2_BIDI}]):[{MF2_BIDI}]?datetime(?=[}}\s{MF2_BIDI}])")
 
 
 def _nodes(node: Any) -> Iterator[Any]:
@@ -62,6 +70,8 @@ def problems(catalogs: Mapping[str, Mapping[str, str]]) -> list[str]:
                 found.append(f"{tag}.json, {message_id}: {error}")
             if TIME_ZONE_OPTION.search(message):
                 found.append(f"{tag}.json, {message_id}: sets timeZone, which the code gives")
+            if DATETIME_FUNCTION.search(message):
+                found.append(f"{tag}.json, {message_id}: uses :datetime, not :date and :time")
     for tag, messages in given.items():
         for message_id, names in messages.items():
             if message_id not in catalogs[SOURCE]:
@@ -89,6 +99,10 @@ def test_the_catalogs_are_translated() -> None:
         warnings.warn(f"{tag}.json lacks {', '.join(missing)}", stacklevel=1)
 
 
+# MF2's marks, written apart from MF2_BIDI, so that a mark that it leaves out fails a case.
+MARKS = [chr(mark) for mark in (0x061C, 0x200E, 0x200F, *range(0x2066, 0x206A))]
+# MF2's spaces (its grammar's ``ws``, CLDR 49), the space aside.
+SPACES = ["\n", "\u3000", "\t", "\r"]
 ENGLISH = {"home.title": "{$name}'s home", "home.hello": ".input {$relation :string}\n{{Hello!}}"}
 
 
@@ -113,8 +127,34 @@ ENGLISH = {"home.title": "{$name}'s home", "home.hello": ".input {$relation :str
             "vi.json, home.at: sets timeZone",
         ),
         *(
-            ({"en": {"home.at": f"{{$at :time timeZone {chr(mark)} =|UTC|}}"}}, "sets timeZone")
-            for mark in (0x061C, 0x200E, 0x200F, *range(0x2066, 0x206A))
+            ({"en": {"home.at": f"{{$at :time timeZone {mark} =|UTC|}}"}}, "sets timeZone")
+            for mark in MARKS
+        ),
+        *(
+            ({"en": {"home.at": f"{{$at :time timeZone{space}=|UTC|}}"}}, "sets timeZone")
+            for space in SPACES
+        ),
+        ({"en": {"home.at": "Expires {$at :datetime}"}}, "en.json, home.at: uses :datetime"),
+        (
+            {
+                "en": {"home.at": "{$at :time}"},
+                "vi": {"home.at": "Hết hạn {$at :datetime dateLength=long timePrecision=minute}"},
+            },
+            "vi.json, home.at: uses :datetime",
+        ),
+        ({"en": {"home.at": "{:datetime}"}}, "uses :datetime"),
+        *(
+            ({"en": {"home.at": message}}, "uses :datetime")
+            for space in SPACES
+            for message in (
+                f"Expires {{$at{space}:datetime}}",
+                f"{{$at :datetime{space}dateLength=long}}",
+                f"{{$at :datetime{space}}}",
+            )
+        ),
+        *(
+            ({"en": {"home.at": f"{{$at {mark}:{mark}datetime{mark}}}"}}, "uses :datetime")
+            for mark in MARKS
         ),
     ],
 )
@@ -129,9 +169,15 @@ def test_the_checks_refuse(catalogs: dict[str, dict[str, str]], says: str) -> No
         "At {$at :time timeZoneStyle=long}",  # the zone of the value, which the code gave
         "At {$at :time timeZoneStyle = short}",
         "Set timeZone in the code.",
+        "{$at :x:time start_timeZone=|UTC|}",  # the option's name at the end of a longer one
+        "Expires on {$at :date length=long} at {$at :time}",  # a date with a time
+        "{$at :x:datetime}",  # a namespace's function
+        "{$at :datetime:x}",  # the namespace
+        "{$at :datetimes}",
+        "{|:datetime|}",
     ],
 )
-def test_the_checks_accept_a_message_that_sets_no_zone(message: str) -> None:
+def test_the_checks_accept(message: str) -> None:
     assert problems({"en": {"home.at": message}}) == []
 
 

@@ -43,7 +43,13 @@ REPLAYED = {
         "devices/test_example.py::test_the_update_requests_example_runs_as_it_says"
     ),
 }
-LEFT_OUT: dict[str, str] = {}
+LEFT_OUT = {
+    "drop-in.json": (
+        "The cloud opens no Drop In, and keeps no record of one: they come with ADR-0027's "
+        "part B. devices/test_link.py::test_the_drop_in_examples_setting_runs_as_they_say "
+        "replays its setting, the requests before."
+    ),
+}
 
 
 def example(name: str) -> list[dict[str, Any]]:
@@ -160,7 +166,8 @@ def test_what_an_inventory_misses_is_named() -> None:
     replayed["gone.json"] = REPLAYED["account.json"]
     replayed["names.json"] = "accounts/test_homes.py::test_the_example"
     replayed["sign-in.json"] = "accounts/test_gone.py::test_the_sign_in_example_runs_as_it_says"
-    assert unaccounted("app", replayed, {"account.json": "Why.", "left.json": "Why."}) == [
+    left_out = LEFT_OUT | {"account.json": "Why.", "left.json": "Why."}
+    assert unaccounted("app", replayed, left_out) == [
         "homes.json: neither replayed nor left out",
         "gone.json: no example",
         "left.json: no example",

@@ -26,7 +26,7 @@ from ai_cloud.devices.adapters.redis import (
 )
 from ai_cloud.devices.db.tables import MIGRATIONS
 from ai_cloud.devices.domain.link import MAJOR, MAX_MESSAGE, MINOR
-from ai_cloud.devices.ports import Lowests, Releases
+from ai_cloud.devices.ports import DropInSwitch, Lowests, Releases
 from ai_cloud.devices.routes import router
 from ai_cloud.devices.service import DevicesService, DeviceTokens, Forgetting, Links, Sweeps
 from ai_cloud.devices.settings import DevicesSettings
@@ -69,9 +69,11 @@ class Devices:
         redis: Redis,
         lowests: Lowests,
         releases: Releases,
+        drop_ins: DropInSwitch,
     ) -> None:
         """``lowests`` are the lowest versions that the cloud allows, and ``releases`` those
-        that the channels offer, which the updates module keeps."""
+        that the channels offer, which the updates module keeps; ``drop_ins`` is the service's
+        switch of Drop In, which the drop-ins module keeps."""
         store = PostgresStore(engine)
         presence = RedisPresence(redis, settings.link.presence_ttl)
         sessions = sessions_in(redis, settings)
@@ -113,6 +115,7 @@ class Devices:
             lowests=lowests,
             releases=releases,
             requests=self._links,
+            drop_ins=drop_ins,
         )
         self.router = router(service, device_tokens, self._links)
 

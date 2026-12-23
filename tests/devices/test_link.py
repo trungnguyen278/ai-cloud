@@ -54,12 +54,15 @@ from ai_cloud.devices.adapters.redis import (
     _relayed,
 )
 from ai_cloud.devices.api import CONNECTION_RATE_PREFIX, LINK_VERSION, MAX_MESSAGE, consumers
-from ai_cloud.devices.domain.requests import CONFIGURE, Answered, Relayed, Reply, UpdateRequest
+from ai_cloud.devices.domain.link import DROP_IN_MINOR
+from ai_cloud.devices.domain.requests import CONFIGURE, Answered, DeviceRequest, Relayed, Reply
 from ai_cloud.devices.service.links import Links
+from ai_cloud.drop_ins.api import DropIns
 from ai_cloud.entry import websocket
 from ai_cloud.entry.api import ApiServer, server_config
 from ai_cloud.shared.database import create_engine
 from ai_cloud.shared.events import Event
+from ai_cloud.shared.protocols import platform_dir
 from ai_cloud.updates.api import Updates
 
 pytestmark = pytest.mark.anyio
@@ -1744,7 +1747,7 @@ async def test_update_requests_and_their_answers_cross_redis(cloud) -> None:
             return all(count == 1 for _, count in await client.pubsub_numsub(*mine))
 
         await until(subscribed)
-        configure = UpdateRequest(CONFIGURE, automatic=False, channel="beta")
+        configure = DeviceRequest(CONFIGURE, automatic=False, channel="beta")
         relayed = Relayed(uuid.uuid7(), uuid.uuid7(), uuid.uuid7(), configure, here.address)
         # What the cloud did not write is skipped.
         # Every field of a request, with a type that is none's.
@@ -1903,3 +1906,201 @@ async def test_a_device_removed_and_registered_again_gets_no_choices(cloud) -> N
         assert removed.status_code == 204
         await cloud.add_device(tokens, home, device)
         assert await choices(cloud, url, device) is None
+
+
+# The Drop In setting (the cloud link 3.15, the app API 1.17, ADR-0027).
+
+OFF_BY_DEFAULT = {"on": False, "default": True}
+
+
+@contextlib.asynccontextmanager
+async def switch(cloud: Cloud) -> AsyncIterator[DropIns]:
+    """The service's switch of Drop In, as an operator's ``ai-cloud drop-in`` turns it."""
+    engine = create_engine(cloud.database, cloud.settings.database, "ai-cloud tests")
+    try:
+        yield DropIns(engine)
+    finally:
+        await engine.dispose()
+
+
+async def turned(cloud: Cloud, on: bool) -> None:
+    async with switch(cloud) as drop_ins:
+        await drop_ins.turn(on)
+
+
+def steps(protocol: str, name: str) -> list[dict[str, Any]]:
+    """The steps of ``protocol``'s example ``name`` that a side says."""
+    path = platform_dir() / protocol / "examples" / name
+    return [
+        step for step in json.loads(path.read_text(encoding="utf-8"))["messages"] if "from" in step
+    ]
+
+
+async def test_the_drop_in_examples_setting_runs_as_they_say(cloud) -> None:
+    """The app's example of a Drop In and the cloud link's, as far as the setting goes: the
+    owner reads the robot's, off, and turns it on through its control channel (the app API
+    1.17, the cloud link 3.15, examples/drop-in.json). Their Drop Ins come with ADR-0027's
+    part B."""
+    app = steps("app", "drop-in.json")
+    said = [step["message"] for step in steps("cloud", "drop-in.json") if "message" in step]
+    tokens, home, device = await registered(cloud)
+    path = f"/app/v1/homes/{home['id']}/devices/{device.id}"
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(**said[0])
+        # The switch is off, as it starts: the app sees no Drop In.
+        assert "drop_in" not in await shown(cloud, tokens, home, device)
+        # Its operator turns it on, which every replica reads at its next decision.
+        await turned(cloud, True)
+        seen = await shown(cloud, tokens, home, device)
+        assert seen["drop_in"] == app[1]["message"]["drop_in"]
+        turning = asked(cloud, tokens, path, "configureDropIn", app[2]["message"])
+        assert await link.hear() == said[2]
+        await link.say(said[3])
+        answer = await turning
+        assert answer.status_code == app[3]["status"], answer.text
+        assert answer.headers["cache-control"] == "no-store"
+        body = conforms(answer, "device")
+        assert body["drop_in"] == app[3]["message"]["drop_in"]
+        # The setting changes no etag.
+        assert body["etag"] == seen["etag"]
+        # Its owner's privacy class, as the device reports it.
+        await link.say({"type": "device.changed", "seq": 2, "allowed_classes": ["informational"]})
+        await handled(link, 2)
+        assert (await shown(cloud, tokens, home, device))["drop_in"] == {
+            "on": True,
+            "allowed": False,
+        }
+        # Turned off, the app sees none again.
+        await turned(cloud, False)
+        assert "drop_in" not in await shown(cloud, tokens, home, device)
+
+
+async def test_a_drop_in_is_set_as_the_app_api_allows(make_cloud) -> None:
+    """Each refusal of :configureDropIn, in the app API's order: roles, then the switch and
+    whether the device takes Drop Ins, then its connection, then its answer (the app API
+    1.17, Dropping in)."""
+    cloud = await make_cloud(devices={"device_answer_timeout": 0.3})
+    family = await cloud.family()
+    device = Device()
+    await cloud.add_device(family.owner, family.home, device)
+    path = f"{family.path}/devices/{device.id}"
+
+    async def turn(tokens: dict[str, Any], on: bool = True) -> httpx2.Response:
+        return await asked(cloud, tokens, path, "configureDropIn", {"on": on})
+
+    # On is the owner's alone; off, the owner's or an admin's.
+    problem(await turn(family.admin), 403, "role_required")
+    problem(await turn(family.member, on=False), 403, "role_required")
+    problem(await turn(family.outsider), 404)
+    nowhere = f"{family.path}/devices/{uuid.uuid7()}:configureDropIn"
+    problem(await cloud.http.post(nowhere, json={"on": True}, headers=bearer(family.owner)), 404)
+    problem(await asked(cloud, family.owner, path, "configureDropIn", {}), 400)
+    problem(await asked(cloud, family.owner, path, "configureDropIn", {"on": "yes"}), 400)
+    # The switch is off, as it starts.
+    problem(await turn(family.owner), 409, "drop_in_unavailable")
+    await turned(cloud, True)
+    # Before any hello, the cloud knows of no Drop In that the device takes.
+    problem(await turn(family.owner), 409, "drop_in_unavailable")
+    async with served(cloud) as url:
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open(protocol="3.14", device=ROBOT, drop_in={"on": False})
+            problem(await turn(family.owner), 409, "drop_in_unavailable")
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open(protocol="3.15", device=ROBOT)
+            problem(await turn(family.owner), 409, "drop_in_unavailable")
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open(protocol="3.15", device=ROBOT, drop_in=OFF_BY_DEFAULT)
+            # An admin turns it off.
+            turning = asyncio.create_task(turn(family.admin, on=False))
+            assert await link.hear() == {"type": "drop_in.configure", "seq": 1, "on": False}
+            await link.say(
+                {"type": "device.changed", "seq": 1, "reply_to": 1, "drop_in": {"on": False}}
+            )
+            answer = await turning
+            assert answer.status_code == 200, answer.text
+            assert conforms(answer, "device")["drop_in"]["on"] is False
+            # No answer in time.
+            turning = asyncio.create_task(turn(family.owner))
+            assert (await link.hear())["seq"] == 2
+            problem(await turning, 504)
+            # A device that answers not_supported takes none.
+            turning = asyncio.create_task(turn(family.owner))
+            assert (await link.hear())["seq"] == 3
+            refusal = {"type": "error", "seq": 2, "reply_to": 3, "code": "not_supported"}
+            await link.say(refusal | {"message": "no"})
+            problem(await turning, 409, "drop_in_unavailable")
+            # An error that the app API does not name.
+            turning = asyncio.create_task(turn(family.owner))
+            assert (await link.hear())["seq"] == 4
+            refusal = {"type": "error", "seq": 3, "reply_to": 4, "code": "internal"}
+            await link.say(refusal | {"message": "the device failed"})
+            problem(await turning, 502)
+        await until(lambda: _disconnected(cloud, family.owner, family.home, device))
+        problem(await turn(family.owner), 409, "device_not_connected")
+        # Turned off, the switch refuses first.
+        await turned(cloud, False)
+        problem(await turn(family.owner), 409, "drop_in_unavailable")
+
+
+async def given(cloud: Cloud, url: str, device: Device, drop_in: dict[str, Any]) -> Any:
+    """The Drop In setting that the cloud's hello gives ``device``, whose hello reports
+    ``drop_in``; None if it gives none."""
+    async with linked(url, await token(cloud, device)) as link:
+        answer = await link.open(protocol="3.15", device=ROBOT, drop_in=drop_in)
+    return answer.get("choices", {}).get("drop_in")
+
+
+async def test_a_device_gets_back_the_drop_in_that_the_registry_keeps(cloud) -> None:
+    """Whatever the switch: the device never learns of it (ADR-0027, decision 6)."""
+    tokens, home, device = await registered(cloud)
+    async with served(cloud) as url:
+        # Nothing kept, and a default is never taken for the owner's.
+        assert await given(cloud, url, device, OFF_BY_DEFAULT) is None
+        assert await given(cloud, url, device, {"on": True}) is None
+        assert await given(cloud, url, device, OFF_BY_DEFAULT) == {"on": True}
+        # A device.changed reports the owner's as well.
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open(protocol="3.15", device=ROBOT, drop_in={"on": True})
+            await link.say({"type": "device.changed", "seq": 1, "drop_in": {"on": False}})
+            await handled(link, 1)
+        await turned(cloud, True)
+        assert await given(cloud, url, device, OFF_BY_DEFAULT) == {"on": False}
+        # Forgotten with the registration.
+        removed = await cloud.http.delete(
+            f"/app/v1/homes/{home['id']}/devices/{device.id}", headers=bearer(tokens)
+        )
+        assert removed.status_code == 204
+        await cloud.add_device(tokens, home, device)
+        assert "drop_in" not in await shown(cloud, tokens, home, device)
+        assert await given(cloud, url, device, OFF_BY_DEFAULT) is None
+
+
+async def test_a_session_of_3_14_resumed_at_3_15_is_sent_no_drop_in_change(cloud) -> None:
+    """A device of 3.15 whose session a cloud of 3.14 began, at the cloud's minor, resumes it
+    with the same hello once the cloud speaks 3.15: the session keeps its minor (Resuming a
+    session), so the app's change is refused with drop_in_unavailable, and the device is sent
+    nothing (the cloud link 3.15, Drop In)."""
+    tokens, home, device = await registered(cloud)
+    path = f"/app/v1/homes/{home['id']}/devices/{device.id}"
+    record = f"{SESSION_PREFIX}{device.id}"
+    said = {"protocol": "3.15", "device": ROBOT, "drop_in": OFF_BY_DEFAULT}
+
+    async def parked() -> bool:
+        return await cloud.redis("HGET", record, "owner") == b""
+
+    await turned(cloud, True)
+    async with served(cloud) as url:
+        async with linked(url, await token(cloud, device)) as link:
+            answer = await link.open(**said)
+        await until(parked)
+        # As a cloud of 3.14 kept it.
+        await cloud.redis("HSET", record, "minor", str(DROP_IN_MINOR - 1))
+        async with linked(url, await token(cloud, device)) as link:
+            await link.say(resuming(answer, 0, **said))
+            resumed = await link.hear()
+            assert (resumed["resumed"], resumed["protocol"]) == (True, f"3.{DROP_IN_MINOR - 1}")
+            turning = asked(cloud, tokens, path, "configureDropIn", {"on": True})
+            problem(await turning, 409, "drop_in_unavailable")
+            # The next message that the device hears answers its own.
+            await link.say({"type": "ping", "received": 0})
+            assert await link.hear() == {"type": "pong", "received": 0}

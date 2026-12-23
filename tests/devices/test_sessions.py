@@ -29,16 +29,27 @@ from ai_cloud.devices.domain.errors import (
     Unauthenticated,
     Unavailable,
 )
-from ai_cloud.devices.domain.link import MINOR, NOT_FIRST, NOTICED, Claim, Closed, Record
+from ai_cloud.devices.domain.link import (
+    DROP_IN_MINOR,
+    MINOR,
+    NOT_FIRST,
+    NOTICED,
+    Claim,
+    Closed,
+    Record,
+)
 from ai_cloud.devices.domain.model import (
     Choices,
     Description,
     Device,
+    DropIn,
+    Kept,
     Opening,
+    Reported,
     TokenHolder,
     UpdateReport,
 )
-from ai_cloud.devices.domain.requests import INSTALL, Answered, Relayed, Reply, UpdateRequest
+from ai_cloud.devices.domain.requests import INSTALL, Answered, DeviceRequest, Relayed, Reply
 from ai_cloud.devices.service.links import RECONNECT, TAKEN_OVER, Links
 from ai_cloud.devices.settings import LinkSettings
 from ai_cloud.shared import rates
@@ -108,8 +119,10 @@ class Store:
     elsewhere would, ``describing`` runs while a hello is kept, ``holding`` while a home's
     lock is waited for, ``removing`` as a device is removed, before the registry holds it no
     more, and ``reporting`` as a device's updates are kept, which ``reports`` has, and
-    ``described`` those of its hellos. ``chosen`` has each device's owner's choices, as the
-    reports give them."""
+    ``described`` those of its hellos; ``drop_ins`` has what each report or hello gives of the
+    Drop In setting and ``allowed`` of the allowed classes. ``chosen`` has each device's
+    owner's choices of its updates, as the reports give them, and ``chosen_drop_in`` its
+    owner's Drop In setting."""
 
     def __init__(self) -> None:
         self.held: dict[UUID, datetime] = {}
@@ -121,6 +134,9 @@ class Store:
         self.reports: list[UpdateReport] = []
         self.described: list[UpdateReport | None] = []
         self.chosen: dict[UUID, Choices] = {}
+        self.chosen_drop_in: dict[UUID, bool] = {}
+        self.drop_ins: list[DropIn | None] = []
+        self.allowed: list[tuple[str, ...] | None] = []
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[Store]:
@@ -132,24 +148,34 @@ class Store:
         registered: datetime,
         _: Description,
         __: tuple[int, int],
-        update: UpdateReport | None,
-    ) -> Choices | None:
+        reported: Reported,
+    ) -> Kept | None:
         self.describing()
         if self.held.get(device_id) != registered:
             return None
-        self.described.append(update)
-        if update is not None:
-            self._choose(device_id, update)
-        return self.chosen.get(device_id, Choices())
+        self.described.append(reported.update)
+        self.drop_ins.append(reported.drop_in)
+        self.allowed.append(reported.allowed_classes)
+        self._choose(device_id, reported)
+        return Kept(self.chosen.get(device_id, Choices()), self.chosen_drop_in.get(device_id))
 
-    def _choose(self, device_id: UUID, update: UpdateReport) -> None:
-        before = self.chosen.get(device_id, Choices())
-        self.chosen[device_id] = dataclasses.replace(before, **update.chosen().fields())
+    def _choose(self, device_id: UUID, reported: Reported) -> None:
+        if (update := reported.update) is not None:
+            before = self.chosen.get(device_id, Choices())
+            self.chosen[device_id] = dataclasses.replace(before, **update.chosen().fields())
+        if reported.drop_in is not None and reported.drop_in.chosen is not None:
+            self.chosen_drop_in[device_id] = reported.drop_in.chosen
 
-    async def report(self, device_id: UUID, registered: datetime, update: UpdateReport) -> bool:
+    async def report(self, device_id: UUID, registered: datetime, reported: Reported) -> bool:
+        assert reported != Reported(), "a report holds at least one part"
         await self.reporting()
-        self.reports.append(update)
-        self._choose(device_id, update)
+        if reported.update is not None:
+            self.reports.append(reported.update)
+        if reported.drop_in is not None:
+            self.drop_ins.append(reported.drop_in)
+        if reported.allowed_classes is not None:
+            self.allowed.append(reported.allowed_classes)
+        self._choose(device_id, reported)
         return self.held.get(device_id) == registered
 
     async def registrations(self, device_ids: Collection[UUID]) -> dict[UUID, datetime]:
@@ -1547,6 +1573,11 @@ CONVERSATIONS = (
 # The examples whose parts the cloud does not take, and why.
 LEFT_OUT = {
     "conversation.json": CONVERSATIONS,
+    "drop-in.json": (
+        "The cloud opens no Drop In: its room, and conversation.start with drop_in, come with "
+        "ADR-0027's part B. test_the_drop_in_example_s_setting_runs_as_it_says replays its "
+        "setting, the messages before."
+    ),
     "reminder.json": CONVERSATIONS,
     "resume-after-idle.json": CONVERSATIONS,
     "resume-in-conversation.json": CONVERSATIONS,
@@ -2048,7 +2079,7 @@ class Slow(Store):
         super().__init__()
         self.delay = delay
 
-    async def describe(self, *args: Any) -> Choices | None:
+    async def describe(self, *args: Any) -> Kept | None:
         await asyncio.sleep(self.delay)
         return await super().describe(*args)
 
@@ -2780,7 +2811,7 @@ async def test_updates_that_cannot_be_kept_are_answered_and_the_session_goes_on(
     answer = await channel.hear()
     assert (answer["type"], answer["reply_to"], answer["code"]) == ("error", 1, "internal")
     [record] = [
-        each for each in caplog.records if each.msg == "a device's updates could not be kept"
+        each for each in caplog.records if each.msg == "a device's report could not be kept"
     ]
     assert record.exc_info is not None
     channel.say({"type": "ping", "received": 0})
@@ -3003,7 +3034,7 @@ def asked(replica: Links, channel: Channel, request: dict[str, Any]) -> asyncio.
     """Ask ``replica``, as the app would, to relay ``request`` to the device whose session
     ``channel`` holds."""
     session = session_of(replica, channel)
-    update = UpdateRequest(**request)
+    update = DeviceRequest(**request)
     return asyncio.create_task(replica.ask(session.device_id, session.connection, update))
 
 
@@ -3131,7 +3162,7 @@ async def test_a_session_that_takes_no_request_is_not_sent_one(first: dict[str, 
 
 def relayed(session: Any) -> Relayed:
     """A request to ``session``'s device, from a replica of the tests' own."""
-    request = UpdateRequest(INSTALL, "0.8.0")
+    request = DeviceRequest(INSTALL, "0.8.0")
     return Relayed(uuid.uuid7(), session.device_id, session.connection, request, uuid.uuid7())
 
 
@@ -3195,7 +3226,7 @@ async def test_a_request_goes_to_the_replica_that_holds_the_session() -> None:
     async with running(here, there, heard=bus):
         serving, _ = await opened(here, held(store), channel, hello_3_9())
         session = session_of(here, channel)
-        request = UpdateRequest(INSTALL, "0.8.0")
+        request = DeviceRequest(INSTALL, "0.8.0")
         asking = asyncio.create_task(there.ask(session.device_id, session.connection, request))
         assert await channel.hear() == INSTALL_0_8 | {"seq": 1}
         channel.say({"type": "device.changed", "seq": 1, "reply_to": 1, "update": STABLE})
@@ -3217,7 +3248,7 @@ async def test_a_request_to_a_connection_held_nowhere_times_out() -> None:
     async with running(replica, heard=bus):
         serving, _ = await opened(replica, held(store), channel, hello_3_9())
         session = session_of(replica, channel)
-        request = UpdateRequest(INSTALL, "0.8.0")
+        request = DeviceRequest(INSTALL, "0.8.0")
         await timed_out(replica.ask(session.device_id, uuid.uuid7(), request))
         assert replica._replies == {}
         channel.say({"type": "ping", "received": 0})
@@ -3727,3 +3758,209 @@ async def test_the_resume_older_version_example_runs_as_it_says() -> None:
     assert store.chosen[opening.device_id] == Choices("stable", False)
     channel.gone()
     await serving
+
+
+# The Drop In setting (the cloud link 3.15, ADR-0027).
+
+OFF_BY_DEFAULT = {"on": False, "default": True}
+DROP_IN_ON = {"type": "drop_in.configure", "on": True}
+
+
+def hello_3_15(drop_in: dict[str, Any] | None, **changes: Any) -> dict[str, Any]:
+    """A robot's hello of 3.15, with its Drop In setting ``drop_in`` unless it is None."""
+    said = {"protocol": "3.15", "device": ROBOT} | ({} if drop_in is None else {"drop_in": drop_in})
+    return hello(**(said | changes))
+
+
+async def test_the_drop_in_example_s_setting_runs_as_it_says() -> None:
+    """The cloud link's example of a Drop In, as far as its setting goes: a hello that names
+    it a default, which gets none back, then its owner's change, relayed and kept (the cloud
+    link 3.15, examples/drop-in.json). Its Drop Ins come with their room, ADR-0027's part B."""
+    run = Example("drop-in.json")
+    store, bus = Store(), Bus()
+    replica = links(store, hints=bus)
+    opening = held(store)
+    channel = Channel()
+    async with running(replica, heard=bus):
+        serving, said = await opened(replica, opening, channel, run.device(0))
+        # The example's cloud holds conversations, which this one does not.
+        assert said["conversations"] is False
+        run.check(said | {"conversations": True}, 1)
+        assert store.drop_ins == [DropIn(on=False, default=True)]
+        assert store.allowed == [tuple(run.device(0)["allowed_classes"])]
+        assert store.chosen_drop_in == {}
+        asking = asked(replica, channel, run.cloud(2))
+        run.check(await channel.hear(), 2)
+        channel.say(run.device(3))
+        assert await asking is Reply.CHANGED
+        # Kept before the app reads the device again.
+        assert store.drop_ins[-1] == DropIn(on=True)
+        assert store.chosen_drop_in == {opening.device_id: True}
+        channel.gone()
+        await serving
+
+
+async def test_a_device_that_names_its_drop_in_a_default_gets_back_its_owner_s() -> None:
+    store = Store()
+    replica = links(store)
+    opening = held(store)
+    # Nothing kept, and a default is never taken for the owner's.
+    assert "choices" not in await answered_hello(replica, opening, hello_3_15(OFF_BY_DEFAULT))
+    assert store.chosen_drop_in == {}
+    # The value that a hello reports without default is the owner's, given back to one that
+    # names it a default.
+    assert "choices" not in await answered_hello(replica, opening, hello_3_15({"on": True}))
+    answer = await answered_hello(replica, opening, hello_3_15(OFF_BY_DEFAULT))
+    assert answer["choices"] == {"drop_in": {"on": True}}
+    # A hello without drop_in, or a session of 3.14, gets none, and changes none.
+    assert "choices" not in await answered_hello(replica, opening, hello_3_15(None))
+    before = hello_3_15(OFF_BY_DEFAULT, protocol=f"3.{DROP_IN_MINOR - 1}")
+    assert "choices" not in await answered_hello(replica, opening, before)
+    assert store.chosen_drop_in == {opening.device_id: True}
+    # Off is the owner's too.
+    assert "choices" not in await answered_hello(replica, opening, hello_3_15({"on": False}))
+    answer = await answered_hello(replica, opening, hello_3_15(OFF_BY_DEFAULT))
+    assert answer["choices"] == {"drop_in": {"on": False}}
+
+
+async def test_the_owner_s_drop_in_and_updates_are_given_back_together() -> None:
+    store = Store()
+    replica = links(store)
+    opening = held(store)
+    store.chosen[opening.device_id] = Choices("beta", automatic=False)
+    store.chosen_drop_in[opening.device_id] = True
+    lost = DEFAULTS | {"defaults": ["channel", "automatic"]}
+    answer = await answered_hello(replica, opening, hello_3_15(OFF_BY_DEFAULT, update=lost))
+    assert answer["choices"] == {
+        "update": {"channel": "beta", "automatic": False},
+        "drop_in": {"on": True},
+    }
+
+
+@pytest.mark.parametrize(
+    ("minor", "kept"),
+    [pytest.param(DROP_IN_MINOR - 1, False, id="3.14"), pytest.param(MINOR, True, id="its own")],
+)
+async def test_a_device_s_drop_in_is_kept_from_a_session_of_3_15(minor: int, kept: bool) -> None:
+    """A hello's and a device.changed's drop_in, read in a session of 3.15 or later; a cloud
+    of before ignores them (the cloud link 3.15, Drop In)."""
+    store = Store()
+    replica = links(store)
+    opening = held(store)
+    channel = Channel()
+    first = hello_3_15(OFF_BY_DEFAULT, protocol=f"3.{minor}")
+    serving, _ = await opened(replica, opening, channel, first)
+    channel.say({"type": "device.changed", "seq": 1, "drop_in": {"on": True}})
+    await handled(channel, 1)
+    # A default reported later leaves the owner's as kept.
+    channel.say({"type": "device.changed", "seq": 2, "drop_in": OFF_BY_DEFAULT})
+    await handled(channel, 2)
+    channel.gone()
+    await serving
+    if kept:
+        assert store.drop_ins == [DropIn(False, True), DropIn(True), DropIn(False, True)]
+        assert store.chosen_drop_in == {opening.device_id: True}
+    else:
+        assert store.drop_ins == [None]
+        assert store.chosen_drop_in == {}
+
+
+async def test_a_device_s_allowed_classes_are_kept_as_it_reports_them() -> None:
+    store = Store()
+    replica = links(store)
+    opening = held(store)
+    channel = Channel()
+    serving, _ = await opened(replica, opening, channel, hello_3_15(None))
+    channel.say({"type": "device.changed", "seq": 1, "allowed_classes": ["informational"]})
+    await handled(channel, 1)
+    channel.gone()
+    await serving
+    assert store.allowed == [tuple(hello()["allowed_classes"]), ("informational",)]
+    assert store.drop_ins == [None]
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        pytest.param(hello_3_15(None, update=DEFAULTS), id="no drop_in"),
+        pytest.param(hello_3_15({"on": True}, protocol=f"3.{DROP_IN_MINOR - 1}"), id="3.14"),
+    ],
+)
+async def test_drop_in_configure_reaches_only_a_device_that_takes_drop_ins(
+    first: dict[str, Any],
+) -> None:
+    """Only in a session of 3.15 or later, to a device whose hello carries drop_in (the cloud
+    link 3.15, Drop In): any other is answered unsupported, and is sent nothing."""
+    store, bus = Store(), Bus()
+    replica = links(store, hints=bus)
+    channel = Channel()
+    async with running(replica, heard=bus):
+        serving, _ = await opened(replica, held(store), channel, first)
+        assert await asked(replica, channel, DROP_IN_ON) is Reply.UNSUPPORTED
+        channel.gone()
+        await serving
+    assert channel.sent.empty()
+
+
+async def test_a_drop_in_device_that_reports_no_updates_takes_no_update_request() -> None:
+    store, bus = Store(), Bus()
+    replica = links(store, hints=bus)
+    channel = Channel()
+    async with running(replica, heard=bus):
+        serving, _ = await opened(replica, held(store), channel, hello_3_15(OFF_BY_DEFAULT))
+        assert await asked(replica, channel, INSTALL_0_8) is Reply.UNSUPPORTED
+        channel.gone()
+        await serving
+    assert channel.sent.empty()
+
+
+async def test_an_answer_needs_the_part_that_its_request_asked_of() -> None:
+    """A device.changed that answers a request carries the part that it changed, drop_in for
+    drop_in.configure and update for an update's (the cloud link 3.15): one without it is no
+    answer the cloud can give back, and the app is told of a failure. A device that takes
+    none answers not_supported."""
+    store, bus = Store(), Bus()
+    replica = links(store, hints=bus)
+    channel = Channel()
+    first = hello_3_15(OFF_BY_DEFAULT, update=DEFAULTS)
+    async with running(replica, heard=bus):
+        serving, _ = await opened(replica, held(store), channel, first)
+        asking = asked(replica, channel, DROP_IN_ON)
+        assert await channel.hear() == DROP_IN_ON | {"seq": 1}
+        channel.say({"type": "device.changed", "seq": 1, "reply_to": 1, "update": DEFAULTS})
+        assert await asking is Reply.FAILED
+        asking = asked(replica, channel, {"type": "update.configure", "automatic": False})
+        assert (await channel.hear())["seq"] == 2
+        channel.say({"type": "device.changed", "seq": 2, "reply_to": 2, "drop_in": {"on": True}})
+        assert await asking is Reply.FAILED
+        asking = asked(replica, channel, DROP_IN_ON)
+        assert (await channel.hear())["seq"] == 3
+        refusal = {"type": "error", "seq": 3, "reply_to": 3, "code": "not_supported"}
+        channel.say(refusal | {"message": "no Drop In here"})
+        assert await asking is Reply.UNSUPPORTED
+        channel.gone()
+        await serving
+
+
+async def test_a_session_of_3_14_resumed_by_a_hello_of_3_15_takes_no_drop_in_configure() -> None:
+    """A session keeps the minor that it began with (Resuming a session): one of 3.14 that a
+    device of 3.15 resumes, whose hello carries drop_in, is sent no drop_in.configure, which
+    the cloud link 3.15 sends only in a session of 3.15 or later, and the cloud answers
+    unsupported, which the app reads as drop_in_unavailable."""
+    store, bus, records = Store(), Bus(), Records()
+    replica = links(store, hints=bus, records=records)
+    opening = held(store)
+    began = hello_3_15(OFF_BY_DEFAULT)
+    session = (await answered_hello(replica, opening, began))["session"]
+    parked = records.held[opening.device_id]
+    parked.record = dataclasses.replace(parked.record, minor=DROP_IN_MINOR - 1)
+    channel = Channel()
+    async with running(replica, heard=bus):
+        serving, said = await opened(replica, opening, channel, resuming(session, 0, **began))
+        assert (said["resumed"], said["protocol"]) == (True, f"3.{DROP_IN_MINOR - 1}")
+        # The registry keeps the hello's drop_in, read by the hello's own minor.
+        assert store.drop_ins[-1] == DropIn(on=False, default=True)
+        assert await asked(replica, channel, DROP_IN_ON) is Reply.UNSUPPORTED
+        channel.gone()
+        await serving
+    assert channel.sent.empty()

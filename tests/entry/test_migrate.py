@@ -19,6 +19,7 @@ from sqlalchemy import Column, Connection, Text, inspect, text
 
 from ai_cloud.accounts.db.tables import MIGRATIONS as ACCOUNTS
 from ai_cloud.devices.db.tables import MIGRATIONS as DEVICES
+from ai_cloud.drop_ins.db.tables import MIGRATIONS as DROP_INS
 from ai_cloud.entry.migrate import MODULES, alembic_config, migrate, revise
 from ai_cloud.shared import database
 from ai_cloud.shared.database import (
@@ -114,9 +115,10 @@ NEWEST = {
     ),
     DEVICES.schema: (
         ["alembic_version", "challenges", "devices", "idempotency_keys", "keys"],
-        "devices_0008",
+        "devices_0009",
     ),
     UPDATES.schema: (["alembic_version", "link_lowests", "software_lowests"], "updates_0001"),
+    DROP_INS.schema: (["alembic_version", "switch"], "drop_ins_0001"),
 }
 
 

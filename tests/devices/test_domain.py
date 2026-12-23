@@ -19,6 +19,7 @@ from ai_cloud.devices.domain.model import (
     Binding,
     Choices,
     Description,
+    Kept,
     UpdateReport,
     binding,
     challenge_hash,
@@ -362,3 +363,51 @@ def test_an_install_s_progress_is_kept_in_whole_percent() -> None:
     assert json.dumps(report.fields()["install"]) == (
         '{"version": "0.5.0", "state": "downloading", "progress": 42}'
     )
+
+
+@pytest.mark.parametrize(
+    ("spoke", "drop_in", "takes"),
+    [
+        pytest.param((3, link.DROP_IN_MINOR), False, True, id="3.15"),
+        pytest.param((link.MAJOR + 1, 0), True, True, id="a later major"),
+        pytest.param((3, link.DROP_IN_MINOR), None, False, id="no drop_in"),
+        pytest.param((3, link.DROP_IN_MINOR - 1), False, False, id="3.14"),
+        pytest.param(None, False, False, id="no hello"),
+    ],
+)
+def test_a_device_takes_drop_ins_once_a_hello_of_3_15_carries_its_setting(
+    spoke: tuple[int, int] | None, drop_in: bool | None, takes: bool
+) -> None:
+    now = datetime.now(UTC)
+    device = Registered(uuid.uuid7(), uuid.uuid7(), now, None, None, 1, spoke, None, drop_in)
+    assert link.takes_drop_ins(device) is takes
+
+
+@pytest.mark.parametrize(
+    ("allowed", "privacy"),
+    [
+        pytest.param(("informational", "privacy"), True, id="allowed"),
+        pytest.param(("informational",), False, id="not allowed"),
+        pytest.param(None, False, id="never reported"),
+    ],
+)
+def test_a_device_s_privacy_class_is_allowed_as_it_last_reported(
+    allowed: tuple[str, ...] | None, privacy: bool
+) -> None:
+    now = datetime.now(UTC)
+    device = Registered(uuid.uuid7(), uuid.uuid7(), now, None, None, 1, allowed_classes=allowed)
+    assert device.privacy_allowed is privacy
+
+
+@pytest.mark.parametrize(
+    ("minor", "given"),
+    [
+        pytest.param(link.DROP_IN_MINOR, {"drop_in": {"on": True}}, id="3.15"),
+        pytest.param(link.DROP_IN_MINOR - 1, None, id="3.14"),
+    ],
+)
+def test_the_cloud_gives_back_a_drop_in_setting_from_3_15(
+    minor: int, given: dict[str, Any] | None
+) -> None:
+    said = link.cloud_hello(uuid.uuid7(), minor, datetime.now(UTC), 20, choices=Kept(drop_in=True))
+    assert said.get("choices") == given

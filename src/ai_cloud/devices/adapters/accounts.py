@@ -4,7 +4,7 @@ talk)."""
 
 from uuid import UUID
 
-from ai_cloud.accounts.api import Accounts
+from ai_cloud.accounts.api import Accounts, Role
 from ai_cloud.accounts.api import Unauthenticated as AccountUnauthenticated
 from ai_cloud.devices.domain.errors import Unauthenticated
 from ai_cloud.devices.domain.model import Access
@@ -25,5 +25,8 @@ class AccountsPeople:
         membership = await self._accounts.membership(account_id, home_id)
         if membership is None:
             return None
-        # Those who manage a home add and remove its devices; everyone in it sees them.
+        # Those who manage a home add and remove its devices, and its owner alone turns their
+        # Drop In on; everyone in it sees them.
+        if membership.role is Role.OWNER:
+            return Access.OWN
         return Access.MANAGE if membership.manages else Access.SEE
