@@ -30,11 +30,14 @@ from ai_cloud.shared.catalog import LOCALES_DIR_ENV
 from ai_cloud.shared.config import default_config_dir
 from ai_cloud.shared.database import create_engine
 from ai_cloud.shared.jose import SigningKeys
+from ai_cloud.shared.livekit import LiveKitKeys
 
 STARTUP = 20.0  # seconds a process may take to answer, on a slow CI machine
 # Connections open as they are first used: the api's health check reaches neither.
 DATABASE = "postgresql://cloud:hunter2@127.0.0.1:1/cloud"
 REDIS = "redis://127.0.0.1:1/0"
+# The keys of the LiveKit server that the development environment names.
+LIVEKIT = {"AI_CLOUD_LIVEKIT_API_KEY": "key", "AI_CLOUD_LIVEKIT_API_SECRET": "hunter2"}
 
 
 @pytest.fixture
@@ -50,6 +53,7 @@ def secrets(monkeypatch: pytest.MonkeyPatch, jwk_set: Callable[[int], str]) -> d
         "AI_CLOUD_DATABASE_URL": DATABASE,
         "AI_CLOUD_REDIS_URL": REDIS,
         "AI_CLOUD_SIGNING_KEYS": jwk_set(1),
+        **LIVEKIT,
     }
     for name, value in values.items():
         monkeypatch.setenv(name, value)
@@ -133,7 +137,9 @@ def test_the_environment_comes_from_the_command_line_or_a_variable(
     ]
 
 
-@pytest.mark.parametrize("missing", ["AI_CLOUD_DATABASE_URL", "AI_CLOUD_SIGNING_KEYS"])
+@pytest.mark.parametrize(
+    "missing", ["AI_CLOUD_DATABASE_URL", "AI_CLOUD_SIGNING_KEYS", "AI_CLOUD_LIVEKIT_API_SECRET"]
+)
 def test_the_api_stops_without_its_secrets(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -193,17 +199,20 @@ def test_migrate_needs_the_database_only(
     assert capsys.readouterr().out.strip() == "written.py"
 
 
-def test_the_worker_needs_the_database_and_redis_only(
+def test_the_worker_needs_the_database_redis_and_livekit_only(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     worked: list[WorkerSecrets],
 ) -> None:
-    for name, value in (("AI_CLOUD_DATABASE_URL", DATABASE), ("AI_CLOUD_REDIS_URL", REDIS)):
+    needed = {"AI_CLOUD_DATABASE_URL": DATABASE, "AI_CLOUD_REDIS_URL": REDIS, **LIVEKIT}
+    for name, value in needed.items():
         assert main(["worker", "--environment", "development"]) == 2
-        assert name in capsys.readouterr().err
+        error = capsys.readouterr().err
+        assert name in error
+        assert "hunter2" not in error
         monkeypatch.setenv(name, value)
     assert main(["worker", "--environment", "development"]) == 0
-    assert worked == [WorkerSecrets(DATABASE, REDIS)]
+    assert worked == [WorkerSecrets(DATABASE, REDIS, LiveKitKeys("key", "hunter2"))]
 
 
 @pytest.mark.parametrize(
@@ -370,7 +379,12 @@ def test_the_worker_process_relays_until_it_is_told_to_stop(
     windows = sys.platform == "win32"
     process = subprocess.Popen(
         [*command, "--config-dir", str(config_dir)],
-        env={**os.environ, "AI_CLOUD_DATABASE_URL": postgres_url, "AI_CLOUD_REDIS_URL": redis_url},
+        env={
+            **os.environ,
+            "AI_CLOUD_DATABASE_URL": postgres_url,
+            "AI_CLOUD_REDIS_URL": redis_url,
+            **LIVEKIT,
+        },
         stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",

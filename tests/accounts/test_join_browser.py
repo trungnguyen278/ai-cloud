@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 from fastapi import FastAPI
 from playwright.async_api import Browser, Page, async_playwright, expect
+from rooms import KEYS as LIVEKIT_KEYS
 
 from ai_cloud.entry.api import ApiSecrets, ApiServer, create_app, server_config
 from ai_cloud.shared.catalog import read_catalogs
@@ -87,6 +88,7 @@ async def site(make_settings: Any, jwk_set: Callable[[int], str]) -> AsyncIterat
         "postgresql://cloud@127.0.0.1:1/cloud",
         "redis://127.0.0.1:1/0",
         SigningKeys.from_jwk_set(jwk_set(1)),
+        LIVEKIT_KEYS,
     )
     app = create_app(settings, secrets, read_catalogs())
     received = Received(app)

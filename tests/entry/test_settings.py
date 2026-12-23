@@ -109,3 +109,16 @@ def test_the_worker_s_heartbeat_lasts_some_time(make_settings: Any, seconds: flo
     with pytest.raises(ConfigError) as error:
         make_settings(worker={"heartbeat_timeout": seconds})
     assert str(error.value) == "worker.heartbeat_timeout: Input should be greater than 0"
+
+
+@pytest.mark.parametrize("seconds", [3, 2])
+def test_a_drop_in_is_abandoned_only_after_its_request_ends(
+    make_settings: Any, seconds: float
+) -> None:
+    """A request waits device_answer_timeout for the device, and ends the Drop In then: the
+    sweep is for a replica that stopped (config/base.toml, [drop_ins])."""
+    changes = {"devices": {"device_answer_timeout": 3}}
+    with pytest.raises(ConfigError, match="abandoned_after must be longer than"):
+        make_settings(drop_ins={"abandoned_after": seconds}, **changes)
+    settings = make_settings(drop_ins={"abandoned_after": 3.5}, **changes)
+    assert settings.drop_ins.abandoned_after == 3.5

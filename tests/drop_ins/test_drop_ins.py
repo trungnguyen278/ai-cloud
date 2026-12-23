@@ -1,0 +1,568 @@
+# SPDX-License-Identifier: MIT
+"""Dropping in, as the app asks for it and a robot of the cloud link 3.15 takes it (the app API
+1.17, Dropping in; the cloud link 3.15, Drop In and Ending; docs/decisions/0021-livekit-rooms.md):
+each answer, each problem in the app API's order, and each end that the protocols list, with
+rooms kept in memory (tests/rooms.py), which the tests say who joined."""
+
+import asyncio
+import uuid
+from typing import Any
+
+import httpx2
+import pytest
+from app_api import Cloud, Family, bearer, conforms, once, problem
+from device import Device
+from drop_in_rows import ends_written
+from link import Link, linked, served, token
+from rooms import URL, Rooms
+from sqlalchemy import text
+
+from ai_cloud.drop_ins.api import DropIns
+from ai_cloud.shared.database import create_engine
+
+pytestmark = pytest.mark.anyio
+
+ROBOT = {"kind": "robot", "model": "concept-v0", "software": "0.6.3"}
+# The hello of a robot that takes Drop Ins: of 3.15, its setting on, and the privacy class
+# allowed, which a Drop In needs (ADR-0027, decision 5).
+TAKES = {
+    "protocol": "3.15",
+    "device": ROBOT,
+    "drop_in": {"on": True},
+    "allowed_classes": ["informational", "physical", "privacy"],
+}
+# Short times, so that what waits for them is quick: the requests wait 3 seconds for the
+# device, and each session is checked five times a second.
+QUICK = {
+    "devices": {
+        "device_answer_timeout": 3,
+        "link": {"check_interval": 0.2, "presence_ttl": 2, "close_timeout": 1},
+    },
+    "drop_ins": {"join_poll_interval": 0.05},
+}
+
+
+async def ready(
+    make_cloud: Any, *, on: bool = True, **changes: Any
+) -> tuple[Cloud, Family, Device]:
+    """A cloud with ``changes`` to QUICK, a family, and a robot in its home; the service's
+    switch turned ``on``."""
+    cloud = await make_cloud(**(QUICK | changes))
+    family = await cloud.family()
+    device = Device()
+    await cloud.add_device(family.owner, family.home, device)
+    await turned(cloud, on)
+    return cloud, family, device
+
+
+async def turned(cloud: Cloud, on: bool) -> None:
+    """The service's switch of Drop In, as an operator's ``ai-cloud drop-in`` turns it."""
+    engine = create_engine(cloud.database, cloud.settings.database, "ai-cloud tests")
+    try:
+        await DropIns(engine, rooms=None).turn(on)
+    finally:
+        await engine.dispose()
+
+
+def start(
+    cloud: Cloud, tokens: dict[str, Any], family: Family, device_id: Any, key: str | None = None
+) -> asyncio.Task[httpx2.Response]:
+    """The app's request to drop in on ``device_id``, under way."""
+    request = cloud.http.post(
+        f"{family.path}/drop-ins", json={"device_id": str(device_id)}, headers=once(tokens, key)
+    )
+    return asyncio.create_task(request)
+
+
+async def end(cloud: Cloud, tokens: dict[str, Any], family: Family, drop_in: str) -> Any:
+    return await cloud.http.post(f"{family.path}/drop-ins/{drop_in}:end", headers=bearer(tokens))
+
+
+async def opened(link: Link) -> dict[str, Any]:
+    """The conversation.start that the device hears next."""
+    heard = await link.hear()
+    assert heard["type"] == "conversation.start", heard
+    return heard
+
+
+def joins(rooms: Rooms, heard: dict[str, Any], device: Device) -> str:
+    """The device joins the room that ``heard`` opens, as LiveKit then tells the cloud; the
+    room."""
+    room = heard["conversation"]
+    rooms.present.add((room, f"device-{device.id}"))
+    return room
+
+
+async def live(
+    cloud: Cloud, rooms: Rooms, link: Link, family: Family, device: Device, tokens: Any = None
+) -> dict[str, Any]:
+    """A Drop In under way on ``device``, by the person of ``tokens``, the member if none."""
+    starting = start(cloud, tokens or family.member, family, device.id)
+    joins(rooms, await opened(link), device)
+    answer = await starting
+    assert answer.status_code == 201, answer.text
+    return conforms(answer, "drop_in")
+
+
+async def ended(link: Link, room: str, reason: str) -> None:
+    """The device hears the cloud's end of ``room``, for ``reason``."""
+    heard = await link.hear()
+    assert heard["type"] == "conversation.end", heard
+    assert (heard["conversation"], heard["reason"]) == (room, reason)
+
+
+async def until(condition: Any) -> None:
+    async with asyncio.timeout(5):
+        while not await condition():
+            await asyncio.sleep(0.02)
+
+
+async def kept(cloud: Cloud) -> int:
+    """How many Drop Ins the cloud keeps, whether a device took them or not."""
+    [[count]] = await cloud.sql("SELECT count(*) FROM drop_ins.drop_ins")
+    return count
+
+
+async def records(cloud: Cloud) -> int:
+    """How many Drop Ins the cloud keeps that a device took: its records."""
+    taken = "SELECT count(*) FROM drop_ins.drop_ins WHERE start_time IS NOT NULL"
+    [[count]] = await cloud.sql(taken)
+    return count
+
+
+async def reason(cloud: Cloud, drop_in: str) -> str | None:
+    """Why ``drop_in`` ended, as the cloud keeps it."""
+    [[why]] = await cloud.sql(
+        "SELECT end_reason FROM drop_ins.drop_ins WHERE id = :id", id=uuid.UUID(drop_in)
+    )
+    return why
+
+
+async def waiting(cloud: Cloud) -> bool:
+    """Whether a request of the api waits for a lock in PostgreSQL."""
+    [[count]] = await cloud.sql(
+        "SELECT count(*) FROM pg_stat_activity "
+        "WHERE application_name = 'ai-cloud api' AND wait_event_type = 'Lock'"
+    )
+    return count > 0
+
+
+# Starting one, and ending it.
+
+
+async def test_a_person_drops_in_and_hangs_up(make_cloud) -> None:
+    rooms = Rooms()
+    cloud, family, device = await ready(make_cloud, rooms=rooms)
+    member = family.ids["member"]
+    names = {
+        each["id"]: each["display_name"] for each in await cloud.members(family.owner, family.home)
+    }
+    key = f'"{uuid.uuid7()}"'
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(**TAKES)
+        starting = start(cloud, family.member, family, device.id, key)
+        heard = await opened(link)
+        room = heard["conversation"]
+        # The device's own way into the room, and the one person whom it lets hear it.
+        assert heard == {
+            "type": "conversation.start",
+            "seq": 1,
+            "conversation": room,
+            "listen": True,
+            "media": {"livekit": {"url": URL, "token": f"{room}.device-{device.id}"}},
+            "drop_in": {"identity": f"person-{member}", "name": names[member]},
+        }
+        assert rooms.opened == [room]
+        # The cloud answers once the device has joined.
+        await asyncio.sleep(0.2)
+        assert not starting.done()
+        joins(rooms, heard, device)
+        answer = await starting
+        assert answer.status_code == 201, answer.text
+        assert answer.headers["cache-control"] == "no-store"
+        body = conforms(answer, "drop_in")
+        assert (body["id"], body["device_id"]) == (room, str(device.id))
+        assert (body["member_id"], body["display_name"]) == (member, names[member])
+        assert "end_time" not in body and "end_reason" not in body
+        assert body["media"] == {"livekit": {"url": URL, "token": f"{room}.person-{member}"}}
+        # Each token names its room and its identity, and no one's name.
+        assert rooms.tokens == [(room, f"device-{device.id}"), (room, f"person-{member}")]
+        # A retry gets the same Drop In, with a token made again, since the cloud keeps none.
+        again = await start(cloud, family.member, family, device.id, key)
+        assert again.status_code == 201, again.text
+        assert conforms(again, "drop_in") == body
+        assert len(rooms.tokens) == 3
+        # The key, with another request.
+        problem(await start(cloud, family.member, family, uuid.uuid7(), key), 422)
+        # The person hangs up.
+        hung_up = await end(cloud, family.member, family, room)
+        assert hung_up.status_code == 200, hung_up.text
+        assert hung_up.headers["cache-control"] == "no-store"
+        record = conforms(hung_up, "drop_in")
+        assert record.pop("end_reason") == "user"
+        assert record.pop("end_time") >= record["start_time"]
+        assert record == {name: value for name, value in body.items() if name != "media"}
+        # The device's session ends it on the cloud link, as the cloud's check finds it.
+        await ended(link, room, "user")
+        # One that has ended answers as it is, and a retry gets it without media.
+        record = conforms(await end(cloud, family.admin, family, room), "drop_in")
+        assert record["end_reason"] == "user"
+        again = await start(cloud, family.member, family, device.id, key)
+        assert again.status_code == 201, again.text
+        assert conforms(again, "drop_in") == record
+        # The device takes another.
+        assert (await live(cloud, rooms, link, family, device))["id"] != room
+
+
+async def test_an_end_that_another_came_before_answers_as_the_first_ended(make_cloud) -> None:
+    """The first end written stands, and the answer reads the Drop In again after its own
+    end: with the end that came first (the app API 1.17, Dropping in, Ending one)."""
+    rooms = Rooms()
+    cloud, family, device = await ready(make_cloud, rooms=rooms)
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(**TAKES)
+        room = (await live(cloud, rooms, link, family, device))["id"]
+        engine = create_engine(cloud.database, cloud.settings.database, "ai-cloud tests")
+        try:
+            async with engine.connect() as holder:
+                await holder.begin()
+                # The device's own end, written and not committed yet...
+                await holder.execute(
+                    text(
+                        "UPDATE drop_ins.drop_ins SET end_time = now(), end_reason = 'no_person'"
+                        " WHERE id = :id"
+                    ),
+                    {"id": uuid.UUID(room)},
+                )
+                ending = asyncio.create_task(end(cloud, family.member, family, room))
+
+                async def stalled() -> bool:
+                    return await waiting(cloud)
+
+                # ...for which the person's end waits.
+                await until(stalled)
+                await holder.commit()
+            answer = await ending
+        finally:
+            await engine.dispose()
+        assert answer.status_code == 200, answer.text
+        record = conforms(answer, "drop_in")
+        assert record["end_reason"] == "no_person"
+        assert record["end_time"] >= record["start_time"]
+
+
+async def test_a_drop_in_is_ended_by_who_may_and_found_by_no_one_else(make_cloud) -> None:
+    """By the person who dropped in, the owner and the admins; anyone else, and any Drop In of
+    another home or none, answers 404 (SEC-6)."""
+    rooms = Rooms()
+    cloud, family, device = await ready(make_cloud, rooms=rooms)
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(**TAKES)
+        drop_in = await live(cloud, rooms, link, family, device, family.owner)
+        room = drop_in["id"]
+        problem(await end(cloud, family.member, family, room), 404)
+        problem(await end(cloud, family.outsider, family, room), 404)
+        problem(await end(cloud, family.admin, family, str(uuid.uuid7())), 404)
+        elsewhere = await cloud.create_home(family.outsider, name="Nhà khác")
+        nowhere = await cloud.http.post(
+            f"/app/v1/homes/{elsewhere['id']}/drop-ins/{room}:end", headers=bearer(family.outsider)
+        )
+        problem(nowhere, 404)
+        problem(await cloud.http.post(f"{family.path}/drop-ins/{room}:end"), 401)
+        answer = await end(cloud, family.admin, family, room)
+        assert answer.status_code == 200, answer.text
+        assert conforms(answer, "drop_in")["end_reason"] == "user"
+        await ended(link, room, "user")
+
+
+async def test_each_problem_comes_in_the_app_api_order(make_cloud) -> None:
+    """Not found, drop_in_unavailable, drop_in_not_allowed, device_busy, device_not_connected,
+    and then the device's answer; none of them leaves a record (the app API 1.17, Dropping
+    in)."""
+    rooms = Rooms()
+    cloud, family, device = await ready(make_cloud, on=False, rooms=rooms)
+    path = f"{family.path}/drop-ins"
+    problem(await cloud.http.post(path, json={"device_id": str(device.id)}), 401)
+    problem(await start(cloud, family.outsider, family, device.id), 404)
+    problem(await start(cloud, family.member, family, uuid.uuid7()), 404)
+    problem(await cloud.http.post(path, json={}, headers=once(family.member)), 400)
+    unkeyed = {"device_id": str(device.id)}
+    problem(await cloud.http.post(path, json=unkeyed, headers=bearer(family.member)), 400)
+    # The service's switch is off, as it starts.
+    problem(await start(cloud, family.member, family, device.id), 409, "drop_in_unavailable")
+    await turned(cloud, True)
+    # Before any hello, the cloud knows of no Drop In that the device takes.
+    problem(await start(cloud, family.member, family, device.id), 409, "drop_in_unavailable")
+    async with served(cloud) as url:
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open(**(TAKES | {"protocol": "3.14"}))
+            problem(
+                await start(cloud, family.member, family, device.id), 409, "drop_in_unavailable"
+            )
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open(**(TAKES | {"allowed_classes": ["informational", "physical"]}))
+            problem(
+                await start(cloud, family.member, family, device.id), 409, "drop_in_not_allowed"
+            )
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open(**TAKES)
+            # Each refusal of the device, as the app API names it.
+            refusals = [
+                ("not_allowed", 409, "drop_in_not_allowed"),
+                ("busy", 409, "device_busy"),
+                ("not_supported", 409, "drop_in_unavailable"),
+                ("internal", 502, None),
+            ]
+            refused = []
+            for seq, (code, status, typed) in enumerate(refusals, start=1):
+                starting = start(cloud, family.member, family, device.id)
+                heard = await opened(link)
+                refused.append(heard["conversation"])
+                refusal = {"type": "error", "seq": seq, "reply_to": heard["seq"], "code": code}
+                await link.say(refusal | {"message": "no"})
+                problem(await starting, status, typed)
+            assert await records(cloud) == 0
+            # Each refused one's room closes, as its end's event says.
+            assert set(refused) <= set(await ends_written(cloud))
+            # Neither a join nor a refusal in time: the cloud ends it, and says so.
+            key = f'"{uuid.uuid7()}"'
+            starting = start(cloud, family.member, family, device.id, key)
+            heard = await opened(link)
+            problem(await starting, 504)
+            await ended(link, heard["conversation"], "error")
+            # That one was no Drop In of the app's: a retry with its key asks again.
+            starting = start(cloud, family.member, family, device.id, key)
+            again = await opened(link)
+            assert again["conversation"] != heard["conversation"]
+            seq = len(refusals) + 1
+            refusal = {"type": "error", "seq": seq, "reply_to": again["seq"], "code": "busy"}
+            await link.say(refusal | {"message": "no"})
+            problem(await starting, 409, "device_busy")
+            # Another person's, under way.
+            room = (await live(cloud, rooms, link, family, device, family.owner))["id"]
+            problem(await start(cloud, family.member, family, device.id), 409, "device_busy")
+            assert (await end(cloud, family.owner, family, room)).status_code == 200
+            await ended(link, room, "user")
+
+        async def disconnected() -> bool:
+            response = await cloud.http.get(
+                f"{family.path}/devices/{device.id}", headers=bearer(family.owner)
+            )
+            return conforms(response, "device")["connected"] is False
+
+        await until(disconnected)
+        problem(await start(cloud, family.member, family, device.id), 409, "device_not_connected")
+        # The device's own setting, turned off there.
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open(**(TAKES | {"drop_in": {"on": False}}))
+            problem(
+                await start(cloud, family.member, family, device.id), 409, "drop_in_not_allowed"
+            )
+    assert await records(cloud) == 1  # the owner's, which the device took
+
+
+async def test_a_cloud_that_names_no_livekit_server_offers_no_drop_in(make_cloud) -> None:
+    cloud, family, device = await ready(make_cloud, livekit={"url": "", "api_url": ""})
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(**TAKES)
+        problem(await start(cloud, family.member, family, device.id), 409, "drop_in_unavailable")
+        response = await cloud.http.get(
+            f"{family.path}/devices/{device.id}", headers=bearer(family.owner)
+        )
+        assert "drop_in" not in conforms(response, "device")
+    assert await kept(cloud) == 0
+
+
+# While the cloud waits for the device to join.
+
+
+async def test_a_drop_in_is_no_one_s_until_its_device_joins(make_cloud) -> None:
+    """A retry with its key answers 409, as the first request still runs, and no one finds
+    it, to end it least of all (the app API 1.17, Dropping in; Conventions,
+    Idempotency-Key)."""
+    rooms = Rooms()
+    cloud, family, device = await ready(make_cloud, rooms=rooms)
+    key = f'"{uuid.uuid7()}"'
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(**TAKES)
+        starting = start(cloud, family.member, family, device.id, key)
+        heard = await opened(link)
+        problem(await start(cloud, family.member, family, device.id, key), 409)
+        problem(await end(cloud, family.admin, family, heard["conversation"]), 404)
+        joins(rooms, heard, device)
+        answer = await starting
+        assert answer.status_code == 201, answer.text
+        assert conforms(answer, "drop_in")["id"] == heard["conversation"]
+
+
+async def test_a_request_that_fails_leaves_no_drop_in_waiting(make_cloud) -> None:
+    """A room that LiveKit cannot open fails the request, which ends its Drop In at once:
+    the device takes the next, with no sweep."""
+    rooms = Rooms(down=True)
+    cloud, family, device = await ready(make_cloud, rooms=rooms)
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(**TAKES)
+        with pytest.raises(ConnectionError, match="LiveKit cannot be reached"):
+            await start(cloud, family.member, family, device.id)
+        rooms.down = False
+        await live(cloud, rooms, link, family, device)
+    assert await records(cloud) == 1
+
+
+async def test_a_room_that_livekit_does_not_open_in_time_answers_504(make_cloud) -> None:
+    """device_answer_timeout counts LiveKit's calls too, the room's opening first, which
+    LiveKit's client tries again in LiveKit Cloud's other regions: the request answers in
+    time, as a gateway that timed out (RFC 9110, 15.6.5), and the device hears of no Drop In
+    (docs/decisions/0021-livekit-rooms.md)."""
+    rooms = Rooms(silent=True)
+    cloud, family, device = await ready(make_cloud, rooms=rooms)
+    timeout = cloud.settings.devices.device_answer_timeout
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(**TAKES)
+        async with asyncio.timeout(timeout + 1):
+            problem(await start(cloud, family.member, family, device.id), 504)
+        rooms.silent = False
+        # What the device hears next is the next Drop In.
+        await live(cloud, rooms, link, family, device)
+    assert await records(cloud) == 1
+
+
+async def test_the_switch_turned_off_ends_every_drop_in_not_allowed(make_cloud) -> None:
+    """One that the device has not joined yet answers as the request would answer now, 409
+    drop_in_unavailable, and leaves no record; one under way keeps its record. While the
+    switch is off, an end answers 409 too, after the roles' problems, and a retry with the
+    first request's key gets its answer, as the Drop In is now: ended, with no media (the app
+    API 1.17, Conventions and Dropping in; the cloud link 3.15, Ending;
+    docs/decisions/0021-livekit-rooms.md)."""
+    rooms = Rooms()
+    cloud, family, device = await ready(make_cloud, rooms=rooms)
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(**TAKES)
+        starting = start(cloud, family.member, family, device.id)
+        heard = await opened(link)
+        await turned(cloud, False)
+        problem(await starting, 409, "drop_in_unavailable")
+        await ended(link, heard["conversation"], "not_allowed")
+        await turned(cloud, True)
+        key = f'"{uuid.uuid7()}"'
+        starting = start(cloud, family.member, family, device.id, key)
+        room = joins(rooms, await opened(link), device)
+        first = await starting
+        assert first.status_code == 201, first.text
+        await turned(cloud, False)
+        await ended(link, room, "not_allowed")
+        assert await reason(cloud, room) == "not_allowed"
+        problem(await end(cloud, family.member, family, room), 409, "drop_in_unavailable")
+        problem(await end(cloud, family.member, family, str(uuid.uuid7())), 404)
+        again = await start(cloud, family.member, family, device.id, key)
+        assert again.status_code == 201, again.text
+        record = conforms(again, "drop_in")
+        assert (record["id"], record["end_reason"]) == (room, "not_allowed")
+        assert "media" not in record
+        problem(await start(cloud, family.member, family, device.id), 409, "drop_in_unavailable")
+    assert await records(cloud) == 1
+
+
+# The device's ends.
+
+
+async def test_a_device_ends_a_drop_in_for_its_own_reason(make_cloud) -> None:
+    """Once under way, or before the cloud saw it join, which it took then: a record of its
+    reason either way (the cloud link 3.15, Ending)."""
+    rooms = Rooms()
+    cloud, family, device = await ready(make_cloud, rooms=rooms)
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(**TAKES)
+        room = (await live(cloud, rooms, link, family, device))["id"]
+        said = {"type": "conversation.end", "seq": 1, "conversation": room}
+        await link.say(said | {"reason": "no_person"})
+
+        async def recorded() -> bool:
+            return await reason(cloud, room) == "no_person"
+
+        await until(recorded)
+        # It answers as it is.
+        record = conforms(await end(cloud, family.member, family, room), "drop_in")
+        assert record["end_reason"] == "no_person"
+        # Ended before the cloud saw it join: it took it.
+        starting = start(cloud, family.member, family, device.id)
+        heard = await opened(link)
+        said = {"type": "conversation.end", "seq": 2, "conversation": heard["conversation"]}
+        await link.say(said | {"reason": "muted"})
+        answer = await starting
+        assert answer.status_code == 201, answer.text
+        body = conforms(answer, "drop_in")
+        assert body["end_reason"] == "muted" and "media" not in body
+        assert body["start_time"] <= body["end_time"]
+    assert await records(cloud) == 2
+
+
+async def test_a_removed_device_ends_its_drop_in_not_allowed_before_its_bye(make_cloud) -> None:
+    """Its record stays with the home (the app API 1.17, Removing a device)."""
+    rooms = Rooms()
+    cloud, family, device = await ready(make_cloud, rooms=rooms)
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(**TAKES)
+        room = (await live(cloud, rooms, link, family, device))["id"]
+        removed = await cloud.http.delete(
+            f"{family.path}/devices/{device.id}", headers=bearer(family.owner)
+        )
+        assert removed.status_code == 204
+        await ended(link, room, "not_allowed")
+        assert await link.hear() == {"type": "bye", "reason": "revoked"}
+    record = conforms(await end(cloud, family.owner, family, room), "drop_in")
+    assert record["end_reason"] == "not_allowed"
+
+
+# A device's hello: the conversation that it holds (the cloud link, The session, hello).
+
+
+async def test_a_new_session_keeps_the_drop_in_that_its_hello_names(make_cloud) -> None:
+    rooms = Rooms()
+    cloud, family, device = await ready(make_cloud, rooms=rooms)
+    async with served(cloud) as url:
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open(**TAKES)
+            room = (await live(cloud, rooms, link, family, device))["id"]
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open(**TAKES, conversation=room)
+            assert (await end(cloud, family.member, family, room)).status_code == 200
+            await ended(link, room, "user")
+
+
+async def test_a_new_session_ends_the_drop_in_that_its_hello_leaves_out(make_cloud) -> None:
+    """The device ended it, and left its room, while its control channel was down: the cloud
+    ends it too, and sends nothing for it."""
+    rooms = Rooms()
+    cloud, family, device = await ready(make_cloud, rooms=rooms)
+    async with served(cloud) as url:
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open(**TAKES)
+            room = (await live(cloud, rooms, link, family, device))["id"]
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open(**TAKES)
+            await link.say({"type": "ping", "received": 0})
+            assert (await link.hear())["type"] == "pong"
+            record = conforms(await end(cloud, family.member, family, room), "drop_in")
+            assert record["end_reason"] == "error"
+            # The device takes another.
+            await live(cloud, rooms, link, family, device)
+
+
+@pytest.mark.parametrize("known", [False, True], ids=["unknown", "ended"])
+async def test_a_hello_that_names_what_the_cloud_ended_is_told_why(make_cloud, known) -> None:
+    """lost, for a conversation that the cloud no longer knows; otherwise the reason that it
+    ended for."""
+    rooms = Rooms()
+    cloud, family, device = await ready(make_cloud, rooms=rooms)
+    async with served(cloud) as url:
+        room, reason = str(uuid.uuid7()), "lost"
+        if known:
+            async with linked(url, await token(cloud, device)) as link:
+                await link.open(**TAKES)
+                room = (await live(cloud, rooms, link, family, device))["id"]
+            assert (await end(cloud, family.member, family, room)).status_code == 200
+            reason = "user"
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open(**TAKES, conversation=room)
+            await ended(link, room, reason)

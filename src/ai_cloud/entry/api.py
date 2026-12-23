@@ -34,6 +34,7 @@ from ai_cloud.shared.catalog import Catalogs
 from ai_cloud.shared.database import DATABASE_URL_ENV, create_engine, database_url
 from ai_cloud.shared.jose import SIGNING_KEYS_ENV, SigningKeys
 from ai_cloud.shared.limits import BodyLimit
+from ai_cloud.shared.livekit import LiveKitKeys, livekit_client
 from ai_cloud.shared.redis import REDIS_URL_ENV, create_redis
 from ai_cloud.shared.secrets import read_secret
 from ai_cloud.updates.api import Channels, Updates
@@ -50,16 +51,20 @@ class ApiSecrets:
     database_url: str
     redis_url: str
     signing_keys: SigningKeys
+    # None when the configuration names no LiveKit server.
+    livekit: LiveKitKeys | None
 
     @classmethod
-    def read(cls, environ: Mapping[str, str] | None = None) -> Self:
-        """The secrets, checked; ``ConfigError`` names what is missing or malformed."""
+    def read(cls, settings: CloudSettings, environ: Mapping[str, str] | None = None) -> Self:
+        """The secrets that ``settings`` need, checked; ``ConfigError`` names what is missing
+        or malformed."""
         database = read_secret(DATABASE_URL_ENV, environ)
         database_url(database)
         return cls(
             database_url=database,
             redis_url=read_secret(REDIS_URL_ENV, environ),
             signing_keys=SigningKeys.from_jwk_set(read_secret(SIGNING_KEYS_ENV, environ)),
+            livekit=LiveKitKeys.read(settings.livekit, environ),
         )
 
 
@@ -71,6 +76,7 @@ def create_app(settings: CloudSettings, secrets: ApiSecrets, catalogs: Catalogs)
     engine = create_engine(secrets.database_url, settings.database, APPLICATION_NAME)
     redis = create_redis(secrets.redis_url, settings.redis)
     http = httpx2.AsyncClient()
+    livekit = livekit_client(settings.livekit, secrets.livekit)
     channels = Channels(settings.updates)
     accounts = Accounts(
         settings.accounts,
@@ -82,6 +88,7 @@ def create_app(settings: CloudSettings, secrets: ApiSecrets, catalogs: Catalogs)
         redis=redis,
         http=http,
     )
+    drop_ins = DropIns(engine, rooms=livekit)
     devices = Devices(
         settings.devices,
         settings.app_api,
@@ -91,10 +98,12 @@ def create_app(settings: CloudSettings, secrets: ApiSecrets, catalogs: Catalogs)
         engine=engine,
         redis=redis,
         # The devices ask the updates which versions the cloud allows, and what the channels
-        # offer, and Drop In whether the service allows it, through their ports.
+        # offer, and Drop In whether the service allows it and which conversations their
+        # devices hold, through their ports.
         lowests=Updates(engine, link=LINK_VERSION),
         releases=channels,
-        drop_ins=DropIns(engine),
+        drop_ins=drop_ins,
+        conversations=drop_ins,
     )
     if accounts.development:
         log.warning("the development provider is on: whoever reaches the api signs in as anyone")
@@ -114,6 +123,8 @@ def create_app(settings: CloudSettings, secrets: ApiSecrets, catalogs: Catalogs)
             await checking
             await asyncio.wait([reading])
             await channels.aclose()
+            if livekit is not None:
+                await livekit.aclose()
             await http.aclose()
             await redis.aclose()
             await engine.dispose()
@@ -127,6 +138,15 @@ def create_app(settings: CloudSettings, secrets: ApiSecrets, catalogs: Catalogs)
     app.add_middleware(HostRouting, served=names(addresses(settings)))
     app.include_router(accounts.router)
     app.include_router(devices.router)
+    app.include_router(
+        drop_ins.router(
+            settings.drop_ins,
+            settings.app_api,
+            answer_timeout=settings.devices.device_answer_timeout,
+            accounts=accounts,
+            devices=devices,
+        )
+    )
 
     @app.get("/health")
     async def health() -> dict[str, str]:

@@ -16,6 +16,7 @@ import httpx2
 import pytest
 from fastapi.testclient import TestClient
 from jinja2 import UndefinedError
+from rooms import KEYS as LIVEKIT_KEYS
 
 from ai_cloud.accounts.domain.model import join_url, new_invitation_code
 from ai_cloud.accounts.routes.join import _PAGES, APPLE_PATH, ASSET_LINKS_PATH
@@ -47,6 +48,7 @@ def client(make_settings: Any, jwk_set: Callable[[int], str]) -> Client:
         "postgresql://cloud@127.0.0.1:1/cloud",
         "redis://127.0.0.1:1/0",
         SigningKeys.from_jwk_set(jwk_set(1)),
+        LIVEKIT_KEYS,
     )
 
     def made(catalogs: Catalogs | None = None, **join: Any) -> TestClient:

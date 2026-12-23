@@ -6,10 +6,16 @@ endpoint and control channel. It runs ``Devices.run`` beside, which checks the c
 channels it holds, and calls ``Devices.going_away`` before it stops. The worker runs
 ``consumers``, by which a deleted home's devices are revoked, and ``sweeps``, which remove what
 is past its time; ``ai-cloud migrate`` runs ``MIGRATIONS``.
+
+The drop-ins module opens Drop Ins through ``Devices.target`` and ``Devices.start``, and keeps
+them: it gives the devices its ``Conversations``, which the sessions ask what they hold and
+tell how the devices ended it. In the worker it reaches the devices through ``Registry``.
 """
 
 import asyncio
 import uuid
+from collections.abc import Collection
+from uuid import UUID
 
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -25,8 +31,11 @@ from ai_cloud.devices.adapters.redis import (
     RedisSessions,
 )
 from ai_cloud.devices.db.tables import MIGRATIONS
-from ai_cloud.devices.domain.link import MAJOR, MAX_MESSAGE, MINOR
-from ai_cloud.devices.ports import DropInSwitch, Lowests, Releases
+from ai_cloud.devices.domain.errors import DeviceTimedOut
+from ai_cloud.devices.domain.link import MAJOR, MAX_MESSAGE, MINOR, EndReason
+from ai_cloud.devices.domain.model import Held, Target
+from ai_cloud.devices.domain.requests import ConversationStart, Reply
+from ai_cloud.devices.ports import Conversations, DropInSwitch, Lowests, Releases
 from ai_cloud.devices.routes import router
 from ai_cloud.devices.service import DevicesService, DeviceTokens, Forgetting, Links, Sweeps
 from ai_cloud.devices.settings import DevicesSettings
@@ -40,8 +49,16 @@ __all__ = [
     "LINK_VERSION",
     "MAX_MESSAGE",
     "MIGRATIONS",
+    "ConversationStart",
+    "Conversations",
+    "DeviceTimedOut",
     "Devices",
     "DevicesSettings",
+    "EndReason",
+    "Held",
+    "Registry",
+    "Reply",
+    "Target",
     "consumers",
     "sweeps",
 ]
@@ -70,10 +87,12 @@ class Devices:
         lowests: Lowests,
         releases: Releases,
         drop_ins: DropInSwitch,
+        conversations: Conversations,
     ) -> None:
         """``lowests`` are the lowest versions that the cloud allows, and ``releases`` those
         that the channels offer, which the updates module keeps; ``drop_ins`` is the service's
-        switch of Drop In, which the drop-ins module keeps."""
+        switch of Drop In, and ``conversations`` the conversations that the cloud holds with
+        the devices, which the drop-ins module keeps."""
         store = PostgresStore(engine)
         presence = RedisPresence(redis, settings.link.presence_ttl)
         sessions = sessions_in(redis, settings)
@@ -102,8 +121,9 @@ class Devices:
             # This replica hears the answers to its update requests at an address of its own.
             relay=RedisRelay(redis, uuid.uuid7()),
             answer_timeout=settings.device_answer_timeout,
+            conversations=conversations,
         )
-        service = DevicesService(
+        self._service = service = DevicesService(
             settings=settings,
             app_api=app_api,
             store=store,
@@ -119,6 +139,20 @@ class Devices:
         )
         self.router = router(service, device_tokens, self._links)
 
+    async def target(self, home_id: UUID, device_id: UUID) -> Target | None:
+        """What the cloud knows of one of the home's devices for a Drop In on it; None if the
+        home holds no such device."""
+        return await self._service.target(home_id, device_id)
+
+    async def start(
+        self, device_id: UUID, connection: UUID, start: ConversationStart, *, by: float
+    ) -> Reply:
+        """Send a Drop In's conversation.start in the session that ``connection`` holds, on
+        whichever replica holds it; why the session could not take it, or the device's
+        refusal. ``DeviceTimedOut`` if none came by the loop's time ``by``: a device that joins
+        the room answers nothing."""
+        return await self._service.start(device_id, connection, start, by=by)
+
     async def run(self, stop: asyncio.Event) -> None:
         """Check the control channels that this process holds, until ``stop`` is set."""
         await self._links.run(stop)
@@ -126,6 +160,25 @@ class Devices:
     async def going_away(self) -> None:
         """Before the process stops: ask each device connected to it to connect again."""
         await self._links.going_away()
+
+
+class Registry:
+    """The devices, as the worker reaches them for the other modules."""
+
+    def __init__(self, engine: AsyncEngine, redis: Redis) -> None:
+        self._store = PostgresStore(engine)
+        self._hints = RedisHints(redis)
+
+    async def registered(self, device_ids: Collection[UUID]) -> set[UUID]:
+        """Those of ``device_ids`` that their homes still hold."""
+        async with self._store.transaction() as store:
+            return set(await store.registrations(device_ids))
+
+    async def check(self, device_ids: Collection[UUID]) -> None:
+        """Have the sessions of ``device_ids`` checked, wherever a replica holds them; raises
+        if the hint could not be sent. One lost on its way, their replica's next check finds
+        what it would have said."""
+        await self._hints.publish(device_ids)
 
 
 def sessions_in(redis: Redis, settings: DevicesSettings) -> RedisSessions:

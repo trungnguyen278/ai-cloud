@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: MIT
 """What the devices need from outside: their store, the assertions they have seen, what the
 accounts know of people, the lowest versions that the updates allow and the releases that
-their channels offer, whether the service allows Drop In, and, for the control channel, its
-connections, the presence of the devices whose channel is open, the sessions that they may
-resume, the hints that reach the replica that holds one, and the requests relayed to it."""
+their channels offer, whether the service allows Drop In and the conversations that the cloud
+holds, and, for the control channel, its connections, the presence of the devices whose channel
+is open, the sessions that they may resume, the hints that reach the replica that holds one, and
+the requests relayed to it."""
 
 from collections.abc import AsyncIterator, Collection, Sequence
 from contextlib import AbstractAsyncContextManager
@@ -21,6 +22,7 @@ from ai_cloud.devices.domain.model import (
     Device,
     DeviceKey,
     FirstAnswer,
+    Held,
     HeldKey,
     Kept,
     Reported,
@@ -224,6 +226,35 @@ class DropInSwitch(Protocol):
         ...
 
 
+class Conversations(Protocol):
+    """The conversations that the cloud holds with devices, which the module that opens them
+    keeps, Drop In's: the entry points give its api (the cloud link 3.15, Conversations, Drop
+    In). A device holds one at a time."""
+
+    async def current(self, device_id: UUID) -> Held | None:
+        """The conversation that the cloud holds with ``device_id``, if any: one that it
+        started, whether the device joined it yet or not."""
+        ...
+
+    async def held(self, conversations: Collection[UUID]) -> dict[UUID, str | None]:
+        """Those of ``conversations`` that the cloud knows: None for each that it still holds,
+        and the reason that it ended for each that ended. One that it does not know, it leaves
+        out."""
+        ...
+
+    async def ended(self, device_id: UUID, conversation: UUID, reason: str) -> None:
+        """The device ``device_id`` ended ``conversation``, for ``reason``, as its
+        conversation.end says: the cloud no longer holds it. One that ended before stays as it
+        ended."""
+        ...
+
+    async def end(self, device_id: UUID, conversation: UUID, reason: str) -> None:
+        """The cloud ends ``conversation`` of ``device_id``, for ``reason``, and sends its end
+        in the session itself: the device's place in its home went, or its new session left
+        the conversation out. One that ended before stays as it ended."""
+        ...
+
+
 class Releases(Protocol):
     """What the update channels offer devices, from the channels' files, which the updates
     module reads: the entry points give its api (the cloud link 3.9, Update notices;
@@ -406,8 +437,10 @@ class Requests(Protocol):
     """The requests that the devices' sessions carry, on whichever replica of the api holds
     each: the control channels' own."""
 
-    async def ask(self, device_id: UUID, connection: UUID, request: DeviceRequest) -> Reply:
+    async def ask(
+        self, device_id: UUID, connection: UUID, request: DeviceRequest, *, by: float | None = None
+    ) -> Reply:
         """Relay ``request`` to the session of ``device_id`` that ``connection`` holds; the
         device's reply, or why the session could not take it. ``DeviceTimedOut`` if none came
-        within ``device_answer_timeout``."""
+        by the event loop's time ``by``, or within ``device_answer_timeout`` if not given."""
         ...

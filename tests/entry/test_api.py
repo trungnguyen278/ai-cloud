@@ -7,12 +7,14 @@ import httpx2
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from rooms import KEYS as LIVEKIT_KEYS
 
 from ai_cloud.entry.api import ApiSecrets, ApiServer, create_app, run
 from ai_cloud.entry.http import HttpProtocol
 from ai_cloud.shared.catalog import read_catalogs
 from ai_cloud.shared.config import ConfigError
 from ai_cloud.shared.jose import SigningKeys
+from ai_cloud.shared.livekit import LiveKitKeys
 from ai_cloud.updates import api as updates_api
 from ai_cloud.updates.ports import Fetched
 
@@ -23,7 +25,7 @@ REDIS = "redis://127.0.0.1:1/0"
 
 @pytest.fixture
 def secrets(jwk_set: Callable[[int], str]) -> ApiSecrets:
-    return ApiSecrets(DATABASE, REDIS, SigningKeys.from_jwk_set(jwk_set(1)))
+    return ApiSecrets(DATABASE, REDIS, SigningKeys.from_jwk_set(jwk_set(1)), LIVEKIT_KEYS)
 
 
 @pytest.fixture
@@ -111,16 +113,34 @@ def test_run_serves_as_the_settings_say(
     assert config.http.keywords == {"max_target": 4000, "max_head": 9000, "max_fields": 50}
 
 
-def test_the_secrets_are_read_and_checked(jwk_set: Callable[[int], str]) -> None:
+def test_the_secrets_are_read_and_checked(
+    make_settings: Any, jwk_set: Callable[[int], str]
+) -> None:
     keys = jwk_set(2)
+    named = {"AI_CLOUD_LIVEKIT_API_KEY": "key", "AI_CLOUD_LIVEKIT_API_SECRET": "hunter2"}
+    settings = make_settings()
     secrets = ApiSecrets.read(
+        settings,
         {
             "AI_CLOUD_DATABASE_URL": DATABASE,
             "AI_CLOUD_REDIS_URL": REDIS,
             "AI_CLOUD_SIGNING_KEYS": keys,
-        }
+            **named,
+        },
     )
     assert (secrets.database_url, secrets.redis_url) == (DATABASE, REDIS)
+    assert secrets.livekit == LiveKitKeys("key", "hunter2")
+    # A configuration that names no LiveKit server reads no keys of one.
+    unnamed = make_settings(livekit={"url": "", "api_url": ""})
+    environ = {
+        "AI_CLOUD_DATABASE_URL": DATABASE,
+        "AI_CLOUD_REDIS_URL": REDIS,
+        "AI_CLOUD_SIGNING_KEYS": keys,
+    }
+    assert ApiSecrets.read(unnamed, environ).livekit is None
+    with pytest.raises(ConfigError, match="AI_CLOUD_LIVEKIT_API_KEY") as caught:
+        ApiSecrets.read(settings, environ | {"AI_CLOUD_LIVEKIT_API_SECRET": "hunter2"})
+    assert "hunter2" not in str(caught.value)
     for environ, problem in (
         ({"AI_CLOUD_REDIS_URL": REDIS, "AI_CLOUD_SIGNING_KEYS": keys}, "AI_CLOUD_DATABASE_URL"),
         (
@@ -135,7 +155,7 @@ def test_the_secrets_are_read_and_checked(jwk_set: Callable[[int], str]) -> None
         ({"AI_CLOUD_DATABASE_URL": DATABASE, "AI_CLOUD_REDIS_URL": REDIS}, "SIGNING_KEYS"),
     ):
         with pytest.raises(ConfigError, match=problem) as caught:
-            ApiSecrets.read(environ)
+            ApiSecrets.read(settings, environ | named)
         assert "hunter2" not in str(caught.value)
 
 
@@ -143,7 +163,7 @@ def test_a_redis_url_is_checked(make_settings: Any, secrets: ApiSecrets) -> None
     with pytest.raises(ConfigError, match="AI_CLOUD_REDIS_URL must be") as caught:
         create_app(
             make_settings(),
-            ApiSecrets(DATABASE, "http://:hunter2@cache", secrets.signing_keys),
+            ApiSecrets(DATABASE, "http://:hunter2@cache", secrets.signing_keys, LIVEKIT_KEYS),
             read_catalogs(),
         )
     assert "hunter2" not in str(caught.value)
@@ -182,7 +202,7 @@ async def test_a_stop_does_not_wait_for_a_channel_s_file(
     settings = make_settings(updates={"channels": channels, "channel_timeout": 60})
     app = create_app(
         settings,
-        ApiSecrets(database, redis_url, SigningKeys.from_jwk_set(jwk_set(1))),
+        ApiSecrets(database, redis_url, SigningKeys.from_jwk_set(jwk_set(1)), LIVEKIT_KEYS),
         read_catalogs(),
     )
     lifespan = app.router.lifespan_context(app)

@@ -31,6 +31,9 @@ from ai_cloud.accounts.api import OUTBOX as ACCOUNTS
 from ai_cloud.accounts.api import sweeps as accounts_sweeps
 from ai_cloud.devices.api import consumers as devices_consumers
 from ai_cloud.devices.api import sweeps as devices_sweeps
+from ai_cloud.drop_ins.api import OUTBOX as DROP_INS
+from ai_cloud.drop_ins.api import consumers as drop_ins_consumers
+from ai_cloud.drop_ins.api import sweeps as drop_ins_sweeps
 from ai_cloud.entry.health import Heartbeat, heartbeat_path
 from ai_cloud.entry.settings import CloudSettings
 from ai_cloud.shared.database import DATABASE_URL_ENV, create_engine, database_url
@@ -38,6 +41,7 @@ from ai_cloud.shared.events import Consumer, Outbox
 from ai_cloud.shared.events.consumers import Subscription
 from ai_cloud.shared.events.relay import Relay
 from ai_cloud.shared.events.streams import RedisEventQueue
+from ai_cloud.shared.livekit import LiveKit, LiveKitKeys, livekit_client
 from ai_cloud.shared.redis import REDIS_URL_ENV, create_redis, redis_url
 from ai_cloud.shared.secrets import read_secret
 from ai_cloud.shared.sweeps import Sweep, Sweeper
@@ -45,22 +49,32 @@ from ai_cloud.shared.sweeps import Sweep, Sweeper
 APPLICATION_NAME = "ai-cloud worker"  # how its connections appear in PostgreSQL
 
 # Every module's outbox.
-OUTBOXES: tuple[Outbox, ...] = (ACCOUNTS,)
+OUTBOXES: tuple[Outbox, ...] = (ACCOUNTS, DROP_INS)
 
-type Consumers = Callable[[CloudSettings, AsyncEngine, Redis], Sequence[Consumer]]
-type Sweeps = Callable[[CloudSettings, AsyncEngine], Sequence[Sweep]]
-
-
-def module_consumers(settings: CloudSettings, engine: AsyncEngine, redis: Redis) -> list[Consumer]:
-    """Every module's consumers, with its settings, on the worker's database and Redis."""
-    return [*devices_consumers(settings.devices, engine, redis)]
+type Consumers = Callable[[CloudSettings, AsyncEngine, Redis, LiveKit | None], Sequence[Consumer]]
+type Sweeps = Callable[[CloudSettings, AsyncEngine, Redis, LiveKit | None], Sequence[Sweep]]
 
 
-def module_sweeps(settings: CloudSettings, engine: AsyncEngine) -> list[Sweep]:
-    """Every module's sweeps, with its settings, on the worker's database."""
+def module_consumers(
+    settings: CloudSettings, engine: AsyncEngine, redis: Redis, livekit: LiveKit | None
+) -> list[Consumer]:
+    """Every module's consumers, with its settings, on the worker's database, Redis and
+    LiveKit, None when the configuration names no server."""
+    return [
+        *devices_consumers(settings.devices, engine, redis),
+        *drop_ins_consumers(engine, redis, livekit),
+    ]
+
+
+def module_sweeps(
+    settings: CloudSettings, engine: AsyncEngine, redis: Redis, livekit: LiveKit | None
+) -> list[Sweep]:
+    """Every module's sweeps, with its settings, on the worker's database, Redis and
+    LiveKit, None when the configuration names no server."""
     return [
         *accounts_sweeps(settings.accounts, settings.app_api, engine),
         *devices_sweeps(settings.devices, settings.app_api, engine),
+        *drop_ins_sweeps(settings.drop_ins, engine, redis, livekit),
     ]
 
 
@@ -78,13 +92,20 @@ class WorkerSecrets:
 
     database_url: str
     redis_url: str
+    # None when the configuration names no LiveKit server.
+    livekit: LiveKitKeys | None
 
     @classmethod
-    def read(cls, environ: Mapping[str, str] | None = None) -> Self:
-        """The secrets, checked; ``ConfigError`` names what is missing or malformed."""
+    def read(cls, settings: CloudSettings, environ: Mapping[str, str] | None = None) -> Self:
+        """The secrets that ``settings`` need, checked; ``ConfigError`` names what is missing
+        or malformed."""
         database = read_secret(DATABASE_URL_ENV, environ)
         database_url(database)
-        return cls(database_url=database, redis_url=redis_url(read_secret(REDIS_URL_ENV, environ)))
+        return cls(
+            database_url=database,
+            redis_url=redis_url(read_secret(REDIS_URL_ENV, environ)),
+            livekit=LiveKitKeys.read(settings.livekit, environ),
+        )
 
 
 async def serve(
@@ -104,17 +125,20 @@ async def serve(
     beats = Heartbeat(heartbeat or heartbeat_path(), settings.worker.heartbeat_timeout)
     engine = create_engine(secrets.database_url, settings.database, APPLICATION_NAME)
     redis = create_redis(secrets.redis_url, settings.redis)
+    livekit = livekit_client(settings.livekit, secrets.livekit)
     queue = RedisEventQueue(redis)
     try:
         beats.beat()
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(beats.run(stop))
             tasks.create_task(Relay(engine, queue, outboxes, settings.events).run(stop))
-            for consumer in consumers(settings, engine, redis):
+            for consumer in consumers(settings, engine, redis, livekit):
                 tasks.create_task(Subscription(consumer, queue, settings.events).run(stop))
-            for sweep in sweeps(settings, engine):
+            for sweep in sweeps(settings, engine, redis, livekit):
                 tasks.create_task(Sweeper(sweep, settings.sweeps).run(stop))
     finally:
+        if livekit is not None:
+            await livekit.aclose()
         await redis.aclose()
         await engine.dispose()
 

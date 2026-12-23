@@ -17,6 +17,7 @@ from typing import Any
 from uuid import UUID
 
 import pytest
+from conversations import Conversations
 from examples import unaccounted
 from link import DEEP, hello
 from lowests import Lowests
@@ -291,6 +292,7 @@ def links(
         lowests=lowests or Lowests(),
         releases=releases or Releases(),
         relay=relay or Relay(),
+        conversations=Conversations(),
         answer_timeout=answer_timeout,
     )
 
@@ -1253,6 +1255,7 @@ async def test_a_handshake_that_the_replica_goes_away_during_is_refused() -> Non
         lowests=Lowests(),
         releases=Releases(),
         relay=Relay(),
+        conversations=Conversations(),
         answer_timeout=5,
     )
     opening = asyncio.create_task(replica.open(str(uuid.uuid7())))
@@ -1290,6 +1293,7 @@ def handshakes(store: Any, **changes: Any) -> tuple[Links, Counted, Rate]:
         lowests=Lowests(),
         releases=Releases(),
         relay=Relay(),
+        conversations=Conversations(),
         answer_timeout=5,
     )
     return replica, tokens, rate
@@ -3783,9 +3787,8 @@ async def test_the_drop_in_example_s_setting_runs_as_it_says() -> None:
     channel = Channel()
     async with running(replica, heard=bus):
         serving, said = await opened(replica, opening, channel, run.device(0))
-        # The example's cloud holds conversations, which this one does not.
-        assert said["conversations"] is False
-        run.check(said | {"conversations": True}, 1)
+        # The cloud holds conversations from 3.15, as the example's does.
+        run.check(said, 1)
         assert store.drop_ins == [DropIn(on=False, default=True)]
         assert store.allowed == [tuple(run.device(0)["allowed_classes"])]
         assert store.chosen_drop_in == {}
