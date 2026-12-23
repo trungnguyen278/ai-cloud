@@ -54,6 +54,16 @@ devices = Table(
     # They are for the device alone, which gets them back when it lost its data.
     Column("chosen_channel", Text),
     Column("chosen_automatic", Boolean),
+    # The safety classes that its owner allows, as its latest hello or device.changed reported
+    # them (the cloud link, The session, hello): none for one kept before devices_0009, until
+    # its next hello.
+    Column("allowed_classes", JSON(none_as_null=True)),
+    # Its Drop In setting, as its latest hello or device.changed reported it: none while it
+    # reports none, as a device that takes no Drop In does (the cloud link 3.15, Drop In).
+    Column("drop_in", Boolean),
+    # Its owner's Drop In setting, as the last report that did not name it a default gave it,
+    # which the device alone gets back when it lost its data: none until one did.
+    Column("chosen_drop_in", Boolean),
     # Its name in the home: none for a device that an app of the app API 1.4 registered,
     # until someone names it.
     Column("name", Text),

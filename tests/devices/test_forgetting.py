@@ -360,6 +360,13 @@ class Unlimited:
         return 0.0
 
 
+class Unswitched:
+    """The service's switch of Drop In, never turned on: off, as it starts."""
+
+    async def allowed(self) -> bool:
+        return False
+
+
 class Absent:
     """A presence where no device is connected."""
 
@@ -405,6 +412,7 @@ async def test_a_registration_after_its_home_or_account_went_adds_nothing(
         lowests=Lowests(),
         releases=Releases(),
         requests=None,  # type: ignore[arg-type]  # no update request here
+        drop_ins=Unswitched(),
     )
     challenge = await service.issue_challenge(account_id, home_id)
     await forget(Forgetting(PostgresStore(engine), Unheard(), Records()), gone, home_id, account_id)
@@ -440,6 +448,7 @@ async def test_a_removal_waits_for_a_registration_in_its_home(cloud, engine) -> 
         lowests=Lowests(),
         releases=Releases(),
         requests=None,  # type: ignore[arg-type]  # no update request here
+        drop_ins=Unswitched(),
     )
     try:
         async with PostgresStore(engine).transaction() as store:
@@ -502,6 +511,7 @@ async def test_a_challenge_issued_as_its_home_or_person_goes_is_not_kept(
         lowests=Lowests(),
         releases=Releases(),
         requests=None,  # type: ignore[arg-type]  # no update request here
+        drop_ins=Unswitched(),
     )
     with pytest.raises(NotFound):
         await service.issue_challenge(account_id, home_id)
@@ -527,6 +537,7 @@ async def test_a_removal_takes_a_device_s_answers_before_the_device(cloud, engin
         lowests=Lowests(),
         releases=Releases(),
         requests=None,  # type: ignore[arg-type]  # no update request here
+        drop_ins=Unswitched(),
     )
     rows = {"device": device.id}
     try:

@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: MIT
 """The devices' use cases: challenges, registrations, a home's devices and their names, the
-devices' access tokens, what goes when a home or an account does, and the owner's update
+devices' access tokens, what goes when a home or an account does, the owner's update
 requests (ai-platform ADR-0012, ADR-0013 and ADR-0017, its app API 1.11, and the cloud link
-3.9). A device removed, or gone with its home, is hinted at, so that its control channel ends
+3.9), and their Drop In's setting, which the cloud relays as one (ai-platform's ADR-0027,
+decisions 2 and 6; the app API 1.17, Dropping in; the cloud link 3.15, Drop In). A device
+removed, or gone with its home, is hinted at, so that its control channel ends
 (docs/decisions/0011-control-channels.md); one that leaves its home is removed as here by its
-own control channel (links.py), which also carries the update requests to the device
+own control channel (links.py), which also carries the requests to the device
 (docs/decisions/0015-update-notices-and-requests.md).
 
 A registration and a removal hold their home, as the ports say. A registration uses its
@@ -33,6 +35,7 @@ from ai_cloud.devices.domain.errors import (
     DevicesError,
     DeviceTaken,
     DeviceUnsupported,
+    DropInUnavailable,
     EtagMismatch,
     IdempotencyKeyBusy,
     IdempotencyKeyReused,
@@ -65,9 +68,10 @@ from ai_cloud.devices.domain.model import (
     new_challenge,
     renamed,
 )
-from ai_cloud.devices.domain.requests import Reply, UpdateRequest
+from ai_cloud.devices.domain.requests import DROP_IN_CONFIGURE, DeviceRequest, Reply
 from ai_cloud.devices.ports import (
     Assertions,
+    DropInSwitch,
     Hints,
     Lowests,
     People,
@@ -144,9 +148,11 @@ class DevicesService:
         lowests: Lowests,
         releases: Releases,
         requests: Requests,
+        drop_ins: DropInSwitch,
     ) -> None:
         """``releases`` are those that the channels offer, whose notes the app reads;
-        ``requests`` carries the owner's update requests to the devices."""
+        ``requests`` carries the owner's requests to the devices; ``drop_ins`` says whether the
+        service allows Drop In, at each decision."""
         self._settings = settings
         self._store = store
         self._people = people
@@ -157,6 +163,7 @@ class DevicesService:
         self._lowests = lowests
         self._releases = releases
         self._requests = requests
+        self._drop_ins = drop_ins
         self._challenge_lifetime = timedelta(seconds=settings.challenge_lifetime)
         self._retention = timedelta(seconds=app_api.idempotency_retention)
 
@@ -212,7 +219,7 @@ class DevicesService:
             first = await self._first_answer(store, account_id, key, moment)
             if first is not None:
                 return first
-            if access is not Access.MANAGE:
+            if not access.manages:
                 raise RoleRequired("the owner or an admin adds devices")
             challenge = registration.challenge_of(signed)
             if challenge is None:
@@ -292,7 +299,7 @@ class DevicesService:
         await hint(self._hints, [device_id])
 
     async def ask_update(
-        self, account_id: UUID, home_id: UUID, device_id: UUID, request: UpdateRequest
+        self, account_id: UUID, home_id: UUID, device_id: UUID, request: DeviceRequest
     ) -> Shown:
         """Relay ``request`` to one of the home's devices, for the owner or an admin; the
         device, as its answer leaves it (the app API 1.11, Updating a device). The cloud
@@ -331,6 +338,53 @@ class DevicesService:
             case Reply.FAILED:
                 raise DeviceFailed("the device's answer could not be taken")
         # As its answer left it, which the registry now keeps.
+        return (await self._shown([await self._device_in(home_id, device_id)]))[0]
+
+    async def configure_drop_in(
+        self, account_id: UUID, home_id: UUID, device_id: UUID, on: bool
+    ) -> Shown:
+        """Turn the Drop In of one of the home's devices on, for the owner alone, or off, for
+        the owner or an admin, as an update request is relayed; the device, as its answer
+        leaves it (the app API 1.17, Dropping in). The cloud answers itself while the service
+        does not allow Drop In, for a device that takes none, and for one whose control channel
+        is not open, in that order, after the roles'."""
+        access = await self._people.access(account_id, home_id)
+        if access is None:
+            raise NotFound("no such home among the account's")
+        if on and access is not Access.OWN:
+            raise RoleRequired("the owner turns a device's Drop In on")
+        if not access.manages:
+            raise RoleRequired("the owner or an admin turns a device's Drop In off")
+        device = await self._device_in(home_id, device_id)
+        if not await self._drop_ins.allowed():
+            raise DropInUnavailable("the service does not allow Drop In")
+        if not link.takes_drop_ins(device):
+            raise DropInUnavailable("the device takes no Drop In")
+        connection = await self._presence.connection(device_id)
+        if connection is None:
+            raise DeviceNotConnected("the device's control channel is not open")
+        reply = await self._requests.ask(
+            device_id, connection, DeviceRequest(DROP_IN_CONFIGURE, on=on)
+        )
+        log.info(
+            "a device's Drop In was set",
+            extra={"home": str(home_id), "device": str(device_id), "on": on, "reply": str(reply)},
+        )
+        match reply:
+            case Reply.CHANGED:
+                pass
+            case Reply.UNSUPPORTED:
+                raise DropInUnavailable("the device takes no Drop In")
+            case Reply.NOT_CONNECTED:
+                raise DeviceNotConnected("the device's control channel is not open")
+            case (
+                Reply.FAILED
+                | Reply.UPDATE_UNAVAILABLE
+                | Reply.UPDATE_IN_PROGRESS
+                | Reply.UNKNOWN_CHANNEL
+            ):
+                # An error that this request does not name (the app API 1.17, Dropping in).
+                raise DeviceFailed("the device's answer could not be taken")
         return (await self._shown([await self._device_in(home_id, device_id)]))[0]
 
     # Helpers.
@@ -378,8 +432,9 @@ class DevicesService:
 
     async def _shown(self, devices: Sequence[Device]) -> tuple[Shown, ...]:
         """``devices`` as the app sees them: whether the control channel of each is open now,
-        whether the cloud would refuse its latest hello now, under the lowests it allows, and
-        the notes of the release that it reports as available."""
+        whether the cloud would refuse its latest hello now, under the lowests it allows, the
+        notes of the release that it reports as available, and whether the app sees its Drop
+        In: the service's switch is read only for devices that take them."""
         connected = await self._presence.connected([device.id for device in devices])
         described = [
             (device, device.description) for device in devices if device.description is not None
@@ -394,8 +449,17 @@ class DevicesService:
                 for device, description in described
                 if link.required(allowed, device.link, description)
             }
+        takes = {device.id for device in devices if link.takes_drop_ins(device)}
+        if takes and not await self._drop_ins.allowed():
+            takes = set()
         return tuple(
-            Shown(device, device.id in connected, device.id in required, self._notes(device))
+            Shown(
+                device,
+                device.id in connected,
+                device.id in required,
+                self._notes(device),
+                device.id in takes,
+            )
             for device in devices
         )
 
@@ -430,7 +494,7 @@ class DevicesService:
         access = await self._people.access(account_id, home_id)
         if access is None:
             raise NotFound("no such home among the account's")
-        if access is not Access.MANAGE:
+        if not access.manages:
             raise RoleRequired(f"the owner or an admin {does}")
 
 

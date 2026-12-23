@@ -82,12 +82,19 @@ class AssertionInvalid(DevicesError):
 
 
 class DeviceNotConnected(DevicesError):
-    """The device's control channel is not open, so it cannot take an update request now."""
+    """The device's control channel is not open, so it cannot take an update request now, nor
+    a change of its Drop In setting."""
 
 
 class DeviceUnsupported(DevicesError):
     """The device takes no update request: it speaks the cloud link 3.8 or earlier, or does
     not update itself."""
+
+
+class DropInUnavailable(DevicesError):
+    """The service does not allow Drop In now, or the device takes none: its latest hello is of
+    the cloud link 3.14 or earlier, or carries no drop_in, or it answered not_supported (the app
+    API 1.17, Dropping in)."""
 
 
 class UpdateUnavailable(DevicesError):
@@ -104,10 +111,10 @@ class UnknownChannel(DevicesError):
 
 
 class DeviceTimedOut(DevicesError):
-    """The device did not answer an update request within device_answer_timeout: the request
-    may have reached it."""
+    """The device did not answer a request within device_answer_timeout: the request may have
+    reached it."""
 
 
 class DeviceFailed(DevicesError):
-    """The device answered an update request with an error that the app API does not name, or
-    its answer could not be kept."""
+    """The device answered a request with an error that the app API does not name, or with a
+    device.changed that lacks what the request changes, or its answer could not be kept."""

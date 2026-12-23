@@ -15,7 +15,8 @@ session then ends with a ``bye``, from either side, or when its connection is lo
 silent. A hello below the lowest version that the cloud allows, of the link or of the
 device's software, gets ``bye`` ``update_required`` instead, once the registry kept it. In a session
 of 3.12, the cloud's hello gives back the owner's choices that it keeps of those that the
-device's names as its defaults, for it lost its data (A device that lost its data).
+device's names as its defaults, for it lost its data (A device that lost its data), and in one
+of 3.15 its Drop In setting, when the device's names it a default (Drop In).
 
 Whatever may end a session elsewhere, the device's removal, its home's deletion or a newer
 connection, sends a hint that reaches every replica, at most once. A replica checks the
@@ -77,8 +78,8 @@ from ai_cloud.devices.domain.link import (
     Record,
     Unanswerable,
 )
-from ai_cloud.devices.domain.model import Choices, Opening, UpdateReport
-from ai_cloud.devices.domain.requests import Answered, Relayed, Reply, UpdateRequest, refused
+from ai_cloud.devices.domain.model import Choices, DropIn, Kept, Opening, Reported
+from ai_cloud.devices.domain.requests import Answered, DeviceRequest, Relayed, Reply, refused
 from ai_cloud.devices.ports import (
     Channel,
     Hints,
@@ -248,7 +249,7 @@ class Links:
                 session.registered,
                 described,
                 (link.MAJOR, hello.minor),
-                hello.update,
+                hello.reported,
             )
         if choices is None:
             return Bye.REVOKED
@@ -285,12 +286,12 @@ class Links:
         await self._check_versions([session])
         return None
 
-    async def report(self, session: Session, update: UpdateReport) -> None:
-        """Keep the device's updates, as its ``device.changed`` in ``session`` reports them, if
-        the registry still holds it under the registration its connection opened with: if it
-        does not, the next check ends the session."""
+    async def report(self, session: Session, reported: Reported) -> None:
+        """Keep what the device's ``device.changed`` in ``session`` ``reported``, if the
+        registry still holds it under the registration its connection opened with: if it does
+        not, the next check ends the session."""
         async with self._store.transaction() as store:
-            await store.report(session.device_id, session.registered, update)
+            await store.report(session.device_id, session.registered, reported)
 
     async def _resume(self, session: Session, hello: DeviceHello) -> Record | Claim | None:
         """The session that ``hello`` resumes, if the cloud can resume it, once the connection
@@ -564,7 +565,7 @@ class Links:
 
     # Update requests.
 
-    async def ask(self, device_id: UUID, connection: UUID, request: UpdateRequest) -> Reply:
+    async def ask(self, device_id: UUID, connection: UUID, request: DeviceRequest) -> Reply:
         """Relay ``request`` to the session of ``device_id`` that ``connection`` holds, on
         whichever replica holds it; the reply that comes back. ``DeviceTimedOut`` if none
         comes within ``answer_timeout``: the device's answer, should it come later, still
@@ -672,7 +673,7 @@ class Session:
         self.minor = 0
         self.resumed = False
         # Its owner's choices that the hello asks back, those that the cloud keeps.
-        self._choices = Choices()
+        self._choices = Kept()
         self.established = False
         # Set once the session is over, its connection closed.
         self.finished = False
@@ -741,7 +742,7 @@ class Session:
         """Whether this connection holds its session, which it keeps until it gives it up."""
         return self._record is not None and not self._settled
 
-    def begin(self, record: Record, hello: DeviceHello, choices: Choices, *, resumed: bool) -> None:
+    def begin(self, record: Record, hello: DeviceHello, choices: Kept, *, resumed: bool) -> None:
         """Hold ``record`` as the session that ``hello`` gets: the one it resumes, with what
         was kept of it, or a new one. What the device says it received, it needs no more. Of
         its owner's ``choices``, which the registry keeps, it needs those that it holds only
@@ -754,7 +755,11 @@ class Session:
         self.taken = record.received
         self.sent = record.sent
         self._noticed = list(record.noticed)
-        self._choices = choices.only(hello.update.defaults) if hello.update else Choices()
+        drop_in = hello.drop_in
+        self._choices = Kept(
+            choices.update.only(hello.update.defaults) if hello.update else Choices(),
+            choices.drop_in if drop_in is not None and drop_in.default else None,
+        )
         kept = record.kept
         if resumed and hello.resume is not None:
             kept = kept[len(kept) - (record.sent - hello.resume.received) :]
@@ -921,14 +926,16 @@ class Session:
         self._send({"type": "update.notice", "channel": update.channel, "version": version})
 
     def ask(self, relayed: Relayed) -> Reply | None:
-        """Send the update request that ``relayed`` carries, numbered, for the device's answer
-        to go back to the replica that asked: None once sent. The reply at once when the
-        session cannot take it: ``not_connected`` before the cloud's hello and once it ends or
-        pauses; ``unsupported`` in a session of 3.8 or earlier, or from a device whose hello
-        carries no ``update`` (Update requests)."""
+        """Send the request that ``relayed`` carries, numbered, for the device's answer to go
+        back to the replica that asked: None once sent. The reply at once when the session
+        cannot take it: ``not_connected`` before the cloud's hello and once it ends or pauses;
+        ``unsupported`` for an update request in a session of 3.8 or earlier, or from a device
+        whose hello carries no ``update`` (Update requests), and for ``drop_in.configure`` in
+        a session of 3.14 or earlier, or from a device whose hello carries no ``drop_in``
+        (Drop In)."""
         if not self._sending:
             return Reply.NOT_CONNECTED
-        if self.minor < link.CHANNELS_MINOR or self.hello is None or self.hello.update is None:
+        if not self._takes(relayed.request):
             return Reply.UNSUPPORTED
         now = asyncio.get_running_loop().time()
         # Those whose asker stopped waiting need no answer.
@@ -936,6 +943,17 @@ class Session:
         self._send(relayed.request.message())
         self._asked[self.sent] = (relayed, now + self._links.answer_timeout)
         return None
+
+    def _takes(self, request: DeviceRequest) -> bool:
+        """Whether the session carries ``request`` to its device."""
+        hello = self.hello
+        if hello is None:
+            return False
+        if request.answer == "drop_in":
+            # A session keeps the minor that it began with, which a hello of 3.15 that resumes
+            # one of 3.14 does not raise, though that hello carries drop_in.
+            return self.minor >= link.DROP_IN_MINOR and hello.drop_in is not None
+        return self.minor >= link.CHANNELS_MINOR and hello.update is not None
 
     async def _first(self) -> Message | str:
         """The device's first message, which should be its hello; how the session ended if
@@ -1184,14 +1202,14 @@ class Session:
             return
         kind = message["type"]
         if kind == "device.changed" and self.hello is not None:
-            update = None
-            if "update" in message and self.minor >= link.UPDATE_MINOR:
-                update = link.read_update(message["update"], self.minor)
-            self.hello = self.hello.changed(message, update)
-            kept = update is None or await self._report(seq, update)
-            # One that answers an update request carries the whole update.
+            reported = self._reported(message)
+            self.hello = self.hello.changed(message, reported)
+            kept = reported == Reported() or await self._report(seq, reported)
+            # One that answers a request carries the field that the request changes whole:
+            # update, or drop_in.
             if (asked := self._answered(message)) is not None:
-                self._links.answer(asked, Reply.CHANGED if kept else Reply.FAILED)
+                carried = getattr(reported, asked.request.answer) is not None
+                self._links.answer(asked, Reply.CHANGED if kept and carried else Reply.FAILED)
         elif kind == "error":
             if (asked := self._answered(message)) is not None:
                 self._links.answer(asked, refused(message["code"]))
@@ -1213,24 +1231,35 @@ class Session:
                 "type", "a device sent messages of a type the cloud does not take", type=kind
             )
 
-    async def _report(self, seq: int, update: UpdateReport) -> bool:
-        """Keep the device's updates, as its device.changed ``seq`` reports them; whether they
-        were kept. A report that cannot be kept is answered with ``error`` ``internal``, and
-        the session goes on: the device's next report, or its next hello, brings them
-        again."""
+    def _reported(self, message: dict[str, Any]) -> Reported:
+        """What a valid device.changed reports that the registry keeps, as the session reads
+        it: ``update`` in a session of 3.8 or later, and ``drop_in`` in one of 3.15 or later,
+        since the schemas of before ask a device.changed for other fields (device.changed)."""
+        update = drop_in = None
+        if "update" in message and self.minor >= link.UPDATE_MINOR:
+            update = link.read_update(message["update"], self.minor)
+        if "drop_in" in message and self.minor >= link.DROP_IN_MINOR:
+            drop_in = DropIn.read(message["drop_in"])
+        allowed = message.get("allowed_classes")
+        return Reported(update, drop_in, None if allowed is None else tuple(allowed))
+
+    async def _report(self, seq: int, reported: Reported) -> bool:
+        """Keep what the device's device.changed ``seq`` ``reported``; whether it was kept. A
+        report that cannot be kept is answered with ``error`` ``internal``, and the session
+        goes on: the device's next report, or its next hello, brings it again."""
         try:
-            await self._links.report(self, update)
+            await self._links.report(self, reported)
         except Exception:
             log.exception(
-                "a device's updates could not be kept",
+                "a device's report could not be kept",
                 extra={"device": str(self.device_id), **self.about()},
             )
-            self._error(seq, Code.INTERNAL, "the updates could not be kept")
+            self._error(seq, Code.INTERNAL, "the report could not be kept")
             return False
         return True
 
     def _answered(self, message: dict[str, Any]) -> Relayed | None:
-        """The update request that ``message`` answers, while its asker waits: once."""
+        """The request that ``message`` answers, while its asker waits: once."""
         asked = self._asked.pop(message.get("reply_to"), None)
         return None if asked is None else asked[0]
 
