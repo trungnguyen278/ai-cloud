@@ -24,6 +24,7 @@ from fastapi import FastAPI
 from ai_cloud.accounts.api import Accounts
 from ai_cloud.devices.api import LINK_VERSION, MAX_MESSAGE, Devices
 from ai_cloud.entry.hosts import HostRouting, addresses, names
+from ai_cloud.entry.http import INVALID, HttpProtocol, Refusal
 from ai_cloud.entry.settings import CloudSettings
 from ai_cloud.entry.websocket import WebSocketProtocol
 from ai_cloud.shared import problems
@@ -158,7 +159,7 @@ class ApiConfig(uvicorn.Config):
     ``access_log`` says, where it mutes the access log of HTTP (its config.py): a WebSocket
     handshake's, ``"WebSocket /device/v3/link" 401`` say, at INFO, and websockets' beside it,
     ``connection rejected (401 Unauthorized)``; and a warning for a request it cannot parse
-    or upgrade. A flood would write lines for each
+    or upgrade, or that passes a limit on its head. A flood would write lines for each
     (docs/decisions/0012-what-one-device-can-exhaust.md)."""
 
     def configure_logging(self) -> None:
@@ -171,7 +172,9 @@ class _RequestLines(logging.Filter):
     """Drops the lines written for each request, unless the access log holds them: a
     WebSocket handshake's accepted or refused, and a request's that cannot be served. nginx
     logs the latter, "client sent invalid request", at its info level, below its default (its
-    ngx_http_request.c and ngx_log.c, read 2026-11-22), and in its access log.
+    ngx_http_request.c and ngx_log.c, read 2026-11-22), and in its access log; and so it logs
+    "client sent too long URI" and "client sent too large request" (ngx_http_request.c, read
+    2026-12-23).
 
     A request that uvicorn's own code failed to parse is no peer's error, though uvicorn 0.54
     logs it as one: httptools gives an exception raised in one of uvicorn's callbacks as the
@@ -183,9 +186,7 @@ class _RequestLines(logging.Filter):
 
     # How each of uvicorn's WebSocket protocols begins its line.
     HANDSHAKE = '%s - "WebSocket %s" '
-    # uvicorn's, as its HTTP protocols answer 400 (uvicorn 0.54, httptools_impl.py and
-    # h11_impl.py).
-    INVALID = "Invalid HTTP request received."
+    INVALID = INVALID
     LINES = frozenset(
         {
             # websockets', as its ServerProtocol sends its response (websockets 17.3, server.py).
@@ -195,6 +196,8 @@ class _RequestLines(logging.Filter):
             INVALID,
             # uvicorn's, as its HTTP protocols serve no upgrade.
             "Unsupported upgrade request.",
+            # The api's own, as its HTTP protocol refuses a head (entry/http.py).
+            *(refusal.line for refusal in Refusal),
         }
     )
 
@@ -253,6 +256,14 @@ def server_config(app: FastAPI, settings: CloudSettings, **changes: Any) -> uvic
                 WebSocketProtocol,
                 close_timeout=settings.api.ws_close_timeout,
                 link_ping_interval=settings.devices.link.ping_interval,
+            ),
+            # uvicorn's own protocol on httptools, but for the limits on what a request's
+            # head holds, which uvicorn has none of (docs/decisions/0019).
+            "http": functools.partial(
+                HttpProtocol,
+                max_target=settings.api.max_request_target,
+                max_head=settings.api.max_request_head,
+                max_fields=settings.api.max_request_fields,
             ),
             # uvicorn waits for every connection to close, without a bound by default: a
             # device that reads nothing never lets its own close.

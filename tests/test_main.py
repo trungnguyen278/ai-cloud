@@ -114,7 +114,15 @@ def test_the_environment_comes_from_the_command_line_or_a_variable(
     assert main(["api", "--environment", "development", "--config-dir", str(config_dir)]) == 0
     monkeypatch.setenv(ENVIRONMENT_ENV, "production")
     assert main(["api", "--config-dir", str(config_dir)]) == 0
-    same = {"port": 8123, "ws_close_timeout": 2, "shutdown_timeout": 3, "health_timeout": 5}
+    same = {
+        "port": 8123,
+        "ws_close_timeout": 2,
+        "shutdown_timeout": 3,
+        "health_timeout": 5,
+        "max_request_target": 8192,
+        "max_request_head": 16384,
+        "max_request_fields": 100,
+    }
     # Production's proxy is cloudflared, at an address of Docker's pools (deploy/).
     proxy = ["172.16.0.0/12", "192.168.0.0/16"]
     assert served == [
