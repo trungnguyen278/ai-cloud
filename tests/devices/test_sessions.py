@@ -107,8 +107,9 @@ class Store:
     """The registry: the devices it holds, under their registration, in ``HOME``. As a change
     elsewhere would, ``describing`` runs while a hello is kept, ``holding`` while a home's
     lock is waited for, ``removing`` as a device is removed, before the registry holds it no
-    more, and ``reporting`` as a device's updates are kept, which ``reports`` has. ``chosen``
-    has each device's owner's choices, as the reports give them."""
+    more, and ``reporting`` as a device's updates are kept, which ``reports`` has, and
+    ``described`` those of its hellos. ``chosen`` has each device's owner's choices, as the
+    reports give them."""
 
     def __init__(self) -> None:
         self.held: dict[UUID, datetime] = {}
@@ -118,6 +119,7 @@ class Store:
         self.reporting: Callable[[], Awaitable[None]] = nothing
         self.homes_held: list[UUID] = []
         self.reports: list[UpdateReport] = []
+        self.described: list[UpdateReport | None] = []
         self.chosen: dict[UUID, Choices] = {}
 
     @asynccontextmanager
@@ -135,6 +137,7 @@ class Store:
         self.describing()
         if self.held.get(device_id) != registered:
             return None
+        self.described.append(update)
         if update is not None:
             self._choose(device_id, update)
         return self.chosen.get(device_id, Choices())
@@ -1531,6 +1534,7 @@ REPLAYED = {
     "resume-older-version.json": HERE + "test_the_resume_older_version_example_runs_as_it_says",
     "takeover.json": HERE + "test_the_takeover_example_runs_as_it_says",
     "update.json": HERE + "test_the_update_example_runs_as_it_says",
+    "update-hello.json": HERE + "test_the_update_hello_example_runs_as_it_says",
     "update-requests.json": HERE + "test_the_update_requests_example_runs_as_it_says",
     "update-required.json": (
         "devices/test_example.py::test_the_update_required_example_runs_as_it_says"
@@ -3480,6 +3484,79 @@ async def test_the_update_example_runs_as_it_says() -> None:
     serving, said = await opened(replica, opening, second, run.device(bye + 1))
     run.check(said | {"conversations": True}, bye + 2)
     second.gone()
+    await serving
+
+
+async def test_the_update_hello_example_runs_as_it_says() -> None:
+    """A device that downloads first connects again in the middle of its download: the cloud
+    keeps its hello's update as it comes, without progress, then the progress that its reports
+    give in the session of 3.14 (the cloud link 3.14, examples/update-hello.json). The
+    example's second session is a cloud of 3.12's, as its operators took it back to the
+    release before: that release's code, not this one."""
+    run = Example("update-hello.json")
+    store = Store()
+    replica = links(store)
+    opening = held(store)
+    # The session that it asks to resume, which the cloud no longer holds.
+    run.sessions[run.steps[0]["message"]["resume"]["session"]] = str(uuid.uuid7())
+    channel = Channel()
+    serving, said = await opened(replica, opening, channel, run.device(0))
+    # The example's cloud holds conversations, which this one does not.
+    assert said["conversations"] is False
+    run.check(said | {"conversations": True}, 1)
+    # As the registry keeps it and the app reads it: the download, without a percentage.
+    [described] = store.described
+    assert described is not None and described.fields() == run.device(0)["update"]
+    # Then each whole percent, "and so on, up to 55", as the example's note says.
+    given = run.device(3)
+    install = given["update"]["install"]
+    reports = [run.device(2), given]
+    for progress in range(install["progress"] + 1, 55 + 1):
+        update = given["update"] | {"install": install | {"progress": progress}}
+        reports.append(given | {"seq": reports[-1]["seq"] + 1, "update": update})
+    for report in reports:
+        # Each once the one before is handled, as a device sends them over minutes.
+        channel.say(report)
+        await handled(channel, report["seq"])
+    assert [each.fields() for each in store.reports] == [report["update"] for report in reports]
+    assert [each.install and each.install.progress for each in store.reports] == [*range(40, 56)]
+    channel.gone()
+    await serving
+
+
+# Installs with progress in a state that it does not measure: in a session of 3.13 or later,
+# only downloading and installing carry it, as 3.14 first writes, but a device of 3.13 may
+# have sent these.
+UNMEASURED = [
+    {"version": "0.8.0", "state": "waiting", "waiting_for": "idle", "progress": 40},
+    {"version": "0.8.0", "state": "restarting", "progress": 100},
+    {"version": "0.8.0", "state": "failed", "progress": 40, "error": "install_failed"},
+]
+
+
+@pytest.mark.parametrize(
+    "protocol", [pytest.param("3.13", id="3.13"), pytest.param(f"3.{MINOR}", id="its own")]
+)
+@pytest.mark.parametrize("install", UNMEASURED)
+async def test_progress_with_a_state_that_it_does_not_measure_is_kept_as_it_comes(
+    protocol: str, install: dict[str, Any]
+) -> None:
+    """The cloud refuses none, in a hello or a report: a minor may not refuse what a device of
+    a minor before may send (the cloud link 3.14, Updates; ai-platform's dev log,
+    2026-12-23)."""
+    store = Store()
+    replica = links(store)
+    update = DEFAULTS | {"install": install}
+    channel = Channel()
+    first = hello(protocol=protocol, device=ROBOT, update=update)
+    serving, said = await opened(replica, held(store), channel, first)
+    assert said["protocol"] == protocol
+    channel.say({"type": "device.changed", "seq": 1, "update": update})
+    await handled(channel, 1)
+    [described] = store.described
+    assert described is not None and described.fields() == update
+    assert [each.fields() for each in store.reports] == [update]
+    channel.gone()
     await serving
 
 
