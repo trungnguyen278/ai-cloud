@@ -117,7 +117,7 @@ NEWEST = {
     ),
     DEVICES.schema: (
         ["alembic_version", "challenges", "devices", "idempotency_keys", "keys"],
-        "devices_0009",
+        "devices_0010",
     ),
     UPDATES.schema: (["alembic_version", "link_lowests", "software_lowests"], "updates_0001"),
     DROP_INS.schema: (["alembic_version", "drop_ins", "outbox", "switch"], "drop_ins_0003"),

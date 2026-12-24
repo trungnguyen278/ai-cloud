@@ -1124,8 +1124,10 @@ class Session:
         whose hello carries no ``update`` (Update requests), and for ``drop_in.configure`` in
         a session of 3.14 or earlier, or from a device whose hello carries no ``drop_in``
         (Drop In), and for a Drop In's conversation.start in a session without conversations
-        too. ``busy`` for a conversation.start while the session holds another conversation,
-        which the cloud has not ended: it holds the one that it starts once sent."""
+        too, and for ``setup.open`` in a session of 3.15 or earlier, or from a device whose
+        hello carries no ``setup`` (Opening set-up). ``busy`` for a conversation.start while
+        the session holds another conversation, which the cloud has not ended: it holds the one
+        that it starts once sent."""
         if not self._sending:
             return Reply.NOT_CONNECTED
         request = relayed.request
@@ -1160,6 +1162,9 @@ class Session:
             # A session keeps the minor that it began with, which a hello of 3.15 that resumes
             # one of 3.14 does not raise, though that hello carries drop_in.
             return self.minor >= link.DROP_IN_MINOR and hello.drop_in is not None
+        if request.answer == "setup":
+            # Likewise, a hello of 3.16 that resumes a session of 3.15 does not raise it.
+            return self.minor >= link.SETUP_MINOR and hello.setup is not None
         return self.minor >= link.CHANNELS_MINOR and hello.update is not None
 
     async def _first(self) -> Message | str:
@@ -1413,7 +1418,7 @@ class Session:
             self.hello = self.hello.changed(message, reported)
             kept = reported == Reported() or await self._report(seq, reported)
             # One that answers a request carries the field that the request changes whole:
-            # update, or drop_in.
+            # update, drop_in, or setup.
             if (asked := self._answered(message)) is not None:
                 answer = asked.request.answer
                 carried = answer is not None and getattr(reported, answer) is not None
@@ -1453,15 +1458,18 @@ class Session:
 
     def _reported(self, message: dict[str, Any]) -> Reported:
         """What a valid device.changed reports that the registry keeps, as the session reads
-        it: ``update`` in a session of 3.8 or later, and ``drop_in`` in one of 3.15 or later,
-        since the schemas of before ask a device.changed for other fields (device.changed)."""
-        update = drop_in = None
+        it: ``update`` in a session of 3.8 or later, ``drop_in`` in one of 3.15 or later, and
+        ``setup`` in one of 3.16 or later, since the schemas of before ask a device.changed for
+        other fields (device.changed)."""
+        update = drop_in = setup = None
         if "update" in message and self.minor >= link.UPDATE_MINOR:
             update = link.read_update(message["update"], self.minor)
         if "drop_in" in message and self.minor >= link.DROP_IN_MINOR:
             drop_in = DropIn.read(message["drop_in"])
+        if "setup" in message and self.minor >= link.SETUP_MINOR:
+            setup = message["setup"]["open"]
         allowed = message.get("allowed_classes")
-        return Reported(update, drop_in, None if allowed is None else tuple(allowed))
+        return Reported(update, drop_in, None if allowed is None else tuple(allowed), setup)
 
     async def _report(self, seq: int, reported: Reported) -> bool:
         """Keep what the device's device.changed ``seq`` ``reported``; whether it was kept. A

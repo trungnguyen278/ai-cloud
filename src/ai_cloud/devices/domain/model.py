@@ -214,12 +214,14 @@ class DropIn:
 @dataclass(frozen=True)
 class Reported:
     """What a device reports of itself that the registry keeps, besides what it is: its
-    updates, its Drop In setting and the safety classes that its owner allows. In a hello, each
-    that it lacks the device no longer has; in a device.changed, each None stays as it was."""
+    updates, its Drop In setting, the safety classes that its owner allows, and whether set-up
+    is open on it. In a hello, each that it lacks the device no longer has; in a
+    device.changed, each None stays as it was."""
 
     update: UpdateReport | None = None
     drop_in: DropIn | None = None
     allowed_classes: tuple[str, ...] | None = None
+    setup: bool | None = None
 
 
 class Allowed(Protocol):
@@ -265,6 +267,10 @@ class Device:
     # The safety classes that its owner allows, as its latest hello or device.changed reported
     # them: None for one kept before the cloud kept them, until its next hello.
     allowed_classes: tuple[str, ...] | None = None
+    # Whether set-up is open on it, as its latest hello or device.changed reported it: None
+    # while it reports none, as a device that does not open set-up on request does (the cloud
+    # link 3.16, Opening set-up).
+    setup: bool | None = None
 
     @property
     def etag(self) -> str:

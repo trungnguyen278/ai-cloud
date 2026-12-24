@@ -3,8 +3,10 @@
 and their answers, without I/O: the owner's update requests (the cloud link 3.9, Update
 requests; the app API 1.11, Updating a device; docs/decisions/0015-update-notices-and-requests.md),
 the Drop In's setting, which the cloud relays as one (the cloud link 3.15, Drop In; the app API
-1.17, Dropping in; ai-platform's ADR-0027, decision 2), and a Drop In's conversation.start,
-which the device answers only to refuse it: it joins the room otherwise.
+1.17, Dropping in; ai-platform's ADR-0027, decision 2), a Drop In's conversation.start,
+which the device answers only to refuse it: it joins the room otherwise, and a request to open
+set-up, which the cloud relays as an update request (the cloud link 3.16, Opening set-up; the
+app API 1.19, Opening set-up; ai-platform's ADR-0029).
 
 The app asks the replica that it reaches; the presence names the connection that holds the
 device's session, on whichever replica. The request goes to every replica, and the one that
@@ -21,19 +23,21 @@ from uuid import UUID
 
 from ai_cloud.devices.domain.link import CONVERSATION_START, LIVEKIT
 
-# The types of the requests (Update requests; Drop In).
+# The types of the requests (Update requests; Drop In; Opening set-up).
 INSTALL = "update.install"
 CANCEL = "update.cancel"
 CONFIGURE = "update.configure"
 DROP_IN_CONFIGURE = "drop_in.configure"
+SETUP_OPEN = "setup.open"
 # The field that the device.changed answering each type carries, which schema.json takes there:
-# update, for an update request, and drop_in, for drop_in.configure (device.changed). No
-# device.changed answers a conversation.start.
+# update, for an update request, drop_in, for drop_in.configure, and setup, for setup.open
+# (device.changed). No device.changed answers a conversation.start.
 _ANSWERS = {
     INSTALL: "update",
     CANCEL: "update",
     CONFIGURE: "update",
     DROP_IN_CONFIGURE: "drop_in",
+    SETUP_OPEN: "setup",
     CONVERSATION_START: None,
 }
 TYPES = frozenset(_ANSWERS)
@@ -42,7 +46,8 @@ TYPES = frozenset(_ANSWERS)
 class Reply(StrEnum):
     """How a request ended, as the replica that asked learns it."""
 
-    # The device answered with device.changed, whose update or drop_in the registry now holds.
+    # The device answered with device.changed, whose update, drop_in or setup the registry now
+    # holds.
     CHANGED = "changed"
     # The device refused it (Errors): the app API names these codes alike.
     UPDATE_UNAVAILABLE = "update_unavailable"
@@ -54,8 +59,9 @@ class Reply(StrEnum):
     BUSY = "busy"
     # The device does not take it: it answered not_supported, or its session takes no such
     # request: an update request in one of 3.8 or earlier, or without update, drop_in.configure
-    # in one of 3.14 or earlier, or without drop_in, and a Drop In's conversation.start in a
-    # session without conversations too.
+    # in one of 3.14 or earlier, or without drop_in, a Drop In's conversation.start in a
+    # session without conversations too, and setup.open in one of 3.15 or earlier, or without
+    # setup.
     UNSUPPORTED = "unsupported"
     # The connection that the presence named holds no session that can take it now: it has
     # not started yet, or it ends.
@@ -65,8 +71,8 @@ class Reply(StrEnum):
     FAILED = "failed"
 
 
-# The device's error codes that answer each type of request (Errors: since 3.9, and since 3.15
-# for drop_in.configure and a Drop In), as the reply they give.
+# The device's error codes that answer each type of request (Errors: since 3.9, since 3.15 for
+# drop_in.configure and a Drop In, and since 3.16 for setup.open), as the reply they give.
 _UPDATE_REFUSALS = {
     "update_unavailable": Reply.UPDATE_UNAVAILABLE,
     "update_in_progress": Reply.UPDATE_IN_PROGRESS,
@@ -78,6 +84,7 @@ _REFUSALS = {
     CANCEL: _UPDATE_REFUSALS,
     CONFIGURE: _UPDATE_REFUSALS,
     DROP_IN_CONFIGURE: {"not_supported": Reply.UNSUPPORTED},
+    SETUP_OPEN: {"not_supported": Reply.UNSUPPORTED},
     CONVERSATION_START: {
         "not_allowed": Reply.NOT_ALLOWED,
         "busy": Reply.BUSY,
@@ -145,8 +152,8 @@ class DeviceRequest:
 
     @property
     def answer(self) -> str | None:
-        """The field that the device.changed answering it carries: ``update`` or ``drop_in``;
-        None for a conversation.start, which none answers."""
+        """The field that the device.changed answering it carries: ``update``, ``drop_in`` or
+        ``setup``; None for a conversation.start, which none answers."""
         return _ANSWERS[self.type]
 
     def message(self) -> dict[str, Any]:

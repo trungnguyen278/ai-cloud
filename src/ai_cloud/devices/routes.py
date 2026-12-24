@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 """The devices' endpoints: the app API's devices (platform/protocols/app/README.md,
-Devices), their updates and their Drop In's setting included, and the cloud link's token
-endpoint and control channel (platform/protocols/cloud/README.md, Connecting).
+Devices), their updates, their Drop In's setting and opening their set-up included, and the
+cloud link's token endpoint and control channel (platform/protocols/cloud/README.md,
+Connecting).
 
 Each body is read and checked here (SEC-14); the services do the rest. A registration's
 answer is kept as the routes make it, so that a retry gets the same, a refusal included. The
@@ -197,6 +198,14 @@ def router(service: DevicesService, tokens: DeviceTokens, links: Links) -> APIRo
         )
         return JSONResponse(_device(device), headers=NO_STORE)
 
+    # Opening a device's set-up (the app API 1.19, Opening set-up), which the cloud relays as
+    # an update request: no body, and no Idempotency-Key, for it is idempotent.
+
+    @routes.post(API + "/homes/{home_id}/devices/{device_id}:openSetup")
+    async def open_setup(home_id: str, device_id: str, account: Account) -> Response:
+        device = await call(service.open_setup(account, item_id(home_id), item_id(device_id)))
+        return JSONResponse(_device(device), headers=NO_STORE)
+
     # The cloud link's token endpoint, which devices reach without the app API's version.
 
     @routes.post(TOKEN_PATH)
@@ -357,6 +366,10 @@ def _device(shown: Shown) -> dict[str, Any]:
     if shown.drop_in and device.drop_in is not None:
         # The app API 1.17: while the service allows Drop In, from a device that takes them.
         body["drop_in"] = {"on": device.drop_in, "allowed": device.privacy_allowed}
+    if link.opens_setup(device):
+        # The app API 1.19: from a device whose latest hello is of the cloud link 3.16 or
+        # later and carries setup, as it last reported it.
+        body["setup"] = {"open": device.setup}
     body["connected"] = shown.connected
     body["create_time"] = instant(device.create_time)
     body["etag"] = device.etag

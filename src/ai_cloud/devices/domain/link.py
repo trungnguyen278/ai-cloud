@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
-"""The control channel's session, as the cloud link 3.15 has it, without I/O
+"""The control channel's session, as the cloud link 3.16 has it, without I/O
 (platform/protocols/cloud/README.md: The control channel, Staying connected, Resuming a
 session, Messages, The session, Errors, Updates, Update notices, Update requests, A device
-that lost its data, Update required, Drop In).
+that lost its data, Update required, Drop In, Opening set-up).
 
 A device opens a WebSocket with its access token and says its ``hello`` first; the cloud
 answers with its own. Each side numbers what it sends in the session, but for the messages
@@ -31,6 +31,10 @@ hello gives them back to a device whose hello names them (A device that lost its
 ai-platform's ADR-0023). So it does with a device's Drop In setting, since 3.15, which the
 device reports in ``drop_in``, and which the cloud keeps as its owner's unless the device names
 it a ``default`` (Drop In; ai-platform's ADR-0027, decision 2).
+
+A device that opens set-up on request says whether set-up is open on it in ``setup``, since
+3.16, which the cloud keeps as it last reported it, and relays the app's request to open it
+with ``setup.open`` (Opening set-up; ai-platform's ADR-0029).
 """
 
 import hashlib
@@ -56,7 +60,7 @@ from ai_cloud.shared.protocols import Schema, Unreadable, read_json
 
 # Fixed by the cloud link (platform/protocols/cloud/README.md).
 PROTOCOL = "cloud"  # its schema, platform/protocols/cloud/schema.json
-MAJOR, MINOR = 3, 15  # the version the cloud speaks
+MAJOR, MINOR = 3, 16  # the version the cloud speaks
 # Update required: the handshake of a major that the cloud no longer speaks gets 410 Gone.
 GONE = "This version of the cloud link is no longer spoken: update the device."
 
@@ -78,6 +82,10 @@ CHOICES_MINOR = 12
 # A device's drop_in, drop_in.configure, and the hello's choices' drop_in: a hello "which a
 # cloud of before ignores", and the rest "only in a session of 3.15 or later" (Drop In).
 DROP_IN_MINOR = 15
+# A device's setup and setup.open: a hello "which a cloud of before ignores", a device.changed
+# "in a session of 3.16 or later", and setup.open "only in a session of 3.16 or later, to a
+# device whose latest hello carries setup" (Opening set-up).
+SETUP_MINOR = 16
 # The media of the conversations that the cloud opens: LiveKit's rooms, which a hello offers
 # in its media (Conversations, The room; docs/decisions/0021-livekit-rooms.md).
 LIVEKIT = "livekit"
@@ -256,6 +264,8 @@ class DeviceHello:
     update: UpdateReport | None
     # Its Drop In setting, if it takes Drop Ins: since 3.15.
     drop_in: DropIn | None
+    # Whether set-up is open on it, if it opens set-up on request: since 3.16.
+    setup: bool | None
     # The conversation it is in, if it is in one.
     conversation: UUID | None
     # Whether it holds conversations in the cloud's media: its hello says conversations, and
@@ -278,16 +288,18 @@ class DeviceHello:
     @property
     def reported(self) -> Reported:
         """What it reports that the registry keeps."""
-        return Reported(self.update, self.drop_in, self.allowed_classes)
+        return Reported(self.update, self.drop_in, self.allowed_classes, self.setup)
 
     def changed(self, message: dict[str, Any], reported: Reported) -> DeviceHello:
         """The hello as a valid ``device.changed`` changes it, with ``reported``, what the
-        cloud reads of the message's ``update`` and ``drop_in`` in the session."""
+        cloud reads of the message's ``update``, ``drop_in`` and ``setup`` in the session."""
         changes: dict[str, Any] = {}
         if reported.update is not None:
             changes["update"] = reported.update
         if reported.drop_in is not None:
             changes["drop_in"] = reported.drop_in
+        if reported.setup is not None:
+            changes["setup"] = reported.setup
         if "time_zone" in message:
             changes["time_zone"] = message["time_zone"]
         for name in ("languages", "allowed_classes"):
@@ -463,6 +475,7 @@ def read_hello(first: Message, schema: Schema) -> DeviceHello | Bye | Unanswerab
     device = message["device"]
     update = message.get("update")
     drop_in = message.get("drop_in") if minor >= DROP_IN_MINOR else None
+    setup = message.get("setup") if minor >= SETUP_MINOR else None
     conversation = message.get("conversation")
     resume = message.get("resume")
     return DeviceHello(
@@ -473,6 +486,7 @@ def read_hello(first: Message, schema: Schema) -> DeviceHello | Bye | Unanswerab
         allowed_classes=tuple(message["allowed_classes"]),
         update=None if update is None else read_update(update, minor),
         drop_in=None if drop_in is None else DropIn.read(drop_in),
+        setup=None if setup is None else setup["open"],
         conversation=None if conversation is None else UUID(conversation),
         conversations=message["conversations"] and LIVEKIT in message["media"],
         resume=None
@@ -516,6 +530,15 @@ def takes_drop_ins(device: Device) -> bool:
         device.link is not None
         and device.link >= (MAJOR, DROP_IN_MINOR)
         and device.drop_in is not None
+    )
+
+
+def opens_setup(device: Device) -> bool:
+    """Whether ``device`` opens set-up on request: its latest hello is of the cloud link 3.16
+    or later, and carries ``setup`` (Opening set-up; the app API 1.19, Reading a home's
+    devices: setup)."""
+    return (
+        device.link is not None and device.link >= (MAJOR, SETUP_MINOR) and device.setup is not None
     )
 
 

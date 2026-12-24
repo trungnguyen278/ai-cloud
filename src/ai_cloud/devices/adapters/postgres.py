@@ -165,6 +165,7 @@ class PostgresTransaction:
             "update_report": None,
             "drop_in": None,
             "allowed_classes": None,
+            "setup_open": None,
         }
         described = await self._db.execute(
             _update(devices)
@@ -366,6 +367,7 @@ def _device(row: Row[Any]) -> Device:
         update=None if row.update_report is None else UpdateReport.read(row.update_report),
         drop_in=row.drop_in,
         allowed_classes=None if row.allowed_classes is None else tuple(row.allowed_classes),
+        setup=row.setup_open,
     )
 
 
@@ -382,6 +384,8 @@ def _reported(reported: Reported) -> dict[str, Any]:
             columns["chosen_drop_in"] = drop_in.chosen
     if reported.allowed_classes is not None:
         columns["allowed_classes"] = list(reported.allowed_classes)
+    if reported.setup is not None:
+        columns["setup_open"] = reported.setup
     return columns
 
 

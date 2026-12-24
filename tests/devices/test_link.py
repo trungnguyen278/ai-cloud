@@ -2108,3 +2108,89 @@ async def test_a_session_of_3_14_resumed_at_3_15_is_sent_no_drop_in_change(cloud
             # The next message that the device hears answers its own.
             await link.say({"type": "ping", "received": 0})
             assert await link.hear() == {"type": "pong", "received": 0}
+
+
+# Opening set-up (the app API 1.19, the cloud link 3.16).
+
+
+async def test_a_device_opens_set_up_as_the_app_api_allows(make_cloud) -> None:
+    """Each answer of :openSetup, in the app API's order: roles, then whether the device opens
+    set-up on request, then its connection, then its answer; the owner's and the members'
+    alike (the app API 1.19, Opening set-up; ADR-0028). The device's setup, as it last
+    reported it, from a hello of 3.16 that carries it."""
+    cloud = await make_cloud(devices={"device_answer_timeout": 0.3})
+    family = await cloud.family()
+    device = Device()
+    await cloud.add_device(family.owner, family.home, device)
+    path = f"{family.path}/devices/{device.id}"
+
+    def open_setup(tokens: dict[str, Any]) -> asyncio.Task[httpx2.Response]:
+        return asyncio.create_task(cloud.http.post(f"{path}:openSetup", headers=bearer(tokens)))
+
+    async def setup() -> Any:
+        return (await shown(cloud, family.owner, family.home, device)).get("setup")
+
+    async def disconnected() -> bool:
+        return await _disconnected(cloud, family.owner, family.home, device)
+
+    problem(await open_setup(family.outsider), 404)
+    nowhere = f"{family.path}/devices/{uuid.uuid7()}:openSetup"
+    problem(await cloud.http.post(nowhere, headers=bearer(family.owner)), 404)
+    # Before any hello, the cloud knows of no setup.
+    problem(await open_setup(family.owner), 409, "device_unsupported")
+    async with served(cloud) as url:
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open(protocol="3.15", device=ROBOT, setup={"open": False})
+            problem(await open_setup(family.owner), 409, "device_unsupported")
+            assert await setup() is None
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open(protocol="3.16", device=ROBOT)
+            problem(await open_setup(family.member), 409, "device_unsupported")
+            assert await setup() is None
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open(protocol="3.16", device=ROBOT, setup={"open": False})
+            before = await shown(cloud, family.owner, family.home, device)
+            assert before["setup"] == {"open": False}
+            # A member asks, then another again while set-up is open: the device answers the
+            # same.
+            for seq, tokens in ((1, family.second), (2, family.member)):
+                opening = open_setup(tokens)
+                assert await link.hear() == {"type": "setup.open", "seq": seq}
+                opened = {"type": "device.changed", "seq": seq, "reply_to": seq}
+                await link.say(opened | {"setup": {"open": True}})
+                answer = await opening
+                assert answer.status_code == 200, answer.text
+                assert answer.headers["cache-control"] == "no-store"
+                body = conforms(answer, "device")
+                assert body["setup"] == {"open": True}
+                # Set-up changes no etag.
+                assert body["etag"] == before["etag"]
+            # No answer in time.
+            opening = open_setup(family.owner)
+            assert (await link.hear())["seq"] == 3
+            problem(await opening, 504)
+            # A device that answers not_supported does not open set-up on request.
+            opening = open_setup(family.owner)
+            assert (await link.hear())["seq"] == 4
+            refusal = {"type": "error", "seq": 3, "reply_to": 4, "code": "not_supported"}
+            await link.say(refusal | {"message": "no"})
+            problem(await opening, 409, "device_unsupported")
+            # An error that the app API does not name.
+            opening = open_setup(family.owner)
+            assert (await link.hear())["seq"] == 5
+            refusal = {"type": "error", "seq": 4, "reply_to": 5, "code": "internal"}
+            await link.say(refusal | {"message": "the device failed"})
+            problem(await opening, 502)
+            # Set-up closes on the device.
+            await link.say({"type": "device.changed", "seq": 5, "setup": {"open": False}})
+            await handled(link, 5)
+            assert await setup() == {"open": False}
+        await until(disconnected)
+        # As it last reported it.
+        assert await setup() == {"open": False}
+        problem(await open_setup(family.owner), 409, "device_not_connected")
+        # One that does not open set-up on request is told so first, connected or not.
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open(protocol="3.16", device=ROBOT)
+        await until(disconnected)
+        problem(await open_setup(family.owner), 409, "device_unsupported")

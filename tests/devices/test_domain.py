@@ -384,6 +384,25 @@ def test_a_device_takes_drop_ins_once_a_hello_of_3_15_carries_its_setting(
 
 
 @pytest.mark.parametrize(
+    ("spoke", "setup", "opens"),
+    [
+        pytest.param((3, link.SETUP_MINOR), False, True, id="3.16"),
+        pytest.param((3, link.SETUP_MINOR), True, True, id="3.16, open"),
+        pytest.param((link.MAJOR + 1, 0), False, True, id="a later major"),
+        pytest.param((3, link.SETUP_MINOR), None, False, id="no setup"),
+        pytest.param((3, link.SETUP_MINOR - 1), False, False, id="3.15"),
+        pytest.param(None, False, False, id="no hello"),
+    ],
+)
+def test_a_device_opens_set_up_on_request_once_a_hello_of_3_16_carries_its_setup(
+    spoke: tuple[int, int] | None, setup: bool | None, opens: bool
+) -> None:
+    now = datetime.now(UTC)
+    device = Registered(uuid.uuid7(), uuid.uuid7(), now, None, None, 1, spoke, setup=setup)
+    assert link.opens_setup(device) is opens
+
+
+@pytest.mark.parametrize(
     ("allowed", "privacy"),
     [
         pytest.param(("informational", "privacy"), True, id="allowed"),

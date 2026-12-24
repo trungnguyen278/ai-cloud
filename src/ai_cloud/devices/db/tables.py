@@ -64,6 +64,10 @@ devices = Table(
     # Its owner's Drop In setting, as the last report that did not name it a default gave it,
     # which the device alone gets back when it lost its data: none until one did.
     Column("chosen_drop_in", Boolean),
+    # Whether set-up is open on it, as its latest hello or device.changed reported it: none
+    # while it reports none, as a device that does not open set-up on request does (the cloud
+    # link 3.16, Opening set-up).
+    Column("setup_open", Boolean),
     # Its name in the home: none for a device that an app of the app API 1.4 registered,
     # until someone names it.
     Column("name", Text),

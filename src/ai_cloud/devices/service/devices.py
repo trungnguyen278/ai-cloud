@@ -3,7 +3,9 @@
 devices' access tokens, what goes when a home or an account does, the owner's update
 requests (ai-platform ADR-0012, ADR-0013 and ADR-0017, its app API 1.11, and the cloud link
 3.9), and their Drop In's setting, which the cloud relays as one (ai-platform's ADR-0027,
-decisions 2 and 6; the app API 1.17, Dropping in; the cloud link 3.15, Drop In). A device
+decisions 2 and 6; the app API 1.17, Dropping in; the cloud link 3.15, Drop In), and a
+request to open set-up, which the cloud relays as one too (ai-platform's ADR-0029; the app API
+1.19, Opening set-up; the cloud link 3.16, Opening set-up). A device
 removed, or gone with its home, is hinted at, so that its control channel ends
 (docs/decisions/0011-control-channels.md); one that leaves its home is removed as here by its
 own control channel (links.py), which also carries the requests to the device
@@ -69,6 +71,7 @@ from ai_cloud.devices.domain.model import (
 )
 from ai_cloud.devices.domain.requests import (
     DROP_IN_CONFIGURE,
+    SETUP_OPEN,
     ConversationStart,
     DeviceRequest,
     Reply,
@@ -310,10 +313,7 @@ class DevicesService:
         device = await self._device_in(home_id, device_id)
         if not link.takes_requests(device):
             raise DeviceUnsupported("the device takes no update request")
-        connection = await self._presence.connection(device_id)
-        if connection is None:
-            raise DeviceNotConnected("the device's control channel is not open")
-        reply = await self._requests.ask(device_id, connection, request)
+        reply = await self._relay(device_id, request)
         log.info(
             "a device was asked to update",
             extra={
@@ -357,12 +357,7 @@ class DevicesService:
             raise DropInUnavailable("the service does not allow Drop In")
         if not link.takes_drop_ins(device):
             raise DropInUnavailable("the device takes no Drop In")
-        connection = await self._presence.connection(device_id)
-        if connection is None:
-            raise DeviceNotConnected("the device's control channel is not open")
-        reply = await self._requests.ask(
-            device_id, connection, DeviceRequest(DROP_IN_CONFIGURE, on=on)
-        )
+        reply = await self._relay(device_id, DeviceRequest(DROP_IN_CONFIGURE, on=on))
         log.info(
             "a device's Drop In was set",
             extra={"home": str(home_id), "device": str(device_id), "on": on, "reply": str(reply)},
@@ -377,6 +372,35 @@ class DevicesService:
             case _:
                 # Reply.FAILED: an error that this request does not name (the app API 1.17,
                 # Dropping in), or an answer that could not be kept.
+                raise DeviceFailed("the device's answer could not be taken")
+        return (await self._shown([await self._device_in(home_id, device_id)]))[0]
+
+    async def open_setup(self, account_id: UUID, home_id: UUID, device_id: UUID) -> Shown:
+        """Ask one of the home's devices to open set-up, for the owner and the members, as an
+        update request is relayed; the device, as its answer leaves it (the app API 1.19,
+        Opening set-up). The cloud answers itself for a device that does not open set-up on
+        request, and for one whose control channel is not open, in that order. A device whose
+        set-up is open already answers the same, so a request repeated finds what the first
+        did."""
+        await self._check_in_home(account_id, home_id)
+        device = await self._device_in(home_id, device_id)
+        if not link.opens_setup(device):
+            raise DeviceUnsupported("the device does not open set-up on request")
+        reply = await self._relay(device_id, DeviceRequest(SETUP_OPEN))
+        log.info(
+            "a device was asked to open set-up",
+            extra={"home": str(home_id), "device": str(device_id), "reply": str(reply)},
+        )
+        match reply:
+            case Reply.CHANGED:
+                pass
+            case Reply.UNSUPPORTED:
+                raise DeviceUnsupported("the device does not open set-up on request")
+            case Reply.NOT_CONNECTED:
+                raise DeviceNotConnected("the device's control channel is not open")
+            case _:
+                # Reply.FAILED: an error that this request does not name (the cloud link 3.16,
+                # Opening set-up), or an answer that could not be kept.
                 raise DeviceFailed("the device's answer could not be taken")
         return (await self._shown([await self._device_in(home_id, device_id)]))[0]
 
@@ -409,6 +433,15 @@ class DevicesService:
         return await self._requests.ask(device_id, connection, request, by=by)
 
     # Helpers.
+
+    async def _relay(self, device_id: UUID, request: DeviceRequest) -> Reply:
+        """The device's reply to ``request``, relayed to the connection that the presence
+        names, on whichever replica; ``DeviceNotConnected`` when none does, and
+        ``DeviceTimedOut`` when no reply comes within ``device_answer_timeout``."""
+        connection = await self._presence.connection(device_id)
+        if connection is None:
+            raise DeviceNotConnected("the device's control channel is not open")
+        return await self._requests.ask(device_id, connection, request)
 
     async def _device_in(self, home_id: UUID, device_id: UUID) -> Device:
         async with self._store.transaction() as store:
