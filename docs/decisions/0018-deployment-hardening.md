@@ -2,6 +2,7 @@
 
 - **Status:** Accepted, 2026-12-23: technical decisions delegated to the assistant by the coordinator's brief on findings 5 to 8 of the review of ai-cloud#66 and #67, which the coordinator checks in the pull request's review; with the review of #68's findings, the same day.
 - **Date:** 2026-12-23
+- **Amended by:** [ADR-0023](0023-one-uv.md), decision 6: uv's release, which the Dockerfile's uv stage pins, is CI's and a checkout's too. CI reads it from that stage's `FROM` line, and a test holds the uv that runs the tests to it.
 
 ## Context
 

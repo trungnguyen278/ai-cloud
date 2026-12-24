@@ -28,7 +28,8 @@ updates:
       images:
         patterns: ["*"]
 
-  # Python and uv, which the cloud's image is built from (Dockerfile).
+  # Python and uv, which the cloud's image is built from (Dockerfile). uv's release there is
+  # CI's and a checkout's too: CI reads it there, and a test holds a checkout's to it.
   - package-ecosystem: docker
     directory: /
     schedule:
