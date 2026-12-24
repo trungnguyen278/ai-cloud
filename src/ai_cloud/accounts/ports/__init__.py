@@ -225,8 +225,8 @@ class Transaction(Protocol):
         was."""
         ...
 
-    async def revoke_invitations_by(self, member_id: UUID) -> None:
-        """Delete the unused invitations that person made."""
+    async def revoke_open_invitations(self, home_id: UUID) -> None:
+        """Delete the home's unused invitations."""
         ...
 
     async def forget_expired_invitations(self, home_id: UUID, now: datetime) -> None: ...

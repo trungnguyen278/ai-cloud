@@ -90,10 +90,6 @@ class NotTransferable(AccountsError):
     """A home is handed over only to another person in it with an account."""
 
 
-class RoleNotChangeable(AccountsError):
-    """A role is changed only on a person with an account who is not the owner."""
-
-
 class InvitationInvalid(AccountsError):
     """An invitation's code is unknown, expired, revoked, or used by someone else."""
 

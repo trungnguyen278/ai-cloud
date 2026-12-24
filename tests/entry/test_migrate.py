@@ -7,7 +7,7 @@ import shutil
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +16,7 @@ from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from sqlalchemy import Column, Connection, Text, inspect, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.schema import CreateIndex
 
 from ai_cloud.accounts.db.tables import MIGRATIONS as ACCOUNTS
@@ -112,7 +113,7 @@ NEWEST = {
             "refresh_tokens",
             "sessions",
         ],
-        "accounts_0007",
+        "accounts_0008",
     ),
     DEVICES.schema: (
         ["alembic_version", "challenges", "devices", "idempotency_keys", "keys"],
@@ -634,6 +635,152 @@ def test_the_names_kept_before_their_trim_are_trimmed(
     }
 
 
+def _downgraded(url: str, settings: DatabaseSettings, module: Migrations, revision: str) -> None:
+    """``module`` migrated down to ``revision``."""
+
+    async def run() -> None:
+        engine = create_engine(url, settings, "ai-cloud tests")
+        try:
+            async with engine.begin() as connection:
+                await connection.run_sync(
+                    lambda sync: command.downgrade(alembic_config(module, sync, MODULES), revision)
+                )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_the_admins_become_members(
+    fresh: str, settings: DatabaseSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """accounts_0008 makes each admin a member, a change to their ETag, and the invitations
+    that they made and nobody used go, as demoting an admin did (ai-platform ADR-0028); then a
+    role is the owner's or a member's. Two rows a batch, so that the admins take several.
+    """
+    monkeypatch.setattr(database, "MIGRATION_BATCH", 2)
+    roles = {
+        "linh": ("first", "owner"),
+        "an": ("first", "admin"),
+        "minh": ("first", "member"),
+        "bao": ("first", "admin"),
+        "chi": ("second", "owner"),
+        "dung": ("second", "admin"),
+        "giang": ("second", "member"),
+    }
+    homes = {name: uuid.uuid4() for name in ("first", "second")}
+    accounts = {name: uuid.uuid4() for name in roles}
+    people = {name: uuid.uuid4() for name in [*roles, "be"]}
+    # Each invitation's maker, and the person it brought in.
+    made = {
+        "linh's": ("linh", None),
+        "an's": ("an", None),
+        "an's used": ("an", "minh"),
+        "bao's": ("bao", None),
+        "chi's": ("chi", None),
+        "dung's": ("dung", None),
+        "dung's used": ("dung", "giang"),
+    }
+    invitations = {name: uuid.uuid4() for name in made}
+    moment = datetime.now(UTC)
+
+    def rows(connection: Connection) -> None:
+        for name, account in accounts.items():
+            _insert(
+                connection,
+                "accounts.accounts",
+                id=account,
+                display_name=name,
+                languages=["vi"],
+                version=1,
+                create_time=moment,
+            )
+        for name, home in homes.items():
+            _insert(
+                connection,
+                "accounts.homes",
+                id=home,
+                name=name,
+                time_zone="Asia/Ho_Chi_Minh",
+                languages=["vi"],
+                version=1,
+                create_time=moment,
+            )
+        for name, (home, role) in roles.items():
+            _insert(
+                connection,
+                "accounts.members",
+                id=people[name],
+                home_id=homes[home],
+                account_id=accounts[name],
+                display_name=name,
+                role=role,
+                version=1,
+                create_time=moment,
+            )
+        # A profile, whose role is none.
+        _insert(
+            connection,
+            "accounts.members",
+            id=people["be"],
+            home_id=homes["first"],
+            account_id=None,
+            display_name="be",
+            role=None,
+            version=1,
+            create_time=moment,
+        )
+        for name, (by, used_by) in made.items():
+            _insert(
+                connection,
+                "accounts.invitations",
+                id=invitations[name],
+                code_hash=name.encode(),
+                home_id=homes[roles[by][0]],
+                invited_by=people[by],
+                create_time=moment,
+                expire_time=moment + timedelta(days=1),
+                used_by=used_by and people[used_by],
+            )
+
+    _kept_at(fresh, settings, [(ACCOUNTS, "accounts_0007", rows)])
+    asyncio.run(migrate(fresh, settings))
+    assert _rows(fresh, settings, "SELECT id, role, version FROM accounts.members") == {
+        people["linh"]: ("owner", 1),
+        people["an"]: ("member", 2),
+        people["minh"]: ("member", 1),
+        people["bao"]: ("member", 2),
+        people["chi"]: ("owner", 1),
+        people["dung"]: ("member", 2),
+        people["giang"]: ("member", 1),
+        people["be"]: (None, 1),
+    }
+    kept = _rows(fresh, settings, "SELECT id, invited_by FROM accounts.invitations")
+    assert kept == {
+        invitations[name]: (people[made[name][0]],)
+        for name in ("linh's", "an's used", "chi's", "dung's used")
+    }
+
+    def promote(connection: Connection) -> None:
+        connection.execute(
+            text("UPDATE accounts.members SET role = 'admin' WHERE id = :id"),
+            {"id": people["minh"]},
+        )
+
+    # The CHECK refuses an admin, by the name that the tables declare.
+    with pytest.raises(IntegrityError) as refused:
+        _on(fresh, settings, promote)
+    original = refused.value.orig
+    assert original is not None
+    assert getattr(original.__cause__, "constraint_name", None) == "ck_members_role_known"
+    # Its downgrade drops it by that name, and keeps the members.
+    _downgraded(fresh, settings, ACCOUNTS, "accounts_0007")
+    _on(fresh, settings, promote)
+    assert _rows(fresh, settings, "SELECT id, role FROM accounts.members WHERE role = 'admin'") == {
+        people["minh"]: ("admin",)
+    }
+
+
 def test_the_choices_that_the_kept_reports_hold_are_their_owners(
     fresh: str, settings: DatabaseSettings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -688,9 +835,9 @@ def test_a_revision_is_written_from_what_the_tables_lack(
     module = replace(ACCOUNTS, metadata=tables, directory=directory)
     written = asyncio.run(revise(fresh, settings, module, "Add pronouns", modules=[module]))
     assert written.parent == directory
-    assert written.name.startswith("accounts_0008_")
+    assert written.name.startswith("accounts_0009_")
     source = written.read_text(encoding="utf-8")
     assert source.startswith("# SPDX-License-Identifier: MIT\n")
-    assert "revision = 'accounts_0008'" in source
-    assert "down_revision = 'accounts_0007'" in source
+    assert "revision = 'accounts_0009'" in source
+    assert "down_revision = 'accounts_0008'" in source
     assert "op.add_column('accounts', sa.Column('pronouns'" in source

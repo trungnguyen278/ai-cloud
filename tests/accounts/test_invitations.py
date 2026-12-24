@@ -29,8 +29,8 @@ async def expire(cloud) -> None:
 async def test_making_an_invitation(make_cloud) -> None:
     cloud = await make_cloud(accounts={"join": {"address": "https://cloud.example"}})
     family = await cloud.family()
-    invitation = await cloud.invite(family.admin, family.home)
-    assert invitation["invited_by"] == "An"
+    invitation = await cloud.invite(family.owner, family.home)
+    assert invitation["invited_by"] == "Linh"
     lifetime = timedelta(seconds=cloud.settings.accounts.invitation_lifetime)
     assert instant(invitation["expire_time"]) - instant(invitation["create_time"]) == lifetime
     assert len(invitation["code"]) == 43
@@ -65,7 +65,7 @@ async def test_a_code_stays_out_of_the_logs(cloud, caplog: pytest.LogCaptureFixt
 async def test_seeing_the_open_ones_without_their_codes(cloud) -> None:
     family = await cloud.family()
     first = await cloud.invite(family.owner, family.home)
-    second = await cloud.invite(family.admin, family.home)
+    second = await cloud.invite(family.owner, family.home)
     used = await cloud.invite(family.owner, family.home)
     assert (await cloud.accept(family.outsider, used["code"])).status_code == 201
     listed, token = [], ""
@@ -73,7 +73,7 @@ async def test_seeing_the_open_ones_without_their_codes(cloud) -> None:
         response = await cloud.http.get(
             f"{family.path}/invitations",
             params={"page_size": 1, "page_token": token},
-            headers=bearer(family.admin),
+            headers=bearer(family.owner),
         )
         page = conforms(response, "invitation_list")
         assert response.headers["cache-control"] == "no-store"
@@ -81,7 +81,7 @@ async def test_seeing_the_open_ones_without_their_codes(cloud) -> None:
         token = page["next_page_token"]
     assert token == ""
     assert [each["id"] for each in listed] == [first["id"], second["id"]]
-    assert [each["invited_by"] for each in listed] == ["Linh", "An"]
+    assert [each["invited_by"] for each in listed] == ["Linh", "Linh"]
     assert all("code" not in each and "join_url" not in each for each in listed)
 
 
@@ -97,7 +97,7 @@ async def test_an_expired_invitation_is_not_open(cloud) -> None:
     problem(revoked, 404)
 
 
-async def test_invitations_are_for_the_owner_and_admins(cloud) -> None:
+async def test_invitations_are_for_the_owner(cloud) -> None:
     family = await cloud.family()
     invitation = await cloud.invite(family.owner, family.home)
     path = f"{family.path}/invitations"
@@ -114,11 +114,11 @@ async def test_revoking_one(cloud) -> None:
     family = await cloud.family()
     invitation = await cloud.invite(family.owner, family.home)
     path = f"{family.path}/invitations/{invitation['id']}"
-    # An admin may revoke the owner's.
-    assert (await cloud.http.delete(path, headers=bearer(family.admin))).status_code == 204
+    # The owner revokes it.
+    assert (await cloud.http.delete(path, headers=bearer(family.owner))).status_code == 204
     problem(await look_up(cloud, family.outsider, invitation["code"]), 404, "invitation_invalid")
     problem(await cloud.accept(family.outsider, invitation["code"]), 404, "invitation_invalid")
-    problem(await cloud.http.delete(path, headers=bearer(family.admin)), 404)
+    problem(await cloud.http.delete(path, headers=bearer(family.owner)), 404)
 
 
 async def test_a_used_invitation_cannot_be_revoked(cloud) -> None:
@@ -167,12 +167,12 @@ async def test_a_home_has_so_many_open_invitations(make_cloud) -> None:
 
 async def test_looking_before_agreeing(cloud) -> None:
     family = await cloud.family()
-    invitation = await cloud.invite(family.admin, family.home)
+    invitation = await cloud.invite(family.owner, family.home)
     response = await look_up(cloud, family.outsider, invitation["code"])
     assert response.headers["cache-control"] == "no-store"
     assert conforms(response, "invitation_preview") == {
         "home_name": family.home["name"],
-        "invited_by": "An",
+        "invited_by": "Linh",
         "expire_time": invitation["expire_time"],
     }
     # Looking uses nothing up.
@@ -182,11 +182,11 @@ async def test_looking_before_agreeing(cloud) -> None:
 async def test_the_name_shown_is_the_home_s_for_that_person(cloud) -> None:
     family = await cloud.family()
     await cloud.http.patch(
-        f"{family.path}/members/{family.ids['admin']}",
+        f"{family.path}/members/{family.ids['owner']}",
         json={"display_name": "Chị An"},
         headers=bearer(family.owner),
     )
-    invitation = await cloud.invite(family.admin, family.home)
+    invitation = await cloud.invite(family.owner, family.home)
     assert invitation["invited_by"] == "Chị An"
     preview = await look_up(cloud, family.outsider, invitation["code"])
     assert preview.json()["invited_by"] == "Chị An"

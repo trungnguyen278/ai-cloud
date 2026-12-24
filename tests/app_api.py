@@ -81,8 +81,9 @@ class Family:
 
     home: dict[str, Any]
     owner: dict[str, Any]
-    admin: dict[str, Any]
     member: dict[str, Any]
+    # Another member, An, since a home has no admins (the app API 1.18).
+    second: dict[str, Any]
     outsider: dict[str, Any]
     # The identifier in the home of each of those people, and of a profile.
     ids: dict[str, str]
@@ -228,24 +229,18 @@ class Cloud:
         return conforms(response, "home")
 
     async def family(self) -> Family:
-        """A home with its owner, Linh; an admin, An; a member, Minh; and a profile, Bà. Bảo,
+        """A home with its owner, Linh; two members, Minh and An; and a profile, Bà. Bảo,
         who has an account too, is not in it."""
         owner = await self.sign_in("linh@example.com", "Linh")
-        admin = await self.sign_in("an@example.com", "An")
+        second = await self.sign_in("an@example.com", "An")
         member = await self.sign_in("minh@example.com", "Minh")
         outsider = await self.sign_in("bao@example.com", "Bảo")
         home = await self.create_home(owner)
         ids = {"owner": home["member_id"]}
-        ids["admin"] = (await self.join(admin, home, owner))["member_id"]
+        ids["second"] = (await self.join(second, home, owner))["member_id"]
         ids["member"] = (await self.join(member, home, owner))["member_id"]
         ids["profile"] = (await self.add_profile(owner, home))["id"]
-        response = await self.http.patch(
-            f"/app/v1/homes/{home['id']}/members/{ids['admin']}",
-            json={"role": "admin"},
-            headers=bearer(owner),
-        )
-        assert response.status_code == 200, response.text
-        return Family(home, owner, admin, member, outsider, ids)
+        return Family(home, owner, member, second, outsider, ids)
 
     async def challenge(self, tokens: dict[str, Any], home: dict[str, Any]) -> dict[str, Any]:
         """A challenge to register a device into the home."""

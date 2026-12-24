@@ -2,6 +2,7 @@
 
 - **Status:** Accepted, 2026-12-23: technical decisions delegated to the assistant by the coordinator's brief on Drop In, part A, within ai-platform's [ADR-0027](https://github.com/trungnguyen278/ai-platform/blob/main/docs/decisions/0027-drop-in.md), which decides what each side does.
 - **Date:** 2026-12-23
+- **Amended by:** ai-platform's [ADR-0028](https://github.com/trungnguyen278/ai-platform/blob/main/docs/decisions/0028-a-home-without-admins.md), 2026-12-25: decision 7 no longer holds; with the app API 1.18, the owner and the members alike turn a device's Drop In on and off, and the devices module asks the accounts only whether a person is of the home (`People.in_home`).
 
 ## Context
 

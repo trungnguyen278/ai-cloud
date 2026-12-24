@@ -50,7 +50,6 @@ log = logging.getLogger(__name__)
 
 # The problems the app acts on (the app API, Errors), with their titles.
 _TYPED: TypedProblems = {
-    errors.RoleRequired: ("role_required", 403, "Role required"),
     errors.RegistrationInvalid: ("registration_invalid", 400, "Registration invalid"),
     errors.DeviceTaken: ("device_taken", 409, "Device taken"),
     errors.DeviceLimitReached: ("device_limit_reached", 409, "Device limit reached"),

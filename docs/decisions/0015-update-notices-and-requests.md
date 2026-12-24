@@ -4,6 +4,7 @@
 - **Date:** 2026-12-03
 - **Supersedes:** [ADR-0014](0014-updates.md), decisions 10 to 13
 - **Revised:** 2026-12-05, for ai-cloud#41, a technical change delegated to the assistant, accepted by the coordinator after its review: in decision 2, a replica logs again each time a channel's reading fails for another reason, not only as it starts to fail.
+- **Amended by:** ai-platform's [ADR-0028](https://github.com/trungnguyen278/ai-platform/blob/main/docs/decisions/0028-a-home-without-admins.md), 2026-12-25: with the app API 1.18, the owner and the members alike make the requests, so that in decision 6 `DevicesService.ask_update` checks that the person is of the home, where it checked their role.
 
 ## Context
 

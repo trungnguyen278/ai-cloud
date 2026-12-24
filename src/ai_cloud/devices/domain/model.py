@@ -4,10 +4,10 @@ API 1.5).
 
 A device belongs to a home, not to the person who added it. What binds it there is the
 cloud's record of its identifier, which it made itself, and of its key, which its
-registration carried. The owner or an admin of the home asks for a challenge, which the
+registration carried. The owner or a member of the home asks for a challenge, which the
 device signs with that key at set-up, and the app relays: the challenge carries the home,
 which the device never learns, and works once. The app relays the device's own name with it,
-which the device keeps in the home until the owner or an admin renames it.
+which the device keeps in the home until the owner or a member renames it.
 """
 
 import hashlib
@@ -31,21 +31,6 @@ ACTIONS = ("install", "cancel", "configure")
 _IDENTIFIER = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 )
-
-
-class Access(Enum):
-    """What a person in a home may do with its devices (the app API's What each role may
-    do): everyone sees them; the owner and admins add, rename and remove them, and turn their
-    Drop In off; the owner alone turns it on (since 1.17)."""
-
-    SEE = "see"
-    MANAGE = "manage"
-    OWN = "own"
-
-    @property
-    def manages(self) -> bool:
-        """Whether it adds, renames and removes the devices: the owner's or an admin's."""
-        return self is not Access.SEE
 
 
 @dataclass(frozen=True)

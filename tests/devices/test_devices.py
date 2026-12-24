@@ -60,16 +60,16 @@ async def first_answers(cloud: Cloud) -> int:
 # The challenge.
 
 
-async def test_a_challenge_for_the_owner_and_an_admin(cloud) -> None:
+async def test_a_challenge_for_the_owner_and_the_members(cloud) -> None:
     family = await cloud.family()
-    for person in (family.owner, family.admin):
+    for person in (family.owner, family.second, family.member):
         issued = await cloud.challenge(person, family.home)
         assert issued["server"] == cloud.settings.devices.server
         assert issued["expires_in"] == cloud.settings.devices.challenge_lifetime
-    member = await cloud.http.post(
-        f"{family.path}/device-challenges", headers=bearer(family.member)
+    outsider = await cloud.http.post(
+        f"{family.path}/device-challenges", headers=bearer(family.outsider)
     )
-    problem(member, 403, "role_required")
+    problem(outsider, 404)
 
 
 async def test_a_challenge_is_new_each_time_and_kept_as_its_hash(cloud) -> None:
@@ -107,7 +107,7 @@ async def test_challenges_are_limited_for_each_account(make_cloud) -> None:
     problem(over, 429)
     assert 0 < int(over.headers["retry-after"]) <= 60
     # Each account counts on its own.
-    await cloud.challenge(family.admin, family.home)
+    await cloud.challenge(family.second, family.home)
 
 
 # The registration.
@@ -135,7 +135,7 @@ async def test_registering_a_device(cloud) -> None:
     # The challenge works once: it is gone.
     assert await cloud.sql("SELECT * FROM devices.challenges") == []
     # Everyone in the home sees it; the device belongs to the home.
-    for person in (family.owner, family.admin, family.member):
+    for person in (family.owner, family.second, family.member):
         assert await cloud.devices(person, family.home) == [body]
         read = await cloud.http.get(f"{family.path}/devices/{device.id}", headers=bearer(person))
         assert conforms(read, "device") == body
@@ -249,7 +249,7 @@ async def test_a_registration_without_a_usable_challenge_keeps_nothing(cloud) ->
         # Another home's.
         (family.owner, other, registration),
         # Another account's, in the same home.
-        (family.admin, family.home, registration),
+        (family.second, family.home, registration),
     ):
         problem(await cloud.register(tokens, home, signed), 400, "registration_invalid")
     assert await first_answers(cloud) == 0
@@ -267,12 +267,10 @@ async def test_a_challenge_expires(cloud) -> None:
     problem(expired, 400, "registration_invalid")
 
 
-async def test_a_member_does_not_add_devices(cloud) -> None:
+async def test_only_a_person_of_the_home_adds_devices(cloud) -> None:
     family = await cloud.family()
     issued = await cloud.challenge(family.owner, family.home)
     registration = Device().registration(issued["challenge"], issued["server"])
-    refused = await cloud.register(family.member, family.home, registration)
-    problem(refused, 403, "role_required")
     for tokens in (family.outsider, family.member):
         other = await cloud.http.post(
             f"/app/v1/homes/{uuid.uuid7()}/devices",
@@ -284,6 +282,10 @@ async def test_a_member_does_not_add_devices(cloud) -> None:
     problem(outsider, 404)
     # The challenge is still the owner's to use.
     assert (await cloud.register(family.owner, family.home, registration)).status_code == 201
+    # A member adds a device with a challenge of their own (the app API 1.18).
+    issued = await cloud.challenge(family.member, family.home)
+    theirs = Device().registration(issued["challenge"], issued["server"])
+    assert (await cloud.register(family.member, family.home, theirs)).status_code == 201
 
 
 async def test_the_audience_is_the_server_the_challenge_gave(make_cloud) -> None:
@@ -357,9 +359,9 @@ async def test_a_key_is_for_one_request(cloud) -> None:
     problem(await cloud.register(family.owner, family.home, another, key), 422)
     problem(await cloud.register(family.owner, other, registration, key), 422)
     # Each account's keys are its own.
-    issued = await cloud.challenge(family.admin, family.home)
+    issued = await cloud.challenge(family.second, family.home)
     mine = Device().registration(issued["challenge"], issued["server"])
-    assert (await cloud.register(family.admin, family.home, mine, key)).status_code == 201
+    assert (await cloud.register(family.second, family.home, mine, key)).status_code == 201
 
 
 async def test_a_retry_while_the_first_request_runs_tries_again(cloud) -> None:
@@ -376,9 +378,9 @@ async def test_a_retry_while_the_first_request_runs_tries_again(cloud) -> None:
             running = await cloud.register(family.owner, family.home, registration, f'"{key}"')
             problem(running, 409)
             # Another account's key of the same value is another key.
-            issued = await cloud.challenge(family.admin, family.home)
+            issued = await cloud.challenge(family.second, family.home)
             theirs = Device().registration(issued["challenge"], issued["server"])
-            response = await cloud.register(family.admin, family.home, theirs, f'"{key}"')
+            response = await cloud.register(family.second, family.home, theirs, f'"{key}"')
             assert response.status_code == 201, response.text
     finally:
         await engine.dispose()
@@ -446,11 +448,11 @@ async def test_the_same_device_registers_again_in_its_home(cloud) -> None:
     family = await cloud.family()
     device = Device()
     added = await cloud.add_device(family.owner, family.home, device)
-    # It lost its state: an admin sets it up again, with its identifier in capitals.
-    issued = await cloud.challenge(family.admin, family.home)
+    # It lost its state: a member sets it up again, with its identifier in capitals.
+    issued = await cloud.challenge(family.second, family.home)
     claims = {"iss": str(device.id).upper(), "sub": str(device.id).upper()}
     again = await cloud.register(
-        family.admin,
+        family.second,
         family.home,
         device.registration(issued["challenge"], issued["server"], claims=claims),
     )
@@ -677,8 +679,8 @@ async def test_renaming_a_device(cloud) -> None:
     assert body == {**added, "name": "Bi", "etag": 'W/"2"'}
     # Everyone in the home sees it.
     assert await cloud.devices(family.member, family.home) == [body]
-    # An admin renames it too; without If-Match, whatever it is now.
-    again = await cloud.http.patch(path, json={"name": "Bi"}, headers=bearer(family.admin))
+    # A member renames it too; without If-Match, whatever it is now.
+    again = await cloud.http.patch(path, json={"name": "Bi"}, headers=bearer(family.second))
     assert conforms(again, "device") == {**body, "etag": 'W/"3"'}
 
 
@@ -687,7 +689,7 @@ async def test_a_rename_with_an_old_etag_changes_nothing(cloud) -> None:
     device = Device()
     added = await cloud.add_device(family.owner, family.home, device)
     path = f"{family.path}/devices/{device.id}"
-    await cloud.http.patch(path, json=NAMED, headers=bearer(family.admin))
+    await cloud.http.patch(path, json=NAMED, headers=bearer(family.second))
     stale = await cloud.http.patch(
         path, json={"name": "Su"}, headers={**bearer(family.owner), "If-Match": added["etag"]}
     )
@@ -730,15 +732,16 @@ async def test_a_device_registering_again_while_it_is_renamed_keeps_the_new_name
     assert conforms(response, "device") == {**added, "name": "Bi", "etag": 'W/"2"'}
 
 
-async def test_only_the_owner_and_admins_rename_devices(cloud) -> None:
+async def test_the_owner_and_the_members_rename_devices(cloud) -> None:
     family = await cloud.family()
     device = Device()
     added = await cloud.add_device(family.owner, family.home, device)
     path = f"{family.path}/devices/{device.id}"
-    member = await cloud.http.patch(path, json=NAMED, headers=bearer(family.member))
-    problem(member, 403, "role_required")
     problem(await cloud.http.patch(path, json=NAMED, headers=bearer(family.outsider)), 404)
     assert await cloud.devices(family.owner, family.home) == [added]
+    member = await cloud.http.patch(path, json=NAMED, headers=bearer(family.member))
+    assert member.status_code == 200, member.text
+    assert member.json()["name"] == NAMED["name"]
 
 
 async def test_renaming_what_the_home_does_not_hold_finds_nothing(cloud) -> None:
@@ -824,7 +827,7 @@ async def test_removing_a_device_revokes_it(cloud) -> None:
     await cloud.add_device(family.owner, family.home, kept)
     assert await first_answers(cloud) == 2
     removed = await cloud.http.delete(
-        f"{family.path}/devices/{device.id}", headers=bearer(family.admin)
+        f"{family.path}/devices/{device.id}", headers=bearer(family.second)
     )
     assert removed.status_code == 204
     gone = await cloud.http.get(f"{family.path}/devices/{device.id}", headers=bearer(family.owner))
@@ -839,14 +842,15 @@ async def test_removing_a_device_revokes_it(cloud) -> None:
     assert count == 2
 
 
-async def test_only_the_owner_and_admins_remove_devices(cloud) -> None:
+async def test_the_owner_and_the_members_remove_devices(cloud) -> None:
     family = await cloud.family()
     device = Device()
     await cloud.add_device(family.owner, family.home, device)
     path = f"{family.path}/devices/{device.id}"
-    problem(await cloud.http.delete(path, headers=bearer(family.member)), 403, "role_required")
     problem(await cloud.http.delete(path, headers=bearer(family.outsider)), 404)
     assert len(await cloud.devices(family.owner, family.home)) == 1
+    assert (await cloud.http.delete(path, headers=bearer(family.member))).status_code == 204
+    assert await cloud.devices(family.owner, family.home) == []
 
 
 async def test_removing_what_the_home_does_not_hold_finds_nothing(cloud) -> None:
@@ -866,9 +870,9 @@ async def test_removing_what_the_home_does_not_hold_finds_nothing(cloud) -> None
 
 async def test_a_device_stays_when_the_person_who_added_it_leaves(cloud) -> None:
     family = await cloud.family()
-    device = await cloud.add_device(family.admin, family.home, Device())
+    device = await cloud.add_device(family.second, family.home, Device())
     left = await cloud.http.delete(
-        f"{family.path}/members/{family.ids['admin']}", headers=bearer(family.admin)
+        f"{family.path}/members/{family.ids['second']}", headers=bearer(family.second)
     )
     assert left.status_code == 204
     assert await cloud.devices(family.owner, family.home) == [device]

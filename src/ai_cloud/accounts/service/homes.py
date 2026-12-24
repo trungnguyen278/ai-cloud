@@ -29,7 +29,6 @@ from ai_cloud.accounts.domain.errors import (
     OwnerCannotLeave,
     OwnsHomeWithMembers,
     RateLimited,
-    RoleNotChangeable,
     RoleRequired,
     Unauthenticated,
     UnknownTimeZone,
@@ -49,8 +48,6 @@ from ai_cloud.accounts.domain.model import (
     Principal,
     Role,
     invitation_usable,
-    may_change,
-    may_manage,
     new_invitation_code,
     token_hash,
 )
@@ -152,7 +149,7 @@ class HomesService:
         if member is None:
             return None
         assert member.role is not None  # a person with an account has a role
-        return Membership(member.id, member.role, may_manage(member), member.display_name)
+        return Membership(member.id, member.role, member.display_name)
 
     async def update_home(
         self, principal: Principal, home_id: UUID, changes: HomeChanges, condition: Condition
@@ -162,7 +159,7 @@ class HomesService:
             self._check_time_zone(changes.time_zone)
         async with self._store.transaction() as store:
             view = await _in_home(store, home_id, principal, lock=True)
-            _check_may_manage(view.member)
+            _check_owner(view.member)
             check_condition(condition, view.home.etag, "the home")
             home = view.home
             updated = replace(
@@ -179,7 +176,8 @@ class HomesService:
         self, principal: Principal, home_id: UUID, to_member_id: UUID, id_token: str
     ) -> HomeView:
         """Hand the home over, at once, once its owner has just signed in again: the person
-        named owns it, and the old owner is an admin."""
+        named owns it, and the old owner is a member. It revokes the home's open
+        invitations, which only the old owner made (the app API 1.18, Handing a home over)."""
         sign_in = await self._sign_ins.recent(id_token)
         async with self._store.transaction() as store:
             check_signs_in_to(await account_of(store, principal, lock=False), sign_in)
@@ -190,13 +188,14 @@ class HomesService:
                 raise NotFound("no such person in the home")
             if target.id == view.member.id or target.account_id is None:
                 raise NotTransferable("the home goes to another person in it with an account")
-            old_owner = replace(view.member, role=Role.ADMIN, version=view.member.version + 1)
+            old_owner = replace(view.member, role=Role.MEMBER, version=view.member.version + 1)
             new_owner = replace(target, role=Role.OWNER, version=target.version + 1)
             updated = replace(view.home, version=view.home.version + 1)
             # In this order: a home never has two owners, not even within a transaction.
             await store.save_member(old_owner)
             await store.save_member(new_owner)
             await store.save_home(updated)
+            await store.revoke_open_invitations(home_id)
         log.info(
             "home handed over",
             extra={"home": str(home_id), "from_member": str(old_owner.id), "to": str(new_owner.id)},
@@ -245,7 +244,7 @@ class HomesService:
             view = await _in_home(store, home_id, principal, lock=True)
             if first is not None:
                 return first
-            _check_may_manage(view.member)
+            _check_owner(view.member)
             await self._check_members_of(store, home_id)
             profile = Member(
                 id=uuid.uuid7(),
@@ -270,32 +269,29 @@ class HomesService:
         changes: MemberChanges,
         condition: Condition,
     ) -> Member:
-        """Change a person, if they meet ``condition``. Demoting an admin revokes the
-        invitations they made."""
+        """Rename a person, if they meet ``condition``: the owner anyone, and anyone
+        themself. No change makes a role: only handing the home over does (the app API 1.18)."""
         async with self._store.transaction() as store:
             view = await _in_home(store, home_id, principal, lock=True)
             target = await store.member(home_id, member_id)
             if target is None:
                 raise NotFound("no such person in the home")
             renames_another = changes.display_name is not None and target.id != view.member.id
-            if renames_another and not may_change(view.member, target):
-                raise RoleRequired("this role may not rename that person")
-            if changes.role is not None:
+            if renames_another:
                 _check_owner(view.member)
-                if target.account_id is None or target.role is Role.OWNER:
-                    raise RoleNotChangeable("a profile has no role, and only handing over owns")
             check_condition(condition, target.etag, "the person")
+            if changes.display_name is None:
+                # Only fields that it does not know, as an app of 1.17's role: the person as
+                # they were (the app API 1.18, The people in a home).
+                return target
             updated = replace(
                 target,
                 display_name=(
                     target.display_name if changes.display_name is None else changes.display_name
                 ),
-                role=target.role if changes.role is None else changes.role,
                 version=target.version + 1,
             )
             await store.save_member(updated)
-            if target.role is Role.ADMIN and updated.role is Role.MEMBER:
-                await store.revoke_invitations_by(target.id)
         return updated
 
     async def remove_member(self, principal: Principal, home_id: UUID, member_id: UUID) -> None:
@@ -309,8 +305,8 @@ class HomesService:
             if target.id == view.member.id:
                 if target.role is Role.OWNER:
                     raise OwnerCannotLeave("hand the home over, or delete it")
-            elif not may_change(view.member, target):
-                raise RoleRequired("this role may not remove that person")
+            else:
+                _check_owner(view.member)
             await store.delete_member(target.id)
             await store.emit(MemberRemoved(home_id, target.id, target.account_id))
         log.info("person removed", extra={"home": str(home_id), "member": str(target.id)})
@@ -322,7 +318,7 @@ class HomesService:
         moment = now()
         async with self._store.transaction() as store:
             view = await _in_home(store, home_id, principal, lock=True)
-            _check_may_manage(view.member)
+            _check_owner(view.member)
             await store.forget_expired_invitations(home_id, moment)
             open_now = await store.count_open_invitations(home_id, moment)
             if open_now >= self._settings.invitations_per_home:
@@ -351,7 +347,7 @@ class HomesService:
         moment = now()
         async with self._store.transaction() as store:
             view = await _in_home(store, home_id, principal, lock=False)
-            _check_may_manage(view.member)
+            _check_owner(view.member)
             found = await store.open_invitations(home_id, moment, after=after, limit=page_size + 1)
         return page_of(found, page_size, lambda invitation: invitation.id)
 
@@ -360,7 +356,7 @@ class HomesService:
     ) -> None:
         async with self._store.transaction() as store:
             view = await _in_home(store, home_id, principal, lock=True)
-            _check_may_manage(view.member)
+            _check_owner(view.member)
             if not await store.revoke_invitation(home_id, invitation_id, now()):
                 raise NotFound("no such open invitation in the home")
         log.info(
@@ -486,11 +482,6 @@ async def _in_home(
     if home is None or member is None:
         raise NotFound("no such home among the account's")
     return HomeView(home, member)
-
-
-def _check_may_manage(member: Member) -> None:
-    if not may_manage(member):
-        raise RoleRequired("the owner or an admin may do this")
 
 
 def _check_owner(member: Member) -> None:

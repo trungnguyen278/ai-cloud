@@ -147,7 +147,7 @@ class DropInsService:
             raise
 
     async def end(self, principal: Principal, home_id: UUID, drop_in_id: UUID) -> DropIn:
-        """End a Drop In, for the person who dropped in, the owner and the admins: the Drop In
+        """End a Drop In, for the person who dropped in and the owner: the Drop In
         as it ended. One that has ended answers as it is. While the service allows none, the
         cloud answers drop_in_unavailable, after the roles' problems, as it does a start (the
         app API 1.17, Dropping in: "every request below but the records'")."""
@@ -167,13 +167,13 @@ class DropInsService:
         self, principal: Principal, home_id: UUID, page_size: int, before: UUID | None
     ) -> Page[DropIn]:
         """A page of the home's records, and Drop Ins under way, newest first, from the one
-        after ``before``: all of them for the owner and the admins, and their own for a
+        after ``before``: all of them for the owner, and their own for a
         member."""
         person = await self._person(principal, home_id)
         async with self._store.transaction() as store:
             found = await store.records(
                 home_id,
-                member_id=None if person.manages else person.member_id,
+                member_id=None if person.owns else person.member_id,
                 before=before,
                 limit=page_size + 1,
             )
@@ -374,7 +374,7 @@ def _seen(drop_in: DropIn | None, home_id: UUID, person: Person) -> DropIn:
         drop_in is None
         or drop_in.home_id != home_id
         or drop_in.state not in (State.LIVE, State.ENDED)
-        or not (person.manages or drop_in.member_id == person.member_id)
+        or not (person.owns or drop_in.member_id == person.member_id)
     ):
         raise NotFound("no such Drop In among the person's")
     return drop_in

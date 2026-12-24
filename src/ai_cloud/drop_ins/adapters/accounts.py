@@ -25,11 +25,8 @@ class AccountsPeople:
         membership = await self._accounts.membership(account_id, home_id)
         if membership is None:
             return None
-        # The owner and the admins end and read every Drop In of the home (the app API 1.17,
-        # Dropping in): those who manage it. The owner alone deletes a record.
+        # The owner alone reads and ends every Drop In of the home, and deletes their records
+        # (the app API 1.18, Dropping in).
         return Person(
-            membership.member_id,
-            membership.display_name,
-            manages=membership.manages,
-            owns=membership.role is Role.OWNER,
+            membership.member_id, membership.display_name, owns=membership.role is Role.OWNER
         )

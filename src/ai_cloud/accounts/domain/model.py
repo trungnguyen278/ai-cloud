@@ -41,10 +41,10 @@ UNNAMED_PERSON = "accounts.unnamed.person"
 
 
 class Role(StrEnum):
-    """What a person with an account may do in a home (ai-platform ADR-0009, decision 2)."""
+    """What a person with an account may do in a home: one owner, and members (ai-platform
+    ADR-0028, which leaves ADR-0009's admins behind)."""
 
     OWNER = "owner"
-    ADMIN = "admin"
     MEMBER = "member"
 
 
@@ -188,7 +188,6 @@ class MemberChanges:
     """What is changed about a person in a home; ``None`` leaves a field as it is."""
 
     display_name: str | None
-    role: Role | None
 
 
 @dataclass(frozen=True)
@@ -206,8 +205,6 @@ class Membership:
 
     member_id: UUID
     role: Role
-    # Whether they may change the home and what is in it (may_manage).
-    manages: bool
     # The home's name for them, which a Drop In keeps as it was then.
     display_name: str
 
@@ -303,24 +300,6 @@ def account_name(name: str | None, email: str | None) -> str | None:
     if kept is None and email:
         kept = cleaned(email.partition("@")[0])
     return kept
-
-
-def may_manage(member: Member) -> bool:
-    """Whether ``member`` may change the home and what is in it: invite people, add
-    profiles, and add and remove devices (the app API's What each role may do)."""
-    return member.role in (Role.OWNER, Role.ADMIN)
-
-
-def may_change(actor: Member, target: Member) -> bool:
-    """Whether ``actor`` may rename or remove ``target``, who is someone else: the owner
-    anyone, and an admin members and profiles."""
-    match actor.role:
-        case Role.OWNER:
-            return True
-        case Role.ADMIN:
-            return target.role in (Role.MEMBER, None)
-        case _:
-            return False
 
 
 def invitation_usable(invitation: Invitation, asker: Member | None, now: datetime) -> bool:

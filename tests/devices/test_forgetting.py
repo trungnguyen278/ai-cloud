@@ -31,7 +31,6 @@ from ai_cloud.devices.adapters.postgres import PostgresStore
 from ai_cloud.devices.api import consumers
 from ai_cloud.devices.domain.errors import NotFound, RegistrationInvalid
 from ai_cloud.devices.domain.model import (
-    Access,
     Answer,
     Challenge,
     DeviceKey,
@@ -150,18 +149,18 @@ async def test_deleting_a_home_revokes_its_devices(cloud, engine, caplog) -> Non
 
 async def test_deleting_an_account_forgets_what_it_asked_for(cloud, engine) -> None:
     family = await cloud.family()
-    await cloud.add_device(family.admin, family.home, Device())
-    await cloud.challenge(family.admin, family.home)
+    await cloud.add_device(family.second, family.home, Device())
+    await cloud.challenge(family.second, family.home)
     await cloud.add_device(family.owner, family.home, Device())
-    admin = await cloud.account(family.admin)
+    second = await cloud.account(family.second)
     response = await cloud.http.post(
         "/app/v1/account:delete",
         json={"id_token": await cloud.id_token("an@example.com", "An")},
-        headers=bearer(family.admin),
+        headers=bearer(family.second),
     )
     assert response.status_code == 204, response.text
     await deliver(cloud, engine)
-    assert await kept_for(cloud, "account_id", admin["id"]) == {
+    assert await kept_for(cloud, "account_id", second["id"]) == {
         "challenges": 0,
         "idempotency_keys": 0,
     }
@@ -189,26 +188,26 @@ async def test_a_person_who_leaves_a_home_takes_what_they_asked_for_there(
     cloud, engine, how: str
 ) -> None:
     family = await cloud.family()
-    admin = (await cloud.account(family.admin))["id"]
+    second = (await cloud.account(family.second))["id"]
     owner = (await cloud.account(family.owner))["id"]
-    theirs = await cloud.create_home(family.admin, name="Nhà An")
+    theirs = await cloud.create_home(family.second, name="Nhà An")
     await cloud.add_device(family.owner, family.home, Device())
-    await cloud.add_device(family.admin, family.home, Device())
-    await cloud.challenge(family.admin, family.home)
-    await cloud.add_device(family.admin, theirs, Device())
-    await cloud.challenge(family.admin, theirs)
-    assert await kept_for_member(cloud, family.home["id"], admin) == 2
-    remover = family.admin if how == "leaves" else family.owner
+    await cloud.add_device(family.second, family.home, Device())
+    await cloud.challenge(family.second, family.home)
+    await cloud.add_device(family.second, theirs, Device())
+    await cloud.challenge(family.second, theirs)
+    assert await kept_for_member(cloud, family.home["id"], second) == 2
+    remover = family.second if how == "leaves" else family.owner
     removed = await cloud.http.delete(
-        f"{family.path}/members/{family.ids['admin']}", headers=bearer(remover)
+        f"{family.path}/members/{family.ids['second']}", headers=bearer(remover)
     )
     assert removed.status_code == 204, removed.text
     await deliver(cloud, engine)
-    assert await kept_for_member(cloud, family.home["id"], admin) == 0
+    assert await kept_for_member(cloud, family.home["id"], second) == 0
     # The devices are the home's, and stay; what they asked for in their own home stays, and
     # what the others asked for in this one.
     assert len(await cloud.devices(family.owner, family.home)) == 2
-    assert await kept_for_member(cloud, theirs["id"], admin) == 2
+    assert await kept_for_member(cloud, theirs["id"], second) == 2
     assert await kept_for_member(cloud, family.home["id"], owner) == 1
     # A profile, who has no account, asked for nothing.
     profile = await cloud.http.delete(
@@ -352,8 +351,8 @@ class Managing:
     async def account(self, access_token: str) -> UUID:
         raise AssertionError("not asked")
 
-    async def access(self, account_id: UUID, home_id: UUID) -> Access:
-        return Access.MANAGE
+    async def in_home(self, account_id: UUID, home_id: UUID) -> bool:
+        return True
 
 
 class Unlimited:
@@ -486,12 +485,12 @@ class Leaving:
     async def account(self, access_token: str) -> UUID:
         raise AssertionError("not asked")
 
-    async def access(self, account_id: UUID, home_id: UUID) -> Access | None:
+    async def in_home(self, account_id: UUID, home_id: UUID) -> bool:
         if self._checked:
-            return None
+            return False
         self._checked = True
         await self._gone()
-        return Access.MANAGE
+        return True
 
 
 @pytest.mark.parametrize("gone", ["home", "member", "account"])

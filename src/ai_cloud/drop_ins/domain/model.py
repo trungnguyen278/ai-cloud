@@ -102,9 +102,8 @@ class Person:
 
     member_id: UUID
     display_name: str
-    # Whether they may end and read every Drop In of the home: its owner and its admins.
-    manages: bool
-    # Whether they own the home, and alone delete its records (PRIV-4).
+    # Whether they own the home: they alone read and end every Drop In of it, and delete
+    # their records (the app API 1.18; PRIV-4).
     owns: bool
 
 
