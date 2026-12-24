@@ -51,6 +51,7 @@ _UNENDED = drop_ins.c.end_time.is_(None)
 _UNSTARTED = and_(drop_ins.c.start_time.is_(None), drop_ins.c.end_time.is_not(None))
 # Those that their device took: the records, and those under way.
 _TAKEN = drop_ins.c.start_time.is_not(None)
+_ENDED = drop_ins.c.end_time.is_not(None)
 
 
 class PostgresStore:
@@ -220,6 +221,15 @@ class PostgresTransaction:
             update(drop_ins).where(drop_ins.c.id == drop_in_id).values(start_time=None)
         )
         return True
+
+    async def delete_ended(self, home_id: UUID) -> int:
+        # Held first, in the order of their identifiers, and waited for while another holds
+        # one, so that a list read once this commits holds none of them.
+        held = await self._held(drop_ins.c.home_id == home_id, _TAKEN, _ENDED)
+        deleted = await self._db.execute(
+            update(drop_ins).where(drop_ins.c.id == any_(_ids(held))).values(start_time=None)
+        )
+        return deleted.rowcount
 
     async def hold_unended(self, drop_in_ids: Collection[UUID]) -> set[UUID]:
         return set(

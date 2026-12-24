@@ -2,8 +2,8 @@
 """Dropping in, as the app asks for it and a robot of the cloud link 3.15 takes it (the app API
 1.17, Dropping in; the cloud link 3.15, Drop In and Ending; docs/decisions/0021-livekit-rooms.md):
 each answer, each problem in the app API's order, each end that the protocols list, the
-records, read and deleted, and the examples whole, with rooms kept in memory (tests/rooms.py),
-which the tests say who joined."""
+records, read, deleted, and deleted at once as the app API 1.20 adds, and the examples whole,
+with rooms kept in memory (tests/rooms.py), which the tests say who joined."""
 
 import asyncio
 import json
@@ -687,7 +687,8 @@ async def test_an_end_of_the_accounts_while_the_cloud_waits_answers_as_the_reque
     )
 
 
-# The records: read, and deleted (the app API 1.17, Dropping in).
+# The records: read, and deleted (the app API 1.17, Dropping in), one or all that have ended
+# at once (1.20).
 
 
 async def test_the_records_are_read_newest_first_by_who_may(make_cloud) -> None:
@@ -862,6 +863,122 @@ async def test_a_record_that_another_deletion_took_first_is_not_found(make_cloud
     assert await reason(cloud, drop_in) == "user"
 
 
+async def test_the_owner_alone_deletes_the_records_of_the_drop_ins_that_have_ended(
+    make_cloud, caplog: pytest.LogCaptureFixture
+) -> None:
+    """At once, with no body, the owner's and the members' alike, and no other home's: once
+    they are deleted, the cloud answers, also when there is none, and a retry deletes nothing
+    more. One under way goes on and keeps its record, and one that waits for its device stays
+    as it is. A member is refused, 403 role_required, with records of their own too, after who
+    is not in the home is told of none, 404 (SEC-6). While the service allows no Drop In, too
+    (the app API 1.20, Dropping in; ai-platform's ADR-0030)."""
+    rooms = Rooms()
+    cloud, family, device = await ready(make_cloud, rooms=rooms)
+    path = f"{family.path}/drop-ins"
+
+    async def deleted(tokens: dict[str, Any] | None, home: str = family.path) -> httpx2.Response:
+        headers = {} if tokens is None else bearer(tokens)
+        return await cloud.http.post(f"{home}/drop-ins:deleteEnded", headers=headers)
+
+    async def deletes() -> None:
+        answer = await deleted(family.owner)
+        assert (answer.status_code, answer.content) == (204, b""), answer.text
+
+    async def ids() -> list[str]:
+        answer = await cloud.http.get(path, headers=bearer(family.owner))
+        return [each["id"] for each in conforms(answer, "drop_in_list")["drop_ins"]]
+
+    def counted() -> list[int]:
+        return [
+            each.drop_ins  # type: ignore[attr-defined]
+            for each in caplog.records
+            if each.getMessage() == "a home's Drop In records were deleted"
+        ]
+
+    # None yet.
+    await deletes()
+    # Another home's, which has ended, by the same person.
+    engine = create_engine(cloud.database, cloud.settings.database, "ai-cloud tests")
+    try:
+        store = PostgresStore(engine)
+        elsewhere = await added(store, member_id=uuid.UUID(family.ids["member"]))
+        async with store.transaction() as transaction:
+            assert await transaction.end(elsewhere.id, "user", datetime.now(UTC))
+    finally:
+        await engine.dispose()
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(**TAKES)
+        for tokens in (family.member, family.owner):
+            drop_in = (await live(cloud, rooms, link, family, device, tokens))["id"]
+            assert (await end(cloud, tokens, family, drop_in)).status_code == 200
+            await ended(link, drop_in, "user")
+        problem(await deleted(family.member), 403, "role_required")
+        problem(await deleted(family.second), 403, "role_required")
+        problem(await deleted(family.outsider), 404)
+        problem(await deleted(family.owner, f"/app/v1/homes/{uuid.uuid7()}"), 404)
+        problem(await deleted(None), 401)
+        assert len(await ids()) == 2
+        # One that waits for its device.
+        starting = start(cloud, family.member, family, device.id)
+        heard = await opened(link)
+        await deletes()
+        assert await ids() == []
+        under_way = joins(rooms, heard, device)
+        assert (await starting).status_code == 201
+        # One under way goes on, and its device hears nothing.
+        written = await ends_written(cloud)
+        await deletes()
+        assert await ids() == [under_way]
+        assert await ends_written(cloud) == written
+        await link.say({"type": "ping", "received": 0})
+        assert (await link.hear())["type"] == "pong"
+        # Its record, once it has ended, while the service allows no Drop In.
+        await turned(cloud, False)
+        await ended(link, under_way, "not_allowed")
+        await deletes()
+    assert await ids() == []
+    # What their devices' sessions read stays, as for a Drop In that its device never took,
+    # until the sweep forgets it; and the other home's record.
+    assert (await records(cloud), await kept(cloud)) == (1, 4)
+    assert await reason(cloud, under_way) == "not_allowed"
+    assert counted() == [0, 2, 0, 1]
+
+
+async def test_the_records_that_another_holds_are_waited_for_then_deleted(make_cloud) -> None:
+    """A record that another request holds, such as an :end's, is deleted once it is let go,
+    so that the list that the owner reads next holds none of those that had ended."""
+    rooms = Rooms()
+    cloud, family, device = await ready(make_cloud, rooms=rooms)
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(**TAKES)
+        drop_in = (await live(cloud, rooms, link, family, device))["id"]
+        assert (await end(cloud, family.member, family, drop_in)).status_code == 200
+        await ended(link, drop_in, "user")
+    engine = create_engine(cloud.database, cloud.settings.database, "ai-cloud tests")
+    try:
+        async with engine.connect() as holder:
+            await holder.begin()
+            await holder.execute(
+                text("SELECT id FROM drop_ins.drop_ins WHERE id = :id FOR UPDATE"),
+                {"id": uuid.UUID(drop_in)},
+            )
+            deleting = asyncio.create_task(
+                cloud.http.post(f"{family.path}/drop-ins:deleteEnded", headers=bearer(family.owner))
+            )
+
+            async def stalled() -> bool:
+                return await waiting(cloud)
+
+            await until(stalled)
+            assert not deleting.done()
+            await holder.commit()
+        answer = await deleting
+    finally:
+        await engine.dispose()
+    assert answer.status_code == 204, answer.text
+    assert (await records(cloud), await kept(cloud)) == (0, 1)
+
+
 # The examples.
 
 # What the cloud makes up anew, for what the examples made up: the same for each of theirs;
@@ -870,6 +987,56 @@ async def test_a_record_that_another_deletion_took_first_is_not_found(make_cloud
 MADE = ("session", "etag")
 TIMED = ("time", "create_time", "start_time", "end_time")
 UNREAD = ("detail", "token")
+
+
+class Replay:
+    """An example of the app API's, step by step, against ``cloud``: ``known`` maps what the
+    example made up to what the cloud made, and learns what the cloud makes up anew."""
+
+    def __init__(self, cloud: Cloud, known: dict[str, str]) -> None:
+        self.cloud = cloud
+        self.known = known
+
+    def ours(self, text: str) -> str:
+        for theirs, mine in self.known.items():
+            text = text.replace(theirs, mine)
+        return text
+
+    def matches(self, expected: Any, answered: Any) -> None:
+        if isinstance(expected, dict):
+            assert isinstance(answered, dict) and set(answered) == set(expected), answered
+            for key, value in expected.items():
+                if key in MADE:
+                    assert self.known.setdefault(value, answered[key]) == answered[key], key
+                elif key in TIMED or key in UNREAD:
+                    assert isinstance(answered[key], str), key
+                else:
+                    self.matches(value, answered[key])
+        elif isinstance(expected, list):
+            assert len(answered) == len(expected), answered
+            for each, other in zip(expected, answered, strict=True):
+                self.matches(each, other)
+        else:
+            assert (self.ours(expected) if isinstance(expected, str) else expected) == answered
+
+    def send(self, step: dict[str, Any], tokens: dict[str, Any]) -> asyncio.Task[httpx2.Response]:
+        """The request of ``step``, under way, by the person of ``tokens``."""
+        method, target = step["request"].split(" ", 1)
+        body = step.get("message")
+        request = self.cloud.http.request(
+            method,
+            self.ours(target),
+            json=None if body is None else json.loads(self.ours(json.dumps(body))),
+            headers=bearer(tokens) | step.get("headers", {}),
+        )
+        return asyncio.create_task(request)
+
+    def answers(self, step: dict[str, Any], response: httpx2.Response) -> None:
+        assert response.status_code == step["status"], response.text
+        if "message" in step:
+            self.matches(step["message"], response.json())
+        else:
+            assert response.content == b""
 
 
 async def test_the_drop_in_examples_run_as_they_say(make_cloud) -> None:
@@ -888,85 +1055,88 @@ async def test_the_drop_in_examples_run_as_they_say(make_cloud) -> None:
     device = Device(uuid.UUID(example_device))
     await cloud.add_device(linh, home, device, name="Bi")
     await turned(cloud, True)
-    known = {example_home: home["id"], app[5]["message"]["member_id"]: home["member_id"]}
-
-    def ours(text: str) -> str:
-        for theirs, mine in known.items():
-            text = text.replace(theirs, mine)
-        return text
-
-    def matches(expected: Any, answered: Any) -> None:
-        if isinstance(expected, dict):
-            assert isinstance(answered, dict) and set(answered) == set(expected), answered
-            for key, value in expected.items():
-                if key in MADE:
-                    assert known.setdefault(value, answered[key]) == answered[key], key
-                elif key in TIMED or key in UNREAD:
-                    assert isinstance(answered[key], str), key
-                else:
-                    matches(value, answered[key])
-        elif isinstance(expected, list):
-            assert len(answered) == len(expected), answered
-            for each, other in zip(expected, answered, strict=True):
-                matches(each, other)
-        else:
-            assert (ours(expected) if isinstance(expected, str) else expected) == answered
-
-    def send(step: dict[str, Any]) -> asyncio.Task[httpx2.Response]:
-        method, target = step["request"].split(" ", 1)
-        body = step.get("message")
-        request = cloud.http.request(
-            method,
-            ours(target),
-            json=None if body is None else json.loads(ours(json.dumps(body))),
-            headers=bearer(linh) | step.get("headers", {}),
-        )
-        return asyncio.create_task(request)
-
-    def answers(step: dict[str, Any], response: httpx2.Response) -> None:
-        assert response.status_code == step["status"], response.text
-        if "message" in step:
-            matches(step["message"], response.json())
-        else:
-            assert response.content == b""
+    replay = Replay(
+        cloud, {example_home: home["id"], app[5]["message"]["member_id"]: home["member_id"]}
+    )
 
     async def opens(index: int) -> dict[str, Any]:
         """The conversation.start that the device hears, whose room the cloud named anew."""
         heard = await opened(link)
-        known[said[index]["conversation"]] = heard["conversation"]
-        matches(said[index], heard)
+        replay.known[said[index]["conversation"]] = heard["conversation"]
+        replay.matches(said[index], heard)
         return heard
 
     async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
-        matches(said[1], await link.open(**said[0]))
-        answers(app[1], await send(app[0]))
+        replay.matches(said[1], await link.open(**said[0]))
+        replay.answers(app[1], await replay.send(app[0], linh))
         # Its Drop In turned on, through its control channel.
-        turning = send(app[2])
-        matches(said[2], await link.hear())
+        turning = replay.send(app[2], linh)
+        replay.matches(said[2], await link.hear())
         await link.say(said[3])
-        answers(app[3], await turning)
+        replay.answers(app[3], await turning)
         # Linh drops in: the robot joins the room, and the cloud answers.
-        starting = send(app[4])
+        starting = replay.send(app[4], linh)
         heard = await opens(4)
         joins(rooms, heard, device)
-        answers(app[5], await starting)
+        replay.answers(app[5], await starting)
         room = heard["conversation"]
         assert rooms.tokens == [
             (room, f"device-{device.id}"),
             (room, f"person-{home['member_id']}"),
         ]
         # She hangs up.
-        answers(app[7], await send(app[6]))
-        matches(said[5], await link.hear())
-        answers(app[9], await send(app[8]))
+        replay.answers(app[7], await replay.send(app[6], linh))
+        replay.matches(said[5], await link.hear())
+        replay.answers(app[9], await replay.send(app[8], linh))
         # She drops in again, and the robot refuses.
-        refused = send(app[10])
+        refused = replay.send(app[10], linh)
         await opens(6)
         await link.say(said[7])
-        answers(app[11], await refused)
+        replay.answers(app[11], await refused)
         # The record deleted.
-        answers(app[13], await send(app[12]))
+        replay.answers(app[13], await replay.send(app[12], linh))
         # The robot hears nothing more.
         await link.say({"type": "ping", "received": 0})
         assert (await link.hear())["type"] == "pong"
     assert await records(cloud) == 0
+
+
+async def test_the_example_of_deleting_the_ended_records_runs_as_it_says(make_cloud) -> None:
+    """The app's example, whole: Linh deletes at once the records of the Drop Ins that have
+    ended, while Minh's goes on with its record, asks again when the answer is lost, and Minh
+    cannot delete them (the app API 1.20, examples/drop-in-records.json)."""
+    app = steps("app", "drop-in-records.json")
+    listed = app[1]["message"]["drop_ins"]
+    minhs, linhs = listed
+    rooms = Rooms()
+    cloud = await make_cloud(**QUICK, rooms=rooms)
+    family = await cloud.family()
+    # The robot's identifier is its own, as the example's.
+    device = Device(uuid.UUID(minhs["device_id"]))
+    await cloud.add_device(family.owner, family.home, device, name="Bi")
+    await turned(cloud, True)
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(**TAKES)
+        # Linh dropped in this morning, and hung up; Minh drops in, and talks on.
+        linh = (await live(cloud, rooms, link, family, device, family.owner))["id"]
+        assert (await end(cloud, family.owner, family, linh)).status_code == 200
+        await ended(link, linh, "user")
+        minh = (await live(cloud, rooms, link, family, device, family.member))["id"]
+        example_home = app[0]["request"].split(" ")[1].split("/")[4]
+        replay = Replay(
+            cloud,
+            {
+                example_home: family.home["id"],
+                linhs["member_id"]: family.ids["owner"],
+                minhs["member_id"]: family.ids["member"],
+                linhs["id"]: linh,
+                minhs["id"]: minh,
+            },
+        )
+        for asked in (0, 2, 4, 6):
+            replay.answers(app[asked + 1], await replay.send(app[asked], family.owner))
+        replay.answers(app[9], await replay.send(app[8], family.member))
+        # Minh's Drop In goes on.
+        await link.say({"type": "ping", "received": 0})
+        assert (await link.hear())["type"] == "pong"
+    assert (await records(cloud), await kept(cloud)) == (1, 2)

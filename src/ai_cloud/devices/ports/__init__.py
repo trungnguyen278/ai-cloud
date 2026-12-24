@@ -126,6 +126,11 @@ class Transaction(Protocol):
         owner's, if it is still under the registration of ``registered``; whether it is."""
         ...
 
+    async def forget_setup(self, device_id: UUID, registered: datetime) -> None:
+        """Forget whether set-up is open on the device, as a hello without ``setup`` does, if
+        it is still under the registration of ``registered``."""
+        ...
+
     async def registrations(self, device_ids: Collection[UUID]) -> dict[UUID, datetime]:
         """When each of these devices that the registry holds was registered."""
         ...
