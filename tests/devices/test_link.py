@@ -1568,11 +1568,16 @@ def asked(
     return asyncio.create_task(request)
 
 
+@pytest.mark.parametrize("who", ["owner", "member"])
 async def test_the_app_asks_a_device_to_update_through_its_control_channel(
-    make_cloud, monkeypatch: pytest.MonkeyPatch
+    make_cloud, monkeypatch: pytest.MonkeyPatch, who: str
 ) -> None:
+    """By the owner or a member of the home, alike (the app API 1.18, Updating a device)."""
     cloud = await publishing(make_cloud, monkeypatch)
     tokens, home, device = await registered(cloud)
+    if who == "member":
+        owner, tokens = tokens, await cloud.sign_in("minh@example.com", "Minh")
+        await cloud.join(tokens, home, owner)
     path = f"/app/v1/homes/{home['id']}/devices/{device.id}"
     async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
         await link.open(protocol="3.9", device=ROBOT, update=FOLLOWS)
@@ -1646,7 +1651,6 @@ async def test_a_request_that_reaches_no_device_is_answered_by_the_cloud(make_cl
     async def ask(tokens: dict[str, Any], body: dict[str, Any] = install) -> httpx2.Response:
         return await asked(cloud, tokens, path, "installUpdate", body)
 
-    problem(await ask(family.member), 403, "role_required")
     problem(await ask(family.outsider), 404)
     nowhere = f"{family.path}/devices/{uuid.uuid7()}:installUpdate"
     problem(await cloud.http.post(nowhere, json=install, headers=bearer(family.owner)), 404)
@@ -1657,7 +1661,7 @@ async def test_a_request_that_reaches_no_device_is_answered_by_the_cloud(make_cl
     async with served(cloud) as url:
         async with linked(url, await token(cloud, device)) as link:
             await link.open(protocol="3.8", update=FOLLOWS)
-            problem(await ask(family.admin), 409, "device_unsupported")
+            problem(await ask(family.second), 409, "device_unsupported")
         async with linked(url, await token(cloud, device)) as link:
             await link.open(protocol="3.9", device=ROBOT, update=FOLLOWS)
             asking = asyncio.create_task(ask(family.owner))
@@ -1981,9 +1985,7 @@ async def test_a_drop_in_is_set_as_the_app_api_allows(make_cloud) -> None:
     async def turn(tokens: dict[str, Any], on: bool = True) -> httpx2.Response:
         return await asked(cloud, tokens, path, "configureDropIn", {"on": on})
 
-    # On is the owner's alone; off, the owner's or an admin's.
-    problem(await turn(family.admin), 403, "role_required")
-    problem(await turn(family.member, on=False), 403, "role_required")
+    # On and off, the owner's and the members' (the app API 1.18); nobody else's.
     problem(await turn(family.outsider), 404)
     nowhere = f"{family.path}/devices/{uuid.uuid7()}:configureDropIn"
     problem(await cloud.http.post(nowhere, json={"on": True}, headers=bearer(family.owner)), 404)
@@ -2003,8 +2005,8 @@ async def test_a_drop_in_is_set_as_the_app_api_allows(make_cloud) -> None:
             problem(await turn(family.owner), 409, "drop_in_unavailable")
         async with linked(url, await token(cloud, device)) as link:
             await link.open(protocol="3.15", device=ROBOT, drop_in=OFF_BY_DEFAULT)
-            # An admin turns it off.
-            turning = asyncio.create_task(turn(family.admin, on=False))
+            # A member turns it off.
+            turning = asyncio.create_task(turn(family.second, on=False))
             assert await link.hear() == {"type": "drop_in.configure", "seq": 1, "on": False}
             await link.say(
                 {"type": "device.changed", "seq": 1, "reply_to": 1, "drop_in": {"on": False}}
@@ -2012,20 +2014,29 @@ async def test_a_drop_in_is_set_as_the_app_api_allows(make_cloud) -> None:
             answer = await turning
             assert answer.status_code == 200, answer.text
             assert conforms(answer, "device")["drop_in"]["on"] is False
+            # And another member turns it on.
+            turning = asyncio.create_task(turn(family.member))
+            assert await link.hear() == {"type": "drop_in.configure", "seq": 2, "on": True}
+            await link.say(
+                {"type": "device.changed", "seq": 2, "reply_to": 2, "drop_in": {"on": True}}
+            )
+            answer = await turning
+            assert answer.status_code == 200, answer.text
+            assert conforms(answer, "device")["drop_in"]["on"] is True
             # No answer in time.
             turning = asyncio.create_task(turn(family.owner))
-            assert (await link.hear())["seq"] == 2
+            assert (await link.hear())["seq"] == 3
             problem(await turning, 504)
             # A device that answers not_supported takes none.
             turning = asyncio.create_task(turn(family.owner))
-            assert (await link.hear())["seq"] == 3
-            refusal = {"type": "error", "seq": 2, "reply_to": 3, "code": "not_supported"}
+            assert (await link.hear())["seq"] == 4
+            refusal = {"type": "error", "seq": 3, "reply_to": 4, "code": "not_supported"}
             await link.say(refusal | {"message": "no"})
             problem(await turning, 409, "drop_in_unavailable")
             # An error that the app API does not name.
             turning = asyncio.create_task(turn(family.owner))
-            assert (await link.hear())["seq"] == 4
-            refusal = {"type": "error", "seq": 3, "reply_to": 4, "code": "internal"}
+            assert (await link.hear())["seq"] == 5
+            refusal = {"type": "error", "seq": 4, "reply_to": 5, "code": "internal"}
             await link.say(refusal | {"message": "the device failed"})
             problem(await turning, 502)
         await until(lambda: _disconnected(cloud, family.owner, family.home, device))

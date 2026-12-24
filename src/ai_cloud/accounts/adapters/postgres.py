@@ -501,10 +501,10 @@ class PostgresTransaction:
         )
         return revoked.first() is not None
 
-    async def revoke_invitations_by(self, member_id: UUID) -> None:
+    async def revoke_open_invitations(self, home_id: UUID) -> None:
         await self._db.execute(
             delete(invitations).where(
-                invitations.c.invited_by == member_id, invitations.c.used_by.is_(None)
+                invitations.c.home_id == home_id, invitations.c.used_by.is_(None)
             )
         )
 

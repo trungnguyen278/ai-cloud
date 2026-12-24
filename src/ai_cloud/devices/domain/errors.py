@@ -34,10 +34,6 @@ class NotFound(DevicesError):
     """No such home among the account's, or no such device in the home."""
 
 
-class RoleRequired(DevicesError):
-    """The person's role in the home does not allow this."""
-
-
 class PreconditionFailed(DevicesError):
     """The device has changed since the ETag that the request's If-Match named."""
 

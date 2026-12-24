@@ -43,7 +43,6 @@ from ai_cloud.devices.domain.errors import (
     PreconditionFailed,
     RateLimited,
     RegistrationInvalid,
-    RoleRequired,
     Unauthenticated,
     UnknownChannel,
     UnknownDevice,
@@ -51,7 +50,6 @@ from ai_cloud.devices.domain.errors import (
     UpdateUnavailable,
 )
 from ai_cloud.devices.domain.model import (
-    Access,
     Answer,
     Binding,
     Challenge,
@@ -180,11 +178,11 @@ class DevicesService:
     # Adding a device.
 
     async def issue_challenge(self, account_id: UUID, home_id: UUID) -> IssuedChallenge:
-        """A challenge to register one device into the home, for the owner or an admin."""
+        """A challenge to register one device into the home, for the owner or a member."""
         wait = await self._challenge_rate.wait(str(account_id))
         if wait > 0:
             raise RateLimited(wait)
-        await self._check_manages(account_id, home_id, "adds devices")
+        await self._check_in_home(account_id, home_id)
         challenge = new_challenge()
         hashed = challenge_hash(challenge)
         moment = now()
@@ -195,7 +193,7 @@ class DevicesService:
         # in it, or of the account, that came since the first check finds the challenge, or
         # comes before this one, which forgets it: none outlives what it was issued for.
         try:
-            await self._check_manages(account_id, home_id, "adds devices")
+            await self._check_in_home(account_id, home_id)
         except DevicesError:
             async with self._store.transaction() as store:
                 await store.forget_challenge(hashed)
@@ -217,16 +215,13 @@ class DevicesService:
         """Register the device that signed ``signed`` into the home, with the name it gives
         itself, if the app sent one; and give what ``answer`` makes of the outcome: the first
         answer again, for a retry."""
-        access = await self._people.access(account_id, home_id)
-        if access is None:
+        if not await self._people.in_home(account_id, home_id):
             raise NotFound("no such home among the account's")
         moment = now()
         async with self._store.transaction() as store:
             first = await self._first_answer(store, account_id, key, moment)
             if first is not None:
                 return first
-            if not access.manages:
-                raise RoleRequired("the owner or an admin adds devices")
             challenge = registration.challenge_of(signed)
             if challenge is None:
                 raise RegistrationInvalid("it names no challenge")
@@ -253,7 +248,7 @@ class DevicesService:
     ) -> Page[Shown]:
         """A page of the home's devices, in the order of their identifiers, from the one
         after ``after``, for anyone in it."""
-        if await self._people.access(account_id, home_id) is None:
+        if not await self._people.in_home(account_id, home_id):
             raise NotFound("no such home among the account's")
         async with self._store.transaction() as store:
             found = await store.devices(home_id, after=after, limit=page_size + 1)
@@ -262,7 +257,7 @@ class DevicesService:
 
     async def device(self, account_id: UUID, home_id: UUID, device_id: UUID) -> Shown:
         """One of the home's devices, for anyone in it."""
-        if await self._people.access(account_id, home_id) is None:
+        if not await self._people.in_home(account_id, home_id):
             raise NotFound("no such home among the account's")
         return (await self._shown([await self._device_in(home_id, device_id)]))[0]
 
@@ -274,9 +269,9 @@ class DevicesService:
         name: str,
         condition: Condition,
     ) -> Shown:
-        """Rename one of the home's devices, for the owner or an admin, if it meets
+        """Rename one of the home's devices, for the owner or a member, if it meets
         ``condition``."""
-        await self._check_manages(account_id, home_id, "renames devices")
+        await self._check_in_home(account_id, home_id)
         async with self._store.transaction() as store:
             device = await store.hold_device(device_id)
             if device is None or device.home_id != home_id:
@@ -292,9 +287,9 @@ class DevicesService:
         return (await self._shown([device]))[0]
 
     async def remove(self, account_id: UUID, home_id: UUID, device_id: UUID) -> None:
-        """Remove a device from the home, which revokes it, for the owner or an admin: the
+        """Remove a device from the home, which revokes it, for the owner or a member: the
         cloud forgets its key."""
-        await self._check_manages(account_id, home_id, "removes devices")
+        await self._check_in_home(account_id, home_id)
         async with self._store.transaction() as store:
             await store.hold_home(home_id)
             if not await store.remove_device(home_id, device_id):
@@ -307,11 +302,11 @@ class DevicesService:
     async def ask_update(
         self, account_id: UUID, home_id: UUID, device_id: UUID, request: DeviceRequest
     ) -> Shown:
-        """Relay ``request`` to one of the home's devices, for the owner or an admin; the
+        """Relay ``request`` to one of the home's devices, for the owner or a member; the
         device, as its answer leaves it (the app API 1.11, Updating a device). The cloud
         answers itself for a device that takes no such request, and for one whose control
         channel is not open."""
-        await self._check_manages(account_id, home_id, "asks devices to update")
+        await self._check_in_home(account_id, home_id)
         device = await self._device_in(home_id, device_id)
         if not link.takes_requests(device):
             raise DeviceUnsupported("the device takes no update request")
@@ -350,18 +345,13 @@ class DevicesService:
     async def configure_drop_in(
         self, account_id: UUID, home_id: UUID, device_id: UUID, on: bool
     ) -> Shown:
-        """Turn the Drop In of one of the home's devices on, for the owner alone, or off, for
-        the owner or an admin, as an update request is relayed; the device, as its answer
-        leaves it (the app API 1.17, Dropping in). The cloud answers itself while the service
-        does not allow Drop In, for a device that takes none, and for one whose control channel
-        is not open, in that order, after the roles'."""
-        access = await self._people.access(account_id, home_id)
-        if access is None:
+        """Turn the Drop In of one of the home's devices on or off, for the owner and the
+        members, as an update request is relayed; the device, as its answer leaves it (the app
+        API 1.18, Dropping in). The cloud answers itself while the service does not allow Drop
+        In, for a device that takes none, and for one whose control channel is not open, in
+        that order."""
+        if not await self._people.in_home(account_id, home_id):
             raise NotFound("no such home among the account's")
-        if on and access is not Access.OWN:
-            raise RoleRequired("the owner turns a device's Drop In on")
-        if not access.manages:
-            raise RoleRequired("the owner or an admin turns a device's Drop In off")
         device = await self._device_in(home_id, device_id)
         if not await self._drop_ins.allowed():
             raise DropInUnavailable("the service does not allow Drop In")
@@ -520,13 +510,11 @@ class DevicesService:
             raise IdempotencyKeyReused("this key was used for another request")
         return first.answer
 
-    async def _check_manages(self, account_id: UUID, home_id: UUID, does: str) -> None:
-        """That the account may manage the home's devices: the owner or an admin ``does``."""
-        access = await self._people.access(account_id, home_id)
-        if access is None:
+    async def _check_in_home(self, account_id: UUID, home_id: UUID) -> None:
+        """That the account is a person of the home, who manages its devices: the owner or a
+        member (the app API 1.18, What each role may do)."""
+        if not await self._people.in_home(account_id, home_id):
             raise NotFound("no such home among the account's")
-        if not access.manages:
-            raise RoleRequired(f"the owner or an admin {does}")
 
 
 class DeviceTokens:

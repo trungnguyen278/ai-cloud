@@ -13,8 +13,6 @@ from ai_cloud.accounts.domain.model import (
     display_name_for,
     has_control_characters,
     invitation_usable,
-    may_change,
-    may_manage,
     new_invitation_code,
     new_nonce,
     new_refresh_token,
@@ -87,34 +85,6 @@ def test_an_invitation_code_is_what_the_app_api_says() -> None:
 def member(role: Role | None) -> Member:
     account = None if role is None else uuid.uuid7()
     return Member(uuid.uuid7(), uuid.uuid7(), account, "Linh", role, datetime.now(UTC), 1)
-
-
-@pytest.mark.parametrize(
-    ("role", "allowed"),
-    [(Role.OWNER, True), (Role.ADMIN, True), (Role.MEMBER, False), (None, False)],
-)
-def test_who_manages_a_home(role: Role | None, allowed: bool) -> None:
-    assert may_manage(member(role)) is allowed
-
-
-@pytest.mark.parametrize(
-    ("actor", "target", "allowed"),
-    [
-        (Role.OWNER, Role.ADMIN, True),
-        (Role.OWNER, Role.MEMBER, True),
-        (Role.OWNER, None, True),
-        (Role.ADMIN, Role.OWNER, False),
-        (Role.ADMIN, Role.ADMIN, False),
-        (Role.ADMIN, Role.MEMBER, True),
-        (Role.ADMIN, None, True),
-        (Role.MEMBER, Role.OWNER, False),
-        (Role.MEMBER, Role.ADMIN, False),
-        (Role.MEMBER, Role.MEMBER, False),
-        (Role.MEMBER, None, False),
-    ],
-)
-def test_who_changes_whom(actor: Role, target: Role | None, allowed: bool) -> None:
-    assert may_change(member(actor), member(target)) is allowed
 
 
 def invitation(expire_time: datetime, used_by: uuid.UUID | None = None) -> Invitation:

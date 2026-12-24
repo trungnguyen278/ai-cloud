@@ -214,7 +214,7 @@ async def test_a_person_drops_in_and_hangs_up(make_cloud) -> None:
         # The device's session ends it on the cloud link, as the cloud's check finds it.
         await ended(link, room, "user")
         # One that has ended answers as it is, and a retry gets it without media.
-        record = conforms(await end(cloud, family.admin, family, room), "drop_in")
+        record = conforms(await end(cloud, family.owner, family, room), "drop_in")
         assert record["end_reason"] == "user"
         again = await start(cloud, family.member, family, device.id, key)
         assert again.status_code == 201, again.text
@@ -261,24 +261,24 @@ async def test_an_end_that_another_came_before_answers_as_the_first_ended(make_c
 
 
 async def test_a_drop_in_is_ended_by_who_may_and_found_by_no_one_else(make_cloud) -> None:
-    """By the person who dropped in, the owner and the admins; anyone else, and any Drop In of
-    another home or none, answers 404 (SEC-6)."""
+    """By the person who dropped in and the owner; anyone else, another member too, and any
+    Drop In of another home or none, answers 404 (SEC-6; the app API 1.18)."""
     rooms = Rooms()
     cloud, family, device = await ready(make_cloud, rooms=rooms)
     async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
         await link.open(**TAKES)
-        drop_in = await live(cloud, rooms, link, family, device, family.owner)
+        drop_in = await live(cloud, rooms, link, family, device, family.member)
         room = drop_in["id"]
-        problem(await end(cloud, family.member, family, room), 404)
+        problem(await end(cloud, family.second, family, room), 404)
         problem(await end(cloud, family.outsider, family, room), 404)
-        problem(await end(cloud, family.admin, family, str(uuid.uuid7())), 404)
+        problem(await end(cloud, family.owner, family, str(uuid.uuid7())), 404)
         elsewhere = await cloud.create_home(family.outsider, name="Nhà khác")
         nowhere = await cloud.http.post(
             f"/app/v1/homes/{elsewhere['id']}/drop-ins/{room}:end", headers=bearer(family.outsider)
         )
         problem(nowhere, 404)
         problem(await cloud.http.post(f"{family.path}/drop-ins/{room}:end"), 401)
-        answer = await end(cloud, family.admin, family, room)
+        answer = await end(cloud, family.owner, family, room)
         assert answer.status_code == 200, answer.text
         assert conforms(answer, "drop_in")["end_reason"] == "user"
         await ended(link, room, "user")
@@ -397,7 +397,7 @@ async def test_a_drop_in_is_no_one_s_until_its_device_joins(make_cloud) -> None:
         starting = start(cloud, family.member, family, device.id, key)
         heard = await opened(link)
         problem(await start(cloud, family.member, family, device.id, key), 409)
-        problem(await end(cloud, family.admin, family, heard["conversation"]), 404)
+        problem(await end(cloud, family.second, family, heard["conversation"]), 404)
         joins(rooms, heard, device)
         answer = await starting
         assert answer.status_code == 201, answer.text
@@ -691,7 +691,7 @@ async def test_an_end_of_the_accounts_while_the_cloud_waits_answers_as_the_reque
 
 
 async def test_the_records_are_read_newest_first_by_who_may(make_cloud) -> None:
-    """All of the home's by the owner and the admins, a member's own by the member, with those
+    """All of the home's by the owner, a member's own by the member, with those
     under way, and none that waits for its device; a page at a time. Anyone else, and any
     Drop In of none, answers 404 (SEC-6). While the service allows no Drop In, too."""
     rooms = Rooms()
@@ -732,7 +732,8 @@ async def test_the_records_are_read_newest_first_by_who_may(make_cloud) -> None:
         under_way = joins(rooms, heard, device)
         assert (await starting).status_code == 201
         newest_first = [under_way, owners, members]
-        for tokens in (family.owner, family.admin):
+        problem(await read(family.second, members), 404)
+        for tokens in (family.owner,):
             page = await listed(tokens)
             assert ([each["id"] for each in page["drop_ins"]], page["next_page_token"]) == (
                 newest_first,
@@ -794,7 +795,7 @@ async def test_the_owner_alone_deletes_a_record(make_cloud) -> None:
             made.append(drop_in)
         members, owners = made
         problem(await deleted(family.member, members), 403, "role_required")
-        problem(await deleted(family.admin, members), 403, "role_required")
+        problem(await deleted(family.second, members), 404)
         problem(await deleted(family.member, owners), 404)
         problem(await deleted(family.outsider, members), 404)
         problem(await deleted(family.owner, str(uuid.uuid7())), 404)

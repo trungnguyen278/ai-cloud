@@ -31,7 +31,6 @@ _STATUSES: StatusProblems = {
     errors.UnknownTimeZone: 400,
     errors.TooManyIdentities: 409,
     errors.NotTransferable: 409,
-    errors.RoleNotChangeable: 409,
     errors.IdempotencyKeyBusy: 409,
     errors.PreconditionFailed: 412,
     errors.IdempotencyKeyReused: 422,

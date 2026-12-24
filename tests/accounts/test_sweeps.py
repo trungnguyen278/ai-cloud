@@ -95,7 +95,7 @@ async def test_a_sweep_skips_what_a_request_holds_without_waiting(cloud, lock: s
 
 
 async def test_the_invitations_past_their_time_go_used_or_not(cloud) -> None:
-    family = await cloud.family()  # whose admin and member joined with invitations
+    family = await cloud.family()  # whose two members joined with invitations
     elsewhere = await cloud.create_home(family.outsider, name="Nhà Bảo")
     await cloud.invite(family.owner, family.home)
     await cloud.invite(family.outsider, elsewhere)

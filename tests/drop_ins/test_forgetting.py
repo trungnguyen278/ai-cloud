@@ -263,7 +263,7 @@ async def test_a_drop_in_asked_for_as_its_home_goes_is_not_kept(
     check, which forgets it, and the device is asked nothing (PRIV-4)."""
     await DropIns(engine, rooms=None).turn(True)
     device_id = uuid.uuid7()
-    found = Person(uuid.uuid7(), "Linh", manages=False, owns=False)
+    found = Person(uuid.uuid7(), "Linh", owns=False)
     leaving = Leaving(found, session_ends)
     takes = Target(device_id, "Bi", takes=True, on=True, allowed=True, connection=uuid.uuid7())
     devices = Devices(takes)

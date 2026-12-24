@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-11-05
+- **Amended by:** ai-platform's [ADR-0028](https://github.com/trungnguyen278/ai-platform/blob/main/docs/decisions/0028-a-home-without-admins.md), 2026-12-25: with the app API 1.18, the owner and the members alike register devices, so that issuing a challenge checks twice that the person is of the home, where it checked their role, and the home's devices are seen and removed by its owner and members.
 
 ## Context
 

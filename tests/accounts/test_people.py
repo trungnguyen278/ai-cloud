@@ -55,9 +55,9 @@ async def test_a_profile_is_checked(cloud, body: dict[str, str]) -> None:
     assert len(await cloud.members(tokens, home)) == 1
 
 
-async def test_adding_a_profile_is_for_the_owner_and_admins(cloud) -> None:
+async def test_adding_a_profile_is_for_the_owner(cloud) -> None:
     family = await cloud.family()
-    assert (await cloud.add_profile(family.admin, family.home, "Ông"))["kind"] == "profile"
+    assert (await cloud.add_profile(family.owner, family.home, "Ông"))["kind"] == "profile"
     response = await cloud.http.post(
         f"{family.path}/members", json={"display_name": "x"}, headers=once(family.member)
     )
@@ -88,11 +88,20 @@ async def test_adding_a_profile_needs_a_key_and_a_retry_adds_none(cloud) -> None
 
 async def test_a_retry_from_someone_no_longer_in_the_home_answers_as_any_request(cloud) -> None:
     family = await cloud.family()
-    headers = once(family.admin)
+    headers = once(family.owner)
     path = f"{family.path}/members"
     made = await cloud.http.post(path, json={"display_name": "Ông"}, headers=headers)
     assert made.status_code == 201
-    removed = await cloud.http.delete(f"{path}/{family.ids['admin']}", headers=bearer(family.owner))
+    # Only an owner adds a profile: the old owner, once the home is handed over, can go.
+    handed = await cloud.http.post(
+        f"{family.path}:transfer",
+        json={"to_member_id": family.ids["member"], "id_token": await cloud.id_token()},
+        headers=bearer(family.owner),
+    )
+    assert handed.status_code == 200, handed.text
+    removed = await cloud.http.delete(
+        f"{path}/{family.ids['owner']}", headers=bearer(family.member)
+    )
     assert removed.status_code == 204
     problem(await cloud.http.post(path, json={"display_name": "Ông"}, headers=headers), 404)
 
@@ -113,7 +122,7 @@ async def test_a_removed_profile_takes_the_first_answer_along(cloud) -> None:
 async def test_an_old_first_answer_does_not_deadlock_with_removing_its_person(cloud) -> None:
     family = await cloud.family()
     path = f"{family.path}/members"
-    made = await cloud.http.post(path, json={"display_name": "Ông"}, headers=once(family.admin))
+    made = await cloud.http.post(path, json={"display_name": "Ông"}, headers=once(family.owner))
     profile = uuid.UUID(made.json()["id"])
     await cloud.sql(
         "UPDATE accounts.idempotency_keys SET create_time = now() - interval '2 days' "
@@ -129,7 +138,7 @@ async def test_an_old_first_answer_does_not_deadlock_with_removing_its_person(cl
                 {"id": uuid.UUID(family.home["id"])},
             )
             adding = asyncio.create_task(
-                cloud.http.post(path, json={"display_name": "Mẹ"}, headers=once(family.admin))
+                cloud.http.post(path, json={"display_name": "Mẹ"}, headers=once(family.owner))
             )
             async with asyncio.timeout(20):
                 while not await _waits_for_a_home(engine):
@@ -196,7 +205,7 @@ async def test_listing_people_in_pages(cloud) -> None:
 
 async def test_anyone_in_the_home_sees_who_is_in_it(cloud) -> None:
     family = await cloud.family()
-    for tokens in (family.owner, family.admin, family.member):
+    for tokens in (family.owner, family.second, family.member):
         assert len(await cloud.members(tokens, family.home)) == 4
 
 
@@ -204,17 +213,15 @@ async def test_anyone_in_the_home_sees_who_is_in_it(cloud) -> None:
     ("actor", "target", "allowed"),
     [
         ("owner", "owner", True),
-        ("owner", "admin", True),
+        ("owner", "second", True),
         ("owner", "member", True),
         ("owner", "profile", True),
-        ("admin", "owner", False),
-        ("admin", "admin", True),
-        ("admin", "member", True),
-        ("admin", "profile", True),
+        ("second", "owner", False),
+        ("second", "second", True),
+        ("second", "member", False),
+        ("second", "profile", False),
         ("member", "owner", False),
-        ("member", "admin", False),
         ("member", "member", True),
-        ("member", "profile", False),
     ],
 )
 async def test_who_may_rename_whom(cloud, actor: str, target: str, allowed: bool) -> None:
@@ -276,9 +283,6 @@ async def test_if_match_changes_only_the_person_who_was_read(cloud) -> None:
         {"display_name": ""},
         {"display_name": "x\n"},
         *({"display_name": name} for name in BREAKING_NAMES),
-        {"role": "owner"},
-        {"role": "root"},
-        {"role": None},
     ],
 )
 async def test_a_change_to_a_person_is_checked(cloud, body: dict) -> None:
@@ -289,91 +293,41 @@ async def test_a_change_to_a_person_is_checked(cloud, body: dict) -> None:
     problem(response, 400)
 
 
-async def test_the_owner_changes_roles(cloud) -> None:
+async def test_a_change_makes_no_role(cloud) -> None:
     family = await cloud.family()
     path = f"{family.path}/members/{family.ids['member']}"
-    raised = await cloud.http.patch(path, json={"role": "admin"}, headers=bearer(family.owner))
-    assert conforms(raised, "member")["role"] == "admin"
-    assert (await cloud.home(family.member, family.home))["role"] == "admin"
-    lowered = await cloud.http.patch(path, json={"role": "member"}, headers=bearer(family.owner))
-    assert conforms(lowered, "member")["role"] == "member"
-    assert lowered.json()["etag"] == 'W/"3"'
-
-
-@pytest.mark.parametrize("actor", ["admin", "member"])
-@pytest.mark.parametrize("target", ["owner", "admin", "member", "profile"])
-async def test_only_the_owner_changes_roles(cloud, actor: str, target: str) -> None:
-    family = await cloud.family()
-    response = await cloud.http.patch(
-        f"{family.path}/members/{family.ids[target]}",
-        json={"role": "admin"},
-        headers=bearer(getattr(family, actor)),
+    changed = await cloud.http.patch(
+        path, json={"display_name": "Tên", "role": "admin"}, headers=bearer(family.owner)
     )
-    problem(response, 403, "role_required")
-
-
-@pytest.mark.parametrize("target", ["owner", "profile"])
-async def test_a_role_goes_on_another_person_with_an_account(cloud, target: str) -> None:
-    family = await cloud.family()
-    response = await cloud.http.patch(
-        f"{family.path}/members/{family.ids[target]}",
-        json={"role": "member"},
-        headers=bearer(family.owner),
-    )
-    problem(response, 409)
-    assert (await cloud.home(family.owner, family.home))["role"] == "owner"
+    assert conforms(changed, "member")["role"] == "member"
+    assert changed.json()["display_name"] == "Tên"
+    assert (await cloud.home(family.member, family.home))["role"] == "member"
+    # A role alone, as an app of 1.17 sends it, answers with the person as they were.
+    for role in ("admin", "owner"):
+        kept = await cloud.http.patch(path, json={"role": role}, headers=bearer(family.owner))
+        assert conforms(kept, "member") == changed.json()
 
 
 async def test_a_change_is_whole_or_not_at_all(cloud) -> None:
     family = await cloud.family()
     response = await cloud.http.patch(
         f"{family.path}/members/{family.ids['member']}",
-        json={"display_name": "Tên", "role": "admin"},
-        headers=bearer(family.admin),
+        json={"display_name": "Tên"},
+        headers=bearer(family.second),
     )
     problem(response, 403, "role_required")
     names = [each["display_name"] for each in await cloud.members(family.owner, family.home)]
     assert "Tên" not in names
 
 
-async def test_demoting_an_admin_revokes_the_invitations_they_made(cloud) -> None:
-    family = await cloud.family()
-    theirs = await cloud.invite(family.admin, family.home)
-    owners = await cloud.invite(family.owner, family.home)
-    response = await cloud.http.patch(
-        f"{family.path}/members/{family.ids['admin']}",
-        json={"role": "member"},
-        headers=bearer(family.owner),
-    )
-    assert response.status_code == 200
-    listed = await cloud.http.get(f"{family.path}/invitations", headers=bearer(family.owner))
-    assert [each["id"] for each in listed.json()["invitations"]] == [owners["id"]]
-    problem(await cloud.accept(family.outsider, theirs["code"]), 404, "invitation_invalid")
-
-
-async def test_keeping_an_admin_an_admin_revokes_nothing(cloud) -> None:
-    family = await cloud.family()
-    theirs = await cloud.invite(family.admin, family.home)
-    response = await cloud.http.patch(
-        f"{family.path}/members/{family.ids['admin']}",
-        json={"role": "admin"},
-        headers=bearer(family.owner),
-    )
-    assert response.status_code == 200
-    assert (await cloud.accept(family.outsider, theirs["code"])).status_code == 201
-
-
 @pytest.mark.parametrize(
     ("actor", "target", "allowed"),
     [
-        ("owner", "admin", True),
+        ("owner", "second", True),
         ("owner", "member", True),
         ("owner", "profile", True),
-        ("admin", "owner", False),
-        ("admin", "member", True),
-        ("admin", "profile", True),
         ("member", "owner", False),
-        ("member", "admin", False),
+        ("member", "second", False),
         ("member", "profile", False),
     ],
 )
@@ -391,21 +345,7 @@ async def test_who_may_remove_whom(cloud, actor: str, target: str, allowed: bool
         assert len(await cloud.members(family.owner, family.home)) == 4
 
 
-async def test_an_admin_does_not_remove_another_admin(cloud) -> None:
-    family = await cloud.family()
-    raised = await cloud.http.patch(
-        f"{family.path}/members/{family.ids['member']}",
-        json={"role": "admin"},
-        headers=bearer(family.owner),
-    )
-    assert raised.status_code == 200
-    response = await cloud.http.delete(
-        f"{family.path}/members/{family.ids['member']}", headers=bearer(family.admin)
-    )
-    problem(response, 403, "role_required")
-
-
-@pytest.mark.parametrize("person", ["admin", "member"])
+@pytest.mark.parametrize("person", ["second", "member"])
 async def test_leaving(cloud, person: str) -> None:
     family = await cloud.family()
     tokens = getattr(family, person)
@@ -427,16 +367,6 @@ async def test_the_owner_cannot_leave(cloud) -> None:
     )
     problem(response, 409, "owner_cannot_leave")
     assert len(await cloud.members(family.owner, family.home)) == 4
-
-
-async def test_removing_a_person_revokes_the_invitations_they_made(cloud) -> None:
-    family = await cloud.family()
-    theirs = await cloud.invite(family.admin, family.home)
-    response = await cloud.http.delete(
-        f"{family.path}/members/{family.ids['admin']}", headers=bearer(family.owner)
-    )
-    assert response.status_code == 204
-    problem(await cloud.accept(family.outsider, theirs["code"]), 404, "invitation_invalid")
 
 
 async def test_an_identifier_the_home_does_not_hold_answers_404(cloud) -> None:
@@ -471,14 +401,14 @@ async def test_another_module_learns_what_an_account_is_in_a_home(cloud) -> None
                 http=http,
             )
             home_id = uuid.UUID(family.home["id"])
-            for person, role, manages, name in (
-                ("owner", Role.OWNER, True, "Linh"),
-                ("admin", Role.ADMIN, True, "An"),
-                ("member", Role.MEMBER, False, "Minh"),
+            for person, role, name in (
+                ("owner", Role.OWNER, "Linh"),
+                ("second", Role.MEMBER, "An"),
+                ("member", Role.MEMBER, "Minh"),
             ):
                 account_id = uuid.UUID((await cloud.account(getattr(family, person)))["id"])
                 member_id = uuid.UUID(family.ids[person])
-                expected = Membership(member_id, role, manages, name)
+                expected = Membership(member_id, role, name)
                 assert await accounts.membership(account_id, home_id) == expected
             outsider = uuid.UUID((await cloud.account(family.outsider))["id"])
             assert await accounts.membership(outsider, home_id) is None

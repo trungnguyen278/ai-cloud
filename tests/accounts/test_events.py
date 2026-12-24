@@ -64,11 +64,11 @@ async def test_removing_a_person_tells_who_left_which_home(cloud) -> None:
 async def test_leaving_tells_it_too(cloud) -> None:
     family = await cloud.family()
     left = await cloud.http.delete(
-        f"{family.path}/members/{family.ids['admin']}", headers=bearer(family.admin)
+        f"{family.path}/members/{family.ids['second']}", headers=bearer(family.second)
     )
     assert left.status_code == 204
     [(kind, data)] = await cloud.events()
-    assert (kind, data["member_id"]) == (MemberRemoved.TYPE, family.ids["admin"])
+    assert (kind, data["member_id"]) == (MemberRemoved.TYPE, family.ids["second"])
 
 
 async def test_deleting_a_home_tells_which_home(cloud) -> None:

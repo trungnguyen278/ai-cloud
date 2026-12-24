@@ -14,7 +14,6 @@ from uuid import UUID
 
 from ai_cloud.devices.domain.link import Claim, Closed, Handing, Keeping, Record
 from ai_cloud.devices.domain.model import (
-    Access,
     Allowed,
     Answer,
     Challenge,
@@ -283,9 +282,9 @@ class People(Protocol):
         does not verify, or its session has ended."""
         ...
 
-    async def access(self, account_id: UUID, home_id: UUID) -> Access | None:
-        """What the account may do with the home's devices; ``None`` if it is not in the
-        home, or the home does not exist."""
+    async def in_home(self, account_id: UUID, home_id: UUID) -> bool:
+        """Whether the account is a person of the home, who manages its devices: the owner or
+        a member (the app API 1.18). ``False`` if the home does not exist."""
         ...
 
 

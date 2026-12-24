@@ -129,6 +129,8 @@ members = Table(
     UniqueConstraint("home_id", "account_id"),
     # A person with an account has a role; a profile has none.
     CheckConstraint("(account_id IS NULL) = (role IS NULL)", name="role_with_account"),
+    # The owner's or a member's (ai-platform ADR-0028): accounts_0008 made the admins members.
+    CheckConstraint("role IN ('owner', 'member')", name="role_known"),
     # A home has one owner at most: handing it over demotes the old one first.
     Index("ix_members_owner", "home_id", unique=True, postgresql_where=text("role = 'owner'")),
 )

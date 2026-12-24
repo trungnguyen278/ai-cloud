@@ -338,12 +338,17 @@ async def test_a_first_answer_goes_with_what_it_made(cloud) -> None:
 
 async def test_changing_a_home(cloud) -> None:
     family = await cloud.family()
-    for tokens, name in ((family.owner, "Của chủ nhà"), (family.admin, "Của quản trị")):
-        response = await cloud.http.patch(family.path, json={"name": name}, headers=bearer(tokens))
-        home = conforms(response, "home")
-        assert home["name"] == name
-        assert home["languages"] == HOME["languages"]
-        assert home["member_id"] == (await cloud.home(tokens, family.home))["member_id"]
+    # The home is its owner's to change (the app API 1.18).
+    refused = await cloud.http.patch(family.path, json={"name": "x"}, headers=bearer(family.second))
+    problem(refused, 403, "role_required")
+    name = "Của chủ nhà"
+    response = await cloud.http.patch(
+        family.path, json={"name": name}, headers=bearer(family.owner)
+    )
+    home = conforms(response, "home")
+    assert home["name"] == name
+    assert home["languages"] == HOME["languages"]
+    assert home["member_id"] == (await cloud.home(family.owner, family.home))["member_id"]
     response = await cloud.http.patch(
         family.path,
         json={"time_zone": "Asia/Bangkok", "languages": ["en"]},
@@ -351,8 +356,8 @@ async def test_changing_a_home(cloud) -> None:
     )
     home = conforms(response, "home")
     assert (home["time_zone"], home["languages"]) == ("Asia/Bangkok", ["en"])
-    assert home["name"] == "Của quản trị"
-    assert home["etag"] == 'W/"4"'
+    assert home["name"] == "Của chủ nhà"
+    assert home["etag"] == 'W/"3"'
 
 
 async def test_a_member_does_not_change_a_home(cloud) -> None:
@@ -447,6 +452,7 @@ async def test_a_home_the_account_is_not_in_answers_as_if_it_did_not_exist(cloud
 
 async def test_handing_a_home_over(cloud) -> None:
     family = await cloud.family()
+    invitation = await cloud.invite(family.owner, family.home)
     response = await cloud.http.post(
         f"{family.path}:transfer",
         json={"to_member_id": family.ids["member"], "id_token": await cloud.id_token()},
@@ -454,7 +460,7 @@ async def test_handing_a_home_over(cloud) -> None:
     )
     assert response.status_code == 200, response.text
     home = conforms(response, "home")
-    assert (home["role"], home["member_id"]) == ("admin", family.ids["owner"])
+    assert (home["role"], home["member_id"]) == ("member", family.ids["owner"])
     assert home["etag"] == 'W/"2"'
     new_owner = await cloud.home(family.member, family.home)
     assert (new_owner["role"], new_owner["etag"]) == ("owner", 'W/"2"')
@@ -462,11 +468,13 @@ async def test_handing_a_home_over(cloud) -> None:
         each["id"]: each.get("role") for each in await cloud.members(family.owner, family.home)
     }
     assert roles == {
-        family.ids["owner"]: "admin",
-        family.ids["admin"]: "admin",
+        family.ids["owner"]: "member",
+        family.ids["second"]: "member",
         family.ids["member"]: "owner",
         family.ids["profile"]: None,
     }
+    # It revokes the home's open invitations, which only the old owner made (the app API 1.18).
+    problem(await cloud.accept(family.outsider, invitation["code"]), 404, "invitation_invalid")
     # The old owner can leave now; the new one cannot.
     left = await cloud.http.delete(
         f"{family.path}/members/{family.ids['owner']}", headers=bearer(family.owner)
@@ -494,18 +502,18 @@ async def test_the_new_owner_can_hand_the_home_back(cloud) -> None:
         )
         assert response.status_code == 200, response.text
     assert (await cloud.home(family.owner, family.home))["role"] == "owner"
-    assert (await cloud.home(family.member, family.home))["role"] == "admin"
+    assert (await cloud.home(family.member, family.home))["role"] == "member"
 
 
 async def test_only_the_owner_hands_a_home_over(cloud) -> None:
     family = await cloud.family()
     for tokens, email in (
-        (family.admin, "an@example.com"),
+        (family.second, "an@example.com"),
         (family.member, "minh@example.com"),
     ):
         response = await cloud.http.post(
             f"{family.path}:transfer",
-            json={"to_member_id": family.ids["admin"], "id_token": await cloud.id_token(email)},
+            json={"to_member_id": family.ids["second"], "id_token": await cloud.id_token(email)},
             headers=bearer(tokens),
         )
         problem(response, 403, "role_required")
@@ -613,7 +621,7 @@ async def test_deleting_a_home(cloud) -> None:
 
 async def test_a_home_is_deleted_only_by_its_owner(cloud) -> None:
     family = await cloud.family()
-    for tokens, email in ((family.admin, "an@example.com"), (family.member, "minh@example.com")):
+    for tokens, email in ((family.second, "an@example.com"), (family.member, "minh@example.com")):
         response = await cloud.http.post(
             f"{family.path}:delete",
             json={"id_token": await cloud.id_token(email)},
@@ -630,7 +638,7 @@ async def test_a_home_is_deleted_only_by_its_last_person_with_an_account(cloud) 
         f"{family.path}:delete", json=delete, headers=bearer(family.owner)
     )
     problem(response, 409, "owns_home_with_members")
-    for person in ("admin", "member"):
+    for person in ("second", "member"):
         removed = await cloud.http.delete(
             f"{family.path}/members/{family.ids[person]}", headers=bearer(family.owner)
         )
@@ -680,35 +688,24 @@ async def test_the_owner_of_a_home_with_others_cannot_delete_their_account(cloud
 
 async def test_a_person_with_an_account_leaves_homes_they_do_not_own(cloud) -> None:
     family = await cloud.family()
-    invitation = await cloud.invite(family.admin, family.home)
-    response = await delete_account(cloud, family.admin, "an@example.com")
+    response = await delete_account(cloud, family.second, "an@example.com")
     assert response.status_code == 204, response.text
     names = [each["display_name"] for each in await cloud.members(family.owner, family.home)]
     assert names == ["Linh", "Minh", "Bà"]
-    # What that person made went with them.
-    problem(
-        await cloud.http.post(
-            "/app/v1/invitations:lookup",
-            json={"code": invitation["code"]},
-            headers=bearer(family.outsider),
-        ),
-        404,
-        "invitation_invalid",
-    )
 
 
 async def test_handing_the_home_over_clears_the_way_to_delete_the_account(cloud) -> None:
     family = await cloud.family()
     transferred = await cloud.http.post(
         f"{family.path}:transfer",
-        json={"to_member_id": family.ids["admin"], "id_token": await cloud.id_token()},
+        json={"to_member_id": family.ids["second"], "id_token": await cloud.id_token()},
         headers=bearer(family.owner),
     )
     assert transferred.status_code == 200, transferred.text
     response = await delete_account(cloud, family.owner, "linh@example.com")
     assert response.status_code == 204, response.text
-    assert (await cloud.home(family.admin, family.home))["role"] == "owner"
-    assert len(await cloud.members(family.admin, family.home)) == 3
+    assert (await cloud.home(family.second, family.home))["role"] == "owner"
+    assert len(await cloud.members(family.second, family.home)) == 3
 
 
 async def test_deleting_an_account_races_nothing_into_a_deadlock(make_cloud) -> None:
@@ -767,7 +764,7 @@ async def test_the_example_runs_as_it_says(make_cloud) -> None:
         "The second person opens it": "minh",
         "Someone else": "bao",
         "The owner sees": "linh",
-        "The new admin": "minh",
+        "The second person, a member": "minh",
         "The owner tries": "linh",
         "So the owner": "linh",
         "The second person, now": "minh",

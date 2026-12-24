@@ -14,7 +14,6 @@ from ai_cloud.accounts.domain.model import (
     Member,
     MemberChanges,
     NewHome,
-    Role,
     join_url,
 )
 from ai_cloud.accounts.routes.http import call
@@ -142,10 +141,7 @@ def home_routes(service: HomesService, Authenticated: Any, pages: str) -> APIRou
         home_id: str, member_id: str, request: Request, principal: Authenticated
     ) -> Response:
         body = await json_body(request, schemas["member_update"])
-        role = body.get("role")
-        changes = MemberChanges(
-            kept_name(body, "display_name"), None if role is None else Role(role)
-        )
+        changes = MemberChanges(kept_name(body, "display_name"))
         member = await call(
             service.update_member(
                 principal, item_id(home_id), item_id(member_id), changes, condition(request, body)
