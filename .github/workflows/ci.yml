@@ -26,7 +26,7 @@ jobs:
           submodules: true  # ai-platform, at platform/: the protocols
       # uv, then Python as .python-version says. Pinned by commit, as setup-uv asks: it
       # publishes no major tag.
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
       - name: Install, exactly as uv.lock has it
         run: uv sync --locked
       # For the tests of the cloud's client of LiveKit (tests/rooms.py), as ai-robot's CI runs
