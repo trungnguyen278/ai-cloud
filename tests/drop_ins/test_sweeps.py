@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 """What the worker does for Drop In (docs/decisions/0016-sweeps.md,
 docs/decisions/0021-livekit-rooms.md): each end has the device's session checked and closes the
-room, and the sweeps end or forget the Drop Ins that nothing holds any more, and nothing else."""
+room, and the sweeps end or forget the Drop Ins that nothing holds any more, and the records past
+their time, and nothing else."""
 
 import asyncio
 import uuid
@@ -19,6 +20,7 @@ from sqlalchemy import text
 from ai_cloud.devices.api import EndReason
 from ai_cloud.drop_ins.adapters.postgres import PostgresStore
 from ai_cloud.drop_ins.domain.events import DropInEnded
+from ai_cloud.drop_ins.domain.model import DropIn
 from ai_cloud.drop_ins.service import Closings, Sweeps
 from ai_cloud.shared.database import create_engine
 from ai_cloud.shared.events import Event
@@ -132,6 +134,75 @@ async def test_the_drop_ins_that_ended_before_their_device_joined_go_past_their_
     assert await why(cloud, recent) == "error"
     # A record goes after drop_in_retention, which this sweep does not read.
     assert await why(cloud, record) == "error"
+
+
+async def aged(cloud: Cloud, drop_in: DropIn, end_time: datetime) -> None:
+    await cloud.sql(
+        "UPDATE drop_ins.drop_ins SET end_time = :end_time WHERE id = :id",
+        end_time=end_time,
+        id=drop_in.id,
+    )
+
+
+async def test_the_records_go_past_drop_in_retention(cloud, store) -> None:
+    """Counted from their end, the oldest first, a batch at a time: one a minute short of it
+    stays, and so do those under way, and those that ended before their device joined, which
+    are no record and go sooner (the app API 1.17, Dropping in: "Each goes after
+    drop_in_retention"; PRIV-4)."""
+    sweeps = sweeping(cloud, store, Registry(), Rooms())
+    old, older, recent, live = [await added(store) for _ in range(4)]
+    unstarted = await added(store, started=False)
+    moment = datetime.now(UTC)
+    async with store.transaction() as transaction:
+        for drop_in in (old, older, recent, unstarted):
+            assert await transaction.end(drop_in.id, EndReason.USER, moment)
+    past = moment - timedelta(seconds=cloud.settings.drop_ins.drop_in_retention)
+    await aged(cloud, old, past - timedelta(seconds=1))
+    await aged(cloud, older, past - timedelta(days=1))
+    await aged(cloud, recent, past + timedelta(minutes=1))
+    await aged(cloud, unstarted, past - timedelta(days=1))
+    assert await sweeps.records(1) == 1
+    assert await why(cloud, older) == "gone"
+    assert await why(cloud, old) == "user"
+    assert await sweeps.records(1000) == 1
+    assert await sweeps.records(1000) == 0
+    assert [await why(cloud, each) for each in (old, recent, live, unstarted)] == [
+        "gone",
+        "user",
+        None,
+        "user",
+    ]
+
+
+@pytest.mark.parametrize("lock", ["FOR UPDATE", "FOR KEY SHARE"])
+async def test_the_records_sweep_skips_what_another_transaction_holds(cloud, store, lock) -> None:
+    """A record that a deletion holds, or another transaction with the weakest lock that the
+    sweep's own conflicts with, is left to a later pass, without a wait
+    (docs/decisions/0016-sweeps.md)."""
+    sweeps = sweeping(cloud, store, Registry(), Rooms())
+    held, free = await added(store), await added(store)
+    moment = datetime.now(UTC)
+    async with store.transaction() as transaction:
+        for drop_in in (held, free):
+            assert await transaction.end(drop_in.id, EndReason.USER, moment)
+    past = moment - timedelta(seconds=cloud.settings.drop_ins.drop_in_retention)
+    for drop_in in (held, free):
+        await aged(cloud, drop_in, past - timedelta(seconds=1))
+    engine = create_engine(cloud.database, cloud.settings.database, "ai-cloud tests")
+    try:
+        async with engine.connect() as holder:
+            await holder.begin()
+            await holder.execute(
+                text(f"SELECT 1 FROM drop_ins.drop_ins WHERE id = :id {lock}"),
+                {"id": held.id},
+            )
+            assert await asyncio.wait_for(sweeps.records(1000), 5) == 1
+            await holder.rollback()
+    finally:
+        await engine.dispose()
+    assert (await why(cloud, held), await why(cloud, free)) == ("user", "gone")
+    assert await sweeps.records(1000) == 1
+    assert await why(cloud, held) == "gone"
 
 
 @pytest.mark.parametrize("limit", [1, 1000])

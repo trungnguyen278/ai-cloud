@@ -14,7 +14,7 @@ Each significant decision is a short file: context, decision, alternatives consi
 | [0004](0004-hosting.md) | Hosting: one machine at home behind a tunnel, LiveKit Cloud for media | Accepted | 2026-10-28 |
 | [0007](0007-media-at-home.md) | Media at home: devices at home talk through a LiveKit server at home | Proposed | 2026-10-29 |
 | [0008](0008-data-and-tokens.md) | Data and tokens: SQLAlchemy Core on asyncpg, Alembic, Redis, and PyJWT | Accepted | 2026-11-01 |
-| [0009](0009-domain-events.md) | Domain events: an outbox in each module, relayed by the worker to Redis Streams | Accepted | 2026-11-05 |
+| [0009](0009-domain-events.md) | Domain events: an outbox in each module, relayed by the worker to Redis Streams | Accepted; amended by 0022 | 2026-11-05 |
 | [0010](0010-device-registrations.md) | Registering devices: challenges in PostgreSQL, used in the registration's transaction | Accepted | 2026-11-05 |
 | [0011](0011-control-channels.md) | The devices' control channels: sessions in the replica that holds them, presence and hints in Redis, and checks against the registry | Accepted; revised for the cloud link 3.1, 3.2, 3.3, 3.10 and 3.11; amended by 0012 and 0013 (3.7) | 2026-11-11 |
 | [0012](0012-what-one-device-can-exhaust.md) | What one device can exhaust: frames bounded below the session, connections cut once closed, handshakes counted once their token verifies, and reading bounded by length | Accepted; revised for the cloud link 3.11 | 2026-11-21 |
@@ -26,4 +26,5 @@ Each significant decision is a short file: context, decision, alternatives consi
 | [0018](0018-deployment-hardening.md) | The deployment, hardened: read-only containers with file secrets, a worker's heartbeat, pinned images that Dependabot renews, and a CI job that upgrades over rows | Accepted | 2026-12-23 |
 | [0019](0019-what-a-request-may-bring.md) | What a request may bring: its head bounded in the api's own HTTP protocol, its body in the app | Accepted | 2026-12-23 |
 | [0020](0020-drop-in.md) | Drop In in the cloud: its own module, the service's switch in PostgreSQL, the device's setting in the registry | Accepted | 2026-12-23 |
-| [0021](0021-livekit-rooms.md) | Drop In's rooms: one LiveKit room for each, made and closed by the cloud, a token for each participant, the device's join seen through the server API | Accepted | 2026-12-24 |
+| [0021](0021-livekit-rooms.md) | Drop In's rooms: one LiveKit room for each, made and closed by the cloud, a token for each participant, the device's join seen through the server API | Accepted; amended by 0022 | 2026-12-24 |
+| [0022](0022-drop-in-records.md) | Drop In's ends from the accounts, and its records: each session's end told as an event, the records served to the home and swept after `drop_in_retention` | Accepted | 2026-12-24 |

@@ -2,7 +2,8 @@
 """What Drop In forgets as a home goes: all its Drop Ins, each record and each under way, which
 goes with an end's event, "all go with the home" (the app API 1.17, Dropping in; PRIV-4;
 docs/decisions/0021-livekit-rooms.md); a request in flight as its home goes, which keeps
-nothing; and the order in which a statement that holds many Drop Ins holds them."""
+nothing, nor one in flight as the session of the person's app ends; and the order in which
+a statement that holds many Drop Ins holds them."""
 
 import asyncio
 import uuid
@@ -26,7 +27,7 @@ from ai_cloud.accounts.api import HomeDeleted
 from ai_cloud.devices.api import ConversationStart, EndReason, Reply, Target
 from ai_cloud.drop_ins.adapters.postgres import PostgresStore
 from ai_cloud.drop_ins.api import DropIns
-from ai_cloud.drop_ins.domain.errors import NotFound
+from ai_cloud.drop_ins.domain.errors import NotFound, Unauthenticated
 from ai_cloud.drop_ins.domain.model import Person, Principal
 from ai_cloud.drop_ins.service import DropInsService, Forgetting
 from ai_cloud.entry.worker import WorkerSecrets, serve
@@ -39,6 +40,8 @@ pytestmark = pytest.mark.anyio
 # The name in PostgreSQL of the connections that forget, so that a test sees them wait.
 FORGETTING = "ai-cloud tests forgetting"
 FORGOTTEN = "a deleted home's Drop Ins are forgotten"
+# The person and the session of the Drop Ins whose locks a test sees.
+MEMBER, SESSION = uuid.uuid7(), uuid.uuid7()
 
 
 @pytest.fixture
@@ -153,17 +156,33 @@ async def end_all(store: PostgresStore, _home_id: UUID) -> None:
         await transaction.end_all(EndReason.NOT_ALLOWED, datetime.now(UTC))
 
 
-@pytest.mark.parametrize("holding", [forget_home, end_all], ids=["home", "switch"])
+async def end_member(store: PostgresStore, home_id: UUID) -> None:
+    async with store.transaction() as transaction:
+        await transaction.end_member(home_id, MEMBER, EndReason.NOT_ALLOWED, datetime.now(UTC))
+
+
+async def end_session(store: PostgresStore, _home_id: UUID) -> None:
+    async with store.transaction() as transaction:
+        await transaction.end_session(SESSION, EndReason.NOT_ALLOWED, datetime.now(UTC))
+
+
+@pytest.mark.parametrize(
+    "holding",
+    [forget_home, end_all, end_member, end_session],
+    ids=["home", "switch", "person", "session"],
+)
 async def test_a_statement_holds_its_drop_ins_in_the_order_of_their_ids(
     cloud, engine, holding
 ) -> None:
-    """A home's deletion and the switch's turn off; written in the reverse order, so that a
-    scan finds the largest first."""
+    """A home's deletion, the switch's turn off, a person's leaving and a session's end;
+    written in the reverse order, so that a scan finds the largest first."""
     store = PostgresStore(engine)
     home_id = uuid.uuid7()
     ids = sorted(uuid.uuid7() for _ in range(3))
     for drop_in_id in reversed(ids):
-        await added(store, home_id=home_id, drop_in_id=drop_in_id)
+        await added(
+            store, home_id=home_id, drop_in_id=drop_in_id, member_id=MEMBER, session_id=SESSION
+        )
     smallest, largest = ids[0], ids[-1]
     elsewhere = create_engine(cloud.database, cloud.settings.database, FORGETTING)
     try:
@@ -189,19 +208,25 @@ async def test_a_statement_holds_its_drop_ins_in_the_order_of_their_ids(
     )
 
 
-# A request in flight as its home goes.
+# A request in flight as its home, or the session of the person's app, goes.
 
 
 @dataclass
 class Leaving:
-    """The accounts, as the home goes between a request's first check of its person and the
-    check once its Drop In is stored."""
+    """The accounts, as the home goes, or the session of the person's app ends if
+    ``session_ends``, between a request's first check of its person and the check once its
+    Drop In is stored."""
 
     found: Person
+    session_ends: bool
     asked: int = 0
+    authenticated: int = 0
 
     async def principal(self, access_token: str) -> Principal:
-        raise AssertionError("no Drop In ended, so no access token is read again")
+        self.authenticated += 1
+        if self.session_ends:
+            raise Unauthenticated("the session has ended")
+        return Principal(uuid.uuid7(), uuid.uuid7())
 
     async def person(self, account_id: UUID, home_id: UUID) -> Person | None:
         self.asked += 1
@@ -225,12 +250,21 @@ class Devices:
         raise AssertionError("the device is asked nothing")
 
 
-async def test_a_drop_in_asked_for_as_its_home_goes_is_not_kept(cloud, engine) -> None:
-    """Its person is checked again once it is stored: the home's deletion either finds it, or
-    came before that check, which forgets it, and the device is asked nothing (PRIV-4)."""
+@pytest.mark.parametrize(
+    ("session_ends", "problem", "asked"),
+    [(False, NotFound, 2), (True, Unauthenticated, 1)],
+    ids=["home", "session"],
+)
+async def test_a_drop_in_asked_for_as_its_home_goes_is_not_kept(
+    cloud, engine, session_ends, problem, asked
+) -> None:
+    """The session of the person's app, and their person, are checked again once it is
+    stored: the home's deletion, or the session's end, either finds it, or came before that
+    check, which forgets it, and the device is asked nothing (PRIV-4)."""
     await DropIns(engine, rooms=None).turn(True)
     device_id = uuid.uuid7()
-    leaving = Leaving(Person(uuid.uuid7(), "Linh", manages=False))
+    found = Person(uuid.uuid7(), "Linh", manages=False, owns=False)
+    leaving = Leaving(found, session_ends)
     takes = Target(device_id, "Bi", takes=True, on=True, allowed=True, connection=uuid.uuid7())
     devices = Devices(takes)
     rooms = Rooms()
@@ -245,9 +279,9 @@ async def test_a_drop_in_asked_for_as_its_home_goes_is_not_kept(cloud, engine) -
     )
     principal = Principal(uuid.uuid7(), uuid.uuid7())
     key = IdempotencyKey(uuid.uuid7(), b"a request")
-    with pytest.raises(NotFound):
+    with pytest.raises(problem):
         await service.start("an access token", principal, uuid.uuid7(), device_id, key)
-    assert leaving.asked == 2
+    assert (leaving.authenticated, leaving.asked) == (1, asked)
     assert (devices.sent, rooms.opened, rooms.tokens) == ([], [], [])
     [[kept]] = await cloud.sql("SELECT count(*) FROM drop_ins.drop_ins")
     assert kept == 0

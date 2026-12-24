@@ -23,7 +23,8 @@ class State(StrEnum):
     LIVE = "live"
     # It ended, once under way: a record.
     ENDED = "ended"
-    # It ended before the device joined: no record.
+    # It ended before the device joined, or its record was deleted: no record, but its end,
+    # which the device's session reads until the sweep forgets it.
     UNSTARTED = "unstarted"
 
 
@@ -103,6 +104,8 @@ class Person:
     display_name: str
     # Whether they may end and read every Drop In of the home: its owner and its admins.
     manages: bool
+    # Whether they own the home, and alone delete its records (PRIV-4).
+    owns: bool
 
 
 def device_identity(device_id: UUID) -> str:

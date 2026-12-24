@@ -7,10 +7,10 @@ and which their sessions ask what conversations they hold, and tell how the devi
 It serves ``DropIns.router``, the app API's Drop Ins, made once the devices are, since a Drop
 In opens through them. ``ai-cloud drop-in`` turns the switch, and the admin page's control turns
 it through the same ``DropIns.turn``; ``ai-cloud migrate`` runs ``MIGRATIONS``. The worker runs
-``consumers``, which close the room of each Drop In that ends and forget a deleted home's
-Drop Ins, and ``sweeps``. Each takes the
-LiveKit server's rooms, or None when the deployment names no server: the service then allows no
-Drop In, whatever its switch.
+``consumers``, which close the room of each Drop In that ends, end those of a person who left
+a home and of a session that ended, and forget a deleted home's Drop Ins, and ``sweeps``. Each
+takes the LiveKit server's rooms, or None when the deployment names no server: the service then
+allows no Drop In, whatever its switch.
 """
 
 from collections.abc import Collection
@@ -20,7 +20,7 @@ from fastapi import APIRouter
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from ai_cloud.accounts.api import Accounts, HomeDeleted
+from ai_cloud.accounts.api import Accounts, HomeDeleted, MemberRemoved, SessionEnded
 from ai_cloud.devices.api import Devices, Held, Registry
 from ai_cloud.drop_ins.adapters.accounts import AccountsPeople
 from ai_cloud.drop_ins.adapters.postgres import PostgresStore
@@ -31,6 +31,7 @@ from ai_cloud.drop_ins.routes import router
 from ai_cloud.drop_ins.service import (
     Closings,
     DropInsService,
+    Endings,
     Forgetting,
     HeldDropIns,
     Sweeps,
@@ -107,11 +108,15 @@ class DropIns:
 
 def consumers(engine: AsyncEngine, redis: Redis, rooms: Rooms | None) -> list[Consumer]:
     """What Drop In does with events, in the worker: each Drop In that ends has its device's
-    session checked, and its room closed; a deleted home's Drop Ins go, as PRIV-4 says."""
+    session checked, and its room closed; those of a person who left a home, and of a session
+    of an app that ended, end; a deleted home's Drop Ins go, as PRIV-4 says."""
     closings = Closings(rooms, Registry(engine, redis))
+    endings = Endings(PostgresStore(engine))
     forgetting = Forgetting(PostgresStore(engine))
     return [
         Consumer("drop_ins.room_closings", {DropInEnded.TYPE: closings.drop_in_ended}),
+        Consumer("drop_ins.member_removals", {MemberRemoved.TYPE: endings.member_removed}),
+        Consumer("drop_ins.session_ends", {SessionEnded.TYPE: endings.session_ended}),
         Consumer("drop_ins.home_deletions", {HomeDeleted.TYPE: forgetting.home_deleted}),
     ]
 
@@ -120,12 +125,13 @@ def sweeps(
     settings: DropInsSettings, engine: AsyncEngine, redis: Redis, rooms: Rooms | None
 ) -> list[Sweep]:
     """What the worker sweeps of Drop In's data: the Drop Ins that no request waits for any
-    more, those that ended before their device joined once past their time, and those that
-    nothing holds any more."""
+    more, those that ended before their device joined once past their time, those that
+    nothing holds any more, and the records past drop_in_retention."""
     sweeping = Sweeps(settings, PostgresStore(engine), Registry(engine, redis), rooms)
     every = settings.sweeps
     return [
         Sweep("drop_ins.abandoned", every.abandoned, sweeping.abandoned),
         Sweep("drop_ins.unstarted", every.unstarted, sweeping.unstarted),
         Sweep("drop_ins.orphans", every.orphans, sweeping.orphans),
+        Sweep("drop_ins.records", every.records, sweeping.records),
     ]

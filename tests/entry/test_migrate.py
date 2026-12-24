@@ -16,6 +16,7 @@ from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from sqlalchemy import Column, Connection, Text, inspect, text
+from sqlalchemy.schema import CreateIndex
 
 from ai_cloud.accounts.db.tables import MIGRATIONS as ACCOUNTS
 from ai_cloud.devices.db.tables import MIGRATIONS as DEVICES
@@ -118,8 +119,42 @@ NEWEST = {
         "devices_0009",
     ),
     UPDATES.schema: (["alembic_version", "link_lowests", "software_lowests"], "updates_0001"),
-    DROP_INS.schema: (["alembic_version", "drop_ins", "outbox", "switch"], "drop_ins_0002"),
+    DROP_INS.schema: (["alembic_version", "drop_ins", "outbox", "switch"], "drop_ins_0003"),
 }
+
+
+def _predicates(
+    module: Migrations,
+) -> Callable[[Connection], tuple[dict[str, str], dict[str, str]]]:
+    """What reads the predicates of a module's partial indexes, as PostgreSQL writes them: as
+    migrated, and as its tables declare them, each built anew as a twin to be read."""
+
+    def predicates(connection: Connection) -> dict[str, str]:
+        rows = connection.execute(
+            text(
+                "SELECT c.relname, pg_get_expr(i.indpred, i.indrelid) FROM pg_index i"
+                " JOIN pg_class c ON c.oid = i.indexrelid"
+                " JOIN pg_namespace n ON n.oid = c.relnamespace"
+                " WHERE n.nspname = :schema AND i.indpred IS NOT NULL"
+            ),
+            {"schema": module.schema},
+        )
+        return {name: predicate for name, predicate in rows}
+
+    def read(connection: Connection) -> tuple[dict[str, str], dict[str, str]]:
+        migrated, declared = predicates(connection), {}
+        for table in module.metadata.tables.values():
+            for index in table.indexes:
+                if index.dialect_options["postgresql"]["where"] is None:
+                    continue
+                statement = str(CreateIndex(index).compile(dialect=connection.dialect))
+                connection.execute(text(statement.replace(f" {index.name} ON ", " twin ON ", 1)))
+                twin = predicates(connection)["twin"]
+                connection.execute(text(f"DROP INDEX {module.schema}.twin"))
+                declared[str(index.name)] = twin
+        return migrated, declared
+
+    return read
 
 
 def test_every_module_migrates_to_what_its_tables_declare(
@@ -145,6 +180,18 @@ def test_every_module_migrates_to_what_its_tables_declare(
     asyncio.run(migrate(fresh, settings))
     for module in MODULES:
         assert _on(fresh, settings, _state(module))[2] == [NEWEST[module.schema][1]]
+
+
+def test_each_partial_index_keeps_the_predicate_that_its_tables_declare(
+    fresh: str, settings: DatabaseSettings
+) -> None:
+    """Alembic's comparison leaves an index's WHERE out: a migration that left it out passed
+    the test above. PostgreSQL writes both predicates, which then match however each is
+    spelt."""
+    asyncio.run(migrate(fresh, settings))
+    for module in MODULES:
+        migrated, declared = _on(fresh, settings, _predicates(module))
+        assert migrated == declared, module.schema
 
 
 def test_a_device_registered_before_names_has_no_name(

@@ -2,9 +2,11 @@
 """The specification's examples at the pin, and the tests that replay each: every example is
 replayed, or left out with the reason, beside the test that would replay it."""
 
+import json
 import re
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from ai_cloud.shared.protocols import platform_dir
 
@@ -28,3 +30,11 @@ def unaccounted(
         if not source.is_file() or not defined.search(source.read_text(encoding="utf-8")):
             wrong.append(f"{name}: no test {test}")
     return wrong
+
+
+def steps(protocol: str, name: str) -> list[dict[str, Any]]:
+    """The steps of ``protocol``'s example ``name`` that a side says."""
+    path = platform_dir() / protocol / "examples" / name
+    return [
+        step for step in json.loads(path.read_text(encoding="utf-8"))["messages"] if "from" in step
+    ]

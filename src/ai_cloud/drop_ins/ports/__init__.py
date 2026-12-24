@@ -81,6 +81,29 @@ class Transaction(Protocol):
         """End every Drop In that has not ended, for ``reason``, at ``now``; how many."""
         ...
 
+    async def end_member(self, home_id: UUID, member_id: UUID, reason: str, now: datetime) -> int:
+        """End every Drop In of the home that its person ``member_id`` asked for and that has
+        not ended, for ``reason``, at ``now``; how many."""
+        ...
+
+    async def end_session(self, session_id: UUID, reason: str, now: datetime) -> int:
+        """End every Drop In that the session ``session_id`` of an app asked for and that has
+        not ended, for ``reason``, at ``now``; how many."""
+        ...
+
+    async def records(
+        self, home_id: UUID, *, member_id: UUID | None, before: UUID | None, limit: int
+    ) -> list[DropIn]:
+        """Up to ``limit`` of the home's records, and Drop Ins under way, those of the person
+        ``member_id`` alone if given, newest first, from the one before ``before``."""
+        ...
+
+    async def delete_record(self, drop_in_id: UUID, reason: str, now: datetime) -> bool:
+        """Delete the record of ``drop_in_id``, ending it first, for ``reason``, at ``now``, if
+        it is under way; whether it was there. Its row stays, as no record, for its device's
+        session to read why it ended, until ``unstarted_retention``."""
+        ...
+
     async def hold_unended(self, drop_in_ids: Collection[UUID]) -> set[UUID]:
         """Hold those of ``drop_in_ids`` that have not ended, and that no other transaction
         holds, until this one ends: those held."""
@@ -107,6 +130,10 @@ class Transaction(Protocol):
     async def sweep_unstarted(self, *, before: datetime, limit: int) -> int:
         """Forget at most ``limit`` of the Drop Ins that ended before ``before`` and never
         started; how many."""
+        ...
+
+    async def sweep_records(self, *, before: datetime, limit: int) -> int:
+        """Forget at most ``limit`` of the records that ended before ``before``; how many."""
         ...
 
     async def unended(self, *, after: UUID | None, limit: int) -> list[DropIn]:

@@ -403,6 +403,11 @@ abandoned_after = 60
 # An hour: a device ends a Drop In that it holds after its longest, whatever the cloud does
 # (platform/protocols/cloud/README.md, Ending).
 unstarted_retention = 3600
+# Seconds the cloud keeps the record of a Drop In once it ended, the app API's
+# drop_in_retention, which it states (PRIV-4; platform/protocols/app/README.md, Settings):
+# 90 days, its starting point, as Alexa's history keeps "Calls and Drop Ins up to the last
+# 90 days" (ai-platform's ADR-0027, decision 7.3). A record goes with its home sooner.
+drop_in_retention = 7776000
 
 [drop_ins.sweeps]
 # Seconds between two of each of the worker's sweeps of Drop In.
@@ -414,6 +419,8 @@ unstarted = 3600
 # Those that nothing holds any more: on a device that its home no longer holds, and under way
 # in a room that LiveKit closed. Every minute: a minute more of a record under way.
 orphans = 60
+# The records past drop_in_retention: every hour, as the devices' sweeps.
+records = 3600
 
 [updates]
 # The update channels' files, which the cloud reads to tell each device of the release that

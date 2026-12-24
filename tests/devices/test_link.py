@@ -23,6 +23,7 @@ import pytest
 import redis.asyncio
 from app_api import Cloud, bearer, conforms, problem
 from device import Device
+from examples import steps
 from link import (
     DEEP,
     PATH,
@@ -62,7 +63,6 @@ from ai_cloud.entry import websocket
 from ai_cloud.entry.api import ApiServer, server_config
 from ai_cloud.shared.database import create_engine
 from ai_cloud.shared.events import Event
-from ai_cloud.shared.protocols import platform_dir
 from ai_cloud.updates.api import Updates
 
 pytestmark = pytest.mark.anyio
@@ -1929,19 +1929,11 @@ async def turned(cloud: Cloud, on: bool) -> None:
         await drop_ins.turn(on)
 
 
-def steps(protocol: str, name: str) -> list[dict[str, Any]]:
-    """The steps of ``protocol``'s example ``name`` that a side says."""
-    path = platform_dir() / protocol / "examples" / name
-    return [
-        step for step in json.loads(path.read_text(encoding="utf-8"))["messages"] if "from" in step
-    ]
-
-
 async def test_the_drop_in_examples_setting_runs_as_they_say(cloud) -> None:
     """The app's example of a Drop In and the cloud link's, as far as the setting goes: the
-    owner reads the robot's, off, and turns it on through its control channel (the app API
-    1.17, the cloud link 3.15, examples/drop-in.json). Their Drop Ins come with ADR-0027's
-    part B."""
+    owner reads the robot's, off, and turns it on through its control channel, then its
+    privacy class and the switch take it away (the app API 1.17, the cloud link 3.15,
+    examples/drop-in.json). drop_ins/test_drop_ins.py replays them whole."""
     app = steps("app", "drop-in.json")
     said = [step["message"] for step in steps("cloud", "drop-in.json") if "message" in step]
     tokens, home, device = await registered(cloud)

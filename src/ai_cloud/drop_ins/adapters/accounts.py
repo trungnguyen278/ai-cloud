@@ -4,7 +4,7 @@ talk)."""
 
 from uuid import UUID
 
-from ai_cloud.accounts.api import Accounts
+from ai_cloud.accounts.api import Accounts, Role
 from ai_cloud.accounts.api import Unauthenticated as AccountUnauthenticated
 from ai_cloud.drop_ins.domain.errors import Unauthenticated
 from ai_cloud.drop_ins.domain.model import Person, Principal
@@ -26,5 +26,10 @@ class AccountsPeople:
         if membership is None:
             return None
         # The owner and the admins end and read every Drop In of the home (the app API 1.17,
-        # Dropping in): those who manage it.
-        return Person(membership.member_id, membership.display_name, membership.manages)
+        # Dropping in): those who manage it. The owner alone deletes a record.
+        return Person(
+            membership.member_id,
+            membership.display_name,
+            manages=membership.manages,
+            owns=membership.role is Role.OWNER,
+        )

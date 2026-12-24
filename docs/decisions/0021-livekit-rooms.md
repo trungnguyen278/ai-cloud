@@ -2,6 +2,7 @@
 
 - **Status:** Accepted, 2026-12-24: technical decisions delegated to the assistant by the coordinator's brief on Drop In, part B, within ai-platform's [ADR-0027](https://github.com/trungnguyen278/ai-platform/blob/main/docs/decisions/0027-drop-in.md), and this repository's [ADR-0003](0003-conversation-pipeline.md) and [ADR-0004](0004-hosting.md), which bring LiveKit in for the conversations' sound.
 - **Date:** 2026-12-24
+- **Amended by:** [ADR-0022](0022-drop-in-records.md), which makes part B's last decisions, those that the context and the consequences left to later pull requests: the Drop Ins that the accounts end, as a person leaves the home or a session of their app ends; the records' API; `drop_in_retention`; and the announcement of the app API 1.17.
 
 ## Context
 

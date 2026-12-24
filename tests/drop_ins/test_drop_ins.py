@@ -1,24 +1,33 @@
 # SPDX-License-Identifier: MIT
 """Dropping in, as the app asks for it and a robot of the cloud link 3.15 takes it (the app API
 1.17, Dropping in; the cloud link 3.15, Drop In and Ending; docs/decisions/0021-livekit-rooms.md):
-each answer, each problem in the app API's order, and each end that the protocols list, with
-rooms kept in memory (tests/rooms.py), which the tests say who joined."""
+each answer, each problem in the app API's order, each end that the protocols list, the
+records, read and deleted, and the examples whole, with rooms kept in memory (tests/rooms.py),
+which the tests say who joined."""
 
 import asyncio
+import json
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx2
 import pytest
 from app_api import Cloud, Family, bearer, conforms, once, problem
 from device import Device
-from drop_in_rows import ends_written
+from drop_in_rows import added, ends_written
+from examples import steps
 from link import Link, linked, served, token
 from rooms import URL, Rooms
 from sqlalchemy import text
 
+from ai_cloud.accounts.api import MemberRemoved, SessionEnded
+from ai_cloud.drop_ins.adapters.postgres import PostgresStore
 from ai_cloud.drop_ins.api import DropIns
+from ai_cloud.drop_ins.service import Endings
+from ai_cloud.shared.app_api import PAGE_SIZE_MAX
 from ai_cloud.shared.database import create_engine
+from ai_cloud.shared.events import Event
 
 pytestmark = pytest.mark.anyio
 
@@ -566,3 +575,397 @@ async def test_a_hello_that_names_what_the_cloud_ended_is_told_why(make_cloud, k
         async with linked(url, await token(cloud, device)) as link:
             await link.open(**TAKES, conversation=room)
             await ended(link, room, reason)
+
+
+# The accounts' ends: a person who leaves the home, is removed from it, or whose account goes,
+# and a session of an app that ends (the app API 1.17, Dropping in: "until ... the person
+# leaves the home, is removed from it, or the session of their app ends").
+
+
+async def relayed(cloud: Cloud, written: int) -> None:
+    """Hand Drop In's consumers the events that the accounts wrote after their first
+    ``written``, as the worker does (tests/drop_ins/test_endings.py runs the worker)."""
+    engine = create_engine(cloud.database, cloud.settings.database, "ai-cloud tests")
+    try:
+        endings = Endings(PostgresStore(engine))
+        handlers = {
+            MemberRemoved.TYPE: endings.member_removed,
+            SessionEnded.TYPE: endings.session_ended,
+        }
+        for kind, data in (await cloud.events())[written:]:
+            if kind in handlers:
+                event = Event(uuid.uuid7(), "/accounts", kind, "", datetime.now(UTC), data)
+                await handlers[kind](event)
+    finally:
+        await engine.dispose()
+
+
+async def goes(cloud: Cloud, family: Family, how: str) -> None:
+    """The member goes from the home as ``how`` says."""
+    member = f"{family.path}/members/{family.ids['member']}"
+    if how == "leaves":
+        answer = await cloud.http.delete(member, headers=bearer(family.member))
+    elif how == "is removed":
+        answer = await cloud.http.delete(member, headers=bearer(family.owner))
+    else:
+        answer = await cloud.http.post(
+            "/app/v1/account:delete",
+            json={"id_token": await cloud.id_token("minh@example.com")},
+            headers=bearer(family.member),
+        )
+    assert answer.status_code == 204, answer.text
+
+
+@pytest.mark.parametrize("how", ["leaves", "is removed", "deletes their account"])
+async def test_a_person_who_goes_from_the_home_ends_their_drop_in_and_its_record_stays(
+    make_cloud, how
+) -> None:
+    """not_allowed, as the cloud link's reasons say of the person's place in the home. The
+    record keeps their name then, since the records belong to the home: "they stay when the
+    person leaves the home or is removed from it", until drop_in_retention; an account's
+    deletion too, which removes its person "as if they had left" (the app API 1.17, Dropping
+    in and Deleting an account; PRIV-4; docs/decisions/0022-drop-in-records.md, decision 4)."""
+    rooms = Rooms()
+    cloud, family, device = await ready(make_cloud, rooms=rooms)
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(**TAKES)
+        drop_in = await live(cloud, rooms, link, family, device)
+        written = len(await cloud.events())
+        await goes(cloud, family, how)
+        await relayed(cloud, written)
+        await ended(link, drop_in["id"], "not_allowed")
+    answer = await cloud.http.get(
+        f"{family.path}/drop-ins/{drop_in['id']}", headers=bearer(family.owner)
+    )
+    assert answer.status_code == 200, answer.text
+    record = conforms(answer, "drop_in")
+    assert record.pop("end_reason") == "not_allowed"
+    assert record.pop("end_time") >= record["start_time"]
+    assert record == {name: value for name, value in drop_in.items() if name != "media"}
+
+
+async def test_a_session_that_ends_ends_the_drop_ins_that_it_asked_for(make_cloud) -> None:
+    """The person signs out of the app that dropped in: not_allowed, and the record stays."""
+    rooms = Rooms()
+    cloud, family, device = await ready(make_cloud, rooms=rooms)
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(**TAKES)
+        drop_in = await live(cloud, rooms, link, family, device)
+        written = len(await cloud.events())
+        revoked = await cloud.revoke(family.member["refresh_token"])
+        assert revoked.status_code == 200, revoked.text
+        await relayed(cloud, written)
+        await ended(link, drop_in["id"], "not_allowed")
+    assert await reason(cloud, drop_in["id"]) == "not_allowed"
+    assert await records(cloud) == 1
+
+
+@pytest.mark.parametrize(("how", "status"), [("signs out", 401), ("leaves", 404)])
+async def test_an_end_of_the_accounts_while_the_cloud_waits_answers_as_the_request_would(
+    make_cloud, how, status
+) -> None:
+    """401 once the session of the person's app has ended, and 404 once they have left the
+    home, and no record (the app API 1.17, Dropping in: "While the cloud waits")."""
+    rooms = Rooms()
+    cloud, family, device = await ready(make_cloud, rooms=rooms)
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(**TAKES)
+        starting = start(cloud, family.member, family, device.id)
+        heard = await opened(link)
+        written = len(await cloud.events())
+        if how == "signs out":
+            revoked = await cloud.revoke(family.member["refresh_token"])
+            assert revoked.status_code == 200, revoked.text
+        else:
+            await goes(cloud, family, how)
+        await relayed(cloud, written)
+        problem(await starting, status)
+        await ended(link, heard["conversation"], "not_allowed")
+    assert (await records(cloud), await reason(cloud, heard["conversation"])) == (
+        0,
+        "not_allowed",
+    )
+
+
+# The records: read, and deleted (the app API 1.17, Dropping in).
+
+
+async def test_the_records_are_read_newest_first_by_who_may(make_cloud) -> None:
+    """All of the home's by the owner and the admins, a member's own by the member, with those
+    under way, and none that waits for its device; a page at a time. Anyone else, and any
+    Drop In of none, answers 404 (SEC-6). While the service allows no Drop In, too."""
+    rooms = Rooms()
+    cloud, family, device = await ready(make_cloud, rooms=rooms)
+    path = f"{family.path}/drop-ins"
+
+    async def listed(tokens: dict[str, Any], query: str = "") -> dict[str, Any]:
+        answer = await cloud.http.get(path + query, headers=bearer(tokens))
+        assert answer.status_code == 200, answer.text
+        assert answer.headers["cache-control"] == "no-store"
+        return conforms(answer, "drop_in_list")
+
+    async def ids(tokens: dict[str, Any]) -> list[str]:
+        return [each["id"] for each in (await listed(tokens))["drop_ins"]]
+
+    async def read(tokens: dict[str, Any], drop_in: str) -> httpx2.Response:
+        return await cloud.http.get(f"{path}/{drop_in}", headers=bearer(tokens))
+
+    # Another home's, by the same person, which no one reads here.
+    engine = create_engine(cloud.database, cloud.settings.database, "ai-cloud tests")
+    try:
+        elsewhere = await added(PostgresStore(engine), member_id=uuid.UUID(family.ids["member"]))
+    finally:
+        await engine.dispose()
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(**TAKES)
+        made = []
+        for tokens in (family.member, family.owner):
+            drop_in = (await live(cloud, rooms, link, family, device, tokens))["id"]
+            assert (await end(cloud, tokens, family, drop_in)).status_code == 200
+            await ended(link, drop_in, "user")
+            made.append(drop_in)
+        members, owners = made
+        # One that waits for its device is no one's yet.
+        starting = start(cloud, family.member, family, device.id)
+        heard = await opened(link)
+        assert await ids(family.owner) == [owners, members]
+        under_way = joins(rooms, heard, device)
+        assert (await starting).status_code == 201
+        newest_first = [under_way, owners, members]
+        for tokens in (family.owner, family.admin):
+            page = await listed(tokens)
+            assert ([each["id"] for each in page["drop_ins"]], page["next_page_token"]) == (
+                newest_first,
+                "",
+            )
+            assert "end_time" not in page["drop_ins"][0]
+            assert [each["end_reason"] for each in page["drop_ins"][1:]] == ["user", "user"]
+        assert await ids(family.member) == [under_way, members]
+        # A page at a time.
+        paged, page_token = [], ""
+        for _ in newest_first:
+            page = await listed(family.owner, f"?page_size=1&page_token={page_token}")
+            paged += [each["id"] for each in page["drop_ins"]]
+            page_token = page["next_page_token"]
+        assert (paged, page_token) == (newest_first, "")
+        for query in ("?page_size=0", f"?page_size={PAGE_SIZE_MAX + 1}", "?page_token=n*t"):
+            problem(await cloud.http.get(path + query, headers=bearer(family.owner)), 400)
+        problem(await cloud.http.get(path, headers=bearer(family.outsider)), 404)
+        problem(await cloud.http.get(path), 401)
+        # One at a time.
+        one = await read(family.member, members)
+        assert one.status_code == 200, one.text
+        assert one.headers["cache-control"] == "no-store"
+        assert conforms(one, "drop_in") == (await listed(family.member))["drop_ins"][1]
+        problem(await read(family.member, owners), 404)
+        problem(await read(family.outsider, members), 404)
+        problem(await read(family.owner, str(uuid.uuid7())), 404)
+        problem(await read(family.owner, str(elsewhere.id)), 404)
+        problem(await read(family.owner, heard["conversation"] + "x"), 404)
+        problem(await cloud.http.get(f"{path}/{members}"), 401)
+        # While the service allows no Drop In.
+        await turned(cloud, False)
+        await ended(link, under_way, "not_allowed")
+    page = await listed(family.owner)
+    assert [each["end_reason"] for each in page["drop_ins"]] == ["not_allowed", "user", "user"]
+    assert (await read(family.member, members)).status_code == 200
+
+
+async def test_the_owner_alone_deletes_a_record(make_cloud) -> None:
+    """Who else may read it is refused, 403 role_required, after who may not is told of no
+    such Drop In, 404 (SEC-6). One under way ends first, user, as :end does, and its device
+    hears why; a record deleted is found no more. While the service allows no Drop In, too
+    (the app API 1.17, Dropping in; PRIV-4)."""
+    rooms = Rooms()
+    cloud, family, device = await ready(make_cloud, rooms=rooms)
+    path = f"{family.path}/drop-ins"
+
+    async def deleted(tokens: dict[str, Any] | None, drop_in: str) -> httpx2.Response:
+        headers = {} if tokens is None else bearer(tokens)
+        return await cloud.http.delete(f"{path}/{drop_in}", headers=headers)
+
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(**TAKES)
+        made = []
+        for tokens in (family.member, family.owner):
+            drop_in = (await live(cloud, rooms, link, family, device, tokens))["id"]
+            assert (await end(cloud, tokens, family, drop_in)).status_code == 200
+            await ended(link, drop_in, "user")
+            made.append(drop_in)
+        members, owners = made
+        problem(await deleted(family.member, members), 403, "role_required")
+        problem(await deleted(family.admin, members), 403, "role_required")
+        problem(await deleted(family.member, owners), 404)
+        problem(await deleted(family.outsider, members), 404)
+        problem(await deleted(family.owner, str(uuid.uuid7())), 404)
+        problem(await deleted(None, members), 401)
+        answer = await deleted(family.owner, members)
+        assert (answer.status_code, answer.content) == (204, b""), answer.text
+        problem(await cloud.http.get(f"{path}/{members}", headers=bearer(family.owner)), 404)
+        problem(await deleted(family.owner, members), 404)
+        # One under way.
+        under_way = (await live(cloud, rooms, link, family, device))["id"]
+        written = await ends_written(cloud)
+        assert (await deleted(family.owner, under_way)).status_code == 204
+        await ended(link, under_way, "user")
+        assert (await ends_written(cloud))[len(written) :] == [under_way]
+        problem(await end(cloud, family.member, family, under_way), 404)
+        # While the service allows no Drop In.
+        await turned(cloud, False)
+        assert (await deleted(family.owner, owners)).status_code == 204
+    listed = await cloud.http.get(path, headers=bearer(family.owner))
+    assert conforms(listed, "drop_in_list") == {"drop_ins": [], "next_page_token": ""}
+    # What its device's session reads stays, as for a Drop In that it never took, until the
+    # sweep forgets it.
+    assert (await records(cloud), await kept(cloud)) == (0, 3)
+    assert await reason(cloud, under_way) == "user"
+
+
+async def test_a_record_that_another_deletion_took_first_is_not_found(make_cloud) -> None:
+    """Two deletions of one record at once: the second, which holds it once the first is
+    done, finds no record, 404, and deletes nothing more."""
+    rooms = Rooms()
+    cloud, family, device = await ready(make_cloud, rooms=rooms)
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(**TAKES)
+        drop_in = (await live(cloud, rooms, link, family, device))["id"]
+        assert (await end(cloud, family.member, family, drop_in)).status_code == 200
+        await ended(link, drop_in, "user")
+        written = await ends_written(cloud)
+        engine = create_engine(cloud.database, cloud.settings.database, "ai-cloud tests")
+        try:
+            async with engine.connect() as holder:
+                await holder.begin()
+                # The first deletion, done and not committed yet...
+                await holder.execute(
+                    text("UPDATE drop_ins.drop_ins SET start_time = NULL WHERE id = :id"),
+                    {"id": uuid.UUID(drop_in)},
+                )
+                deleting = asyncio.create_task(
+                    cloud.http.delete(
+                        f"{family.path}/drop-ins/{drop_in}", headers=bearer(family.owner)
+                    )
+                )
+
+                async def stalled() -> bool:
+                    return await waiting(cloud)
+
+                # ...for which the second waits.
+                await until(stalled)
+                await holder.commit()
+            answer = await deleting
+        finally:
+            await engine.dispose()
+    problem(answer, 404)
+    assert await ends_written(cloud) == written
+    assert await reason(cloud, drop_in) == "user"
+
+
+# The examples.
+
+# What the cloud makes up anew, for what the examples made up: the same for each of theirs;
+# what it times; and what is for logs only, or a token, whose shape the rooms kept in memory
+# give.
+MADE = ("session", "etag")
+TIMED = ("time", "create_time", "start_time", "end_time")
+UNREAD = ("detail", "token")
+
+
+async def test_the_drop_in_examples_run_as_they_say(make_cloud) -> None:
+    """The app's example of a Drop In and the cloud link's, whole: Linh turns her robot's
+    Drop In on, drops in, hangs up, reads the home's records, drops in again, which the robot
+    refuses, and deletes the record (the app API 1.17 and the cloud link 3.15,
+    examples/drop-in.json)."""
+    app = steps("app", "drop-in.json")
+    said = [step["message"] for step in steps("cloud", "drop-in.json") if "message" in step]
+    rooms = Rooms()
+    cloud = await make_cloud(**QUICK, rooms=rooms)
+    linh = await cloud.sign_in("linh@example.com", "Linh")
+    home = await cloud.create_home(linh)
+    _, _, example_home, _, example_device = app[0]["request"].split(" ")[1].split("/")[2:]
+    # The robot's identifier is its own, as the example's.
+    device = Device(uuid.UUID(example_device))
+    await cloud.add_device(linh, home, device, name="Bi")
+    await turned(cloud, True)
+    known = {example_home: home["id"], app[5]["message"]["member_id"]: home["member_id"]}
+
+    def ours(text: str) -> str:
+        for theirs, mine in known.items():
+            text = text.replace(theirs, mine)
+        return text
+
+    def matches(expected: Any, answered: Any) -> None:
+        if isinstance(expected, dict):
+            assert isinstance(answered, dict) and set(answered) == set(expected), answered
+            for key, value in expected.items():
+                if key in MADE:
+                    assert known.setdefault(value, answered[key]) == answered[key], key
+                elif key in TIMED or key in UNREAD:
+                    assert isinstance(answered[key], str), key
+                else:
+                    matches(value, answered[key])
+        elif isinstance(expected, list):
+            assert len(answered) == len(expected), answered
+            for each, other in zip(expected, answered, strict=True):
+                matches(each, other)
+        else:
+            assert (ours(expected) if isinstance(expected, str) else expected) == answered
+
+    def send(step: dict[str, Any]) -> asyncio.Task[httpx2.Response]:
+        method, target = step["request"].split(" ", 1)
+        body = step.get("message")
+        request = cloud.http.request(
+            method,
+            ours(target),
+            json=None if body is None else json.loads(ours(json.dumps(body))),
+            headers=bearer(linh) | step.get("headers", {}),
+        )
+        return asyncio.create_task(request)
+
+    def answers(step: dict[str, Any], response: httpx2.Response) -> None:
+        assert response.status_code == step["status"], response.text
+        if "message" in step:
+            matches(step["message"], response.json())
+        else:
+            assert response.content == b""
+
+    async def opens(index: int) -> dict[str, Any]:
+        """The conversation.start that the device hears, whose room the cloud named anew."""
+        heard = await opened(link)
+        known[said[index]["conversation"]] = heard["conversation"]
+        matches(said[index], heard)
+        return heard
+
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        matches(said[1], await link.open(**said[0]))
+        answers(app[1], await send(app[0]))
+        # Its Drop In turned on, through its control channel.
+        turning = send(app[2])
+        matches(said[2], await link.hear())
+        await link.say(said[3])
+        answers(app[3], await turning)
+        # Linh drops in: the robot joins the room, and the cloud answers.
+        starting = send(app[4])
+        heard = await opens(4)
+        joins(rooms, heard, device)
+        answers(app[5], await starting)
+        room = heard["conversation"]
+        assert rooms.tokens == [
+            (room, f"device-{device.id}"),
+            (room, f"person-{home['member_id']}"),
+        ]
+        # She hangs up.
+        answers(app[7], await send(app[6]))
+        matches(said[5], await link.hear())
+        answers(app[9], await send(app[8]))
+        # She drops in again, and the robot refuses.
+        refused = send(app[10])
+        await opens(6)
+        await link.say(said[7])
+        answers(app[11], await refused)
+        # The record deleted.
+        answers(app[13], await send(app[12]))
+        # The robot hears nothing more.
+        await link.say({"type": "ping", "received": 0})
+        assert (await link.hear())["type"] == "pong"
+    assert await records(cloud) == 0
