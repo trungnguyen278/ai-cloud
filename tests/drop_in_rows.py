@@ -21,24 +21,27 @@ async def added(
     *,
     home_id: UUID | None = None,
     drop_in_id: UUID | None = None,
+    member_id: UUID | None = None,
+    session_id: UUID | None = None,
     started: bool = True,
 ) -> DropIn:
     """A Drop In on ``device_id``, a new device if none, in ``home_id``, a new home if none,
-    under way if ``started``, pending otherwise."""
+    by ``member_id`` from ``session_id``, new ones if none, under way if ``started``, pending
+    otherwise."""
     moment = datetime.now(UTC)
     drop_in = DropIn(
         id=drop_in_id or uuid.uuid7(),
         home_id=home_id or uuid.uuid7(),
         device_id=device_id or uuid.uuid7(),
         device_name="Bi",
-        member_id=uuid.uuid7(),
+        member_id=member_id or uuid.uuid7(),
         display_name="Linh",
         create_time=moment,
         start_time=None,
         end_time=None,
         end_reason=None,
     )
-    asked = Asked(uuid.uuid7(), uuid.uuid7(), uuid.uuid7(), b"a request")
+    asked = Asked(uuid.uuid7(), session_id or uuid.uuid7(), uuid.uuid7(), b"a request")
     async with store.transaction() as transaction:
         assert await transaction.add(drop_in, asked)
         if started:

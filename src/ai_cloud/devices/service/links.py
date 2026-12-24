@@ -390,11 +390,19 @@ class Links:
             )
 
     async def _record_ends(self) -> None:
-        """Keep the ends that the devices sent here and that could not be kept yet."""
-        for (device_id, conversation), reason in list(self._unrecorded.items()):
+        """Keep the ends that the devices sent here and that could not be kept yet. A session's
+        end and the check's run this at once: each takes an end before it keeps it, so that the
+        other passes it by, and gives it back if it cannot keep it, or is cancelled meanwhile,
+        as a session's task is when its device leaves."""
+        for key in list(self._unrecorded):
+            reason = self._unrecorded.pop(key, None)
+            if reason is None:
+                continue
+            device_id, conversation = key
             try:
                 await self._conversations.ended(device_id, conversation, reason)
             except Exception:
+                self._unrecorded.setdefault(key, reason)
                 log.warning(
                     "the end of a device's conversation could not be kept: the next check "
                     "tries again",
@@ -402,7 +410,11 @@ class Links:
                     extra={"device": str(device_id)},
                 )
                 return
-            del self._unrecorded[device_id, conversation]
+            except BaseException:
+                # A cancel: the next check keeps it, which is harmless if this one did, since
+                # an end is kept once, and the cancel goes on.
+                self._unrecorded.setdefault(key, reason)
+                raise
 
     async def report(self, session: Session, reported: Reported) -> None:
         """Keep what the device's ``device.changed`` in ``session`` ``reported``, if the

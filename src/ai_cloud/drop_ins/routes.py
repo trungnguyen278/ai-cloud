@@ -23,6 +23,7 @@ from ai_cloud.shared.app_api import (
     instant,
     item_id,
     json_body,
+    page_request,
     problem_of,
 )
 from ai_cloud.shared.problems import Problem
@@ -30,6 +31,7 @@ from ai_cloud.shared.protocols import protocol_schema
 
 # The problems the app acts on (the app API, Errors), with their titles.
 _TYPED: TypedProblems = {
+    errors.RoleRequired: ("role_required", 403, "Role required"),
     errors.DropInUnavailable: ("drop_in_unavailable", 409, "Drop In unavailable"),
     errors.DropInNotAllowed: ("drop_in_not_allowed", 409, "Drop In not allowed"),
     errors.DeviceBusy: ("device_busy", 409, "Device busy"),
@@ -72,6 +74,31 @@ def router(service: DropInsService) -> APIRouter:
         principal = await call(service.authenticate(bearer_token(request)))
         ended = await call(service.end(principal, item_id(home_id), item_id(drop_in_id)))
         return JSONResponse(_drop_in(ended), headers=NO_STORE)
+
+    # The records.
+
+    @routes.get(API + "/homes/{home_id}/drop-ins")
+    async def list_records(home_id: str, request: Request) -> Response:
+        principal = await call(service.authenticate(bearer_token(request)))
+        page_size, before = page_request(request)
+        page = await call(service.records(principal, item_id(home_id), page_size, before))
+        body = {
+            "drop_ins": [_drop_in(drop_in) for drop_in in page.items],
+            "next_page_token": page.next_page_token,
+        }
+        return JSONResponse(body, headers=NO_STORE)
+
+    @routes.get(API + "/homes/{home_id}/drop-ins/{drop_in_id}")
+    async def read_record(home_id: str, drop_in_id: str, request: Request) -> Response:
+        principal = await call(service.authenticate(bearer_token(request)))
+        found = await call(service.record(principal, item_id(home_id), item_id(drop_in_id)))
+        return JSONResponse(_drop_in(found), headers=NO_STORE)
+
+    @routes.delete(API + "/homes/{home_id}/drop-ins/{drop_in_id}")
+    async def delete_record(home_id: str, drop_in_id: str, request: Request) -> Response:
+        principal = await call(service.authenticate(bearer_token(request)))
+        await call(service.delete(principal, item_id(home_id), item_id(drop_in_id)))
+        return Response(status_code=204)
 
     return routes
 

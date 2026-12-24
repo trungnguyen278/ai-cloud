@@ -42,14 +42,10 @@ REPLAYED = {
     "update-requests.json": (
         "devices/test_example.py::test_the_update_requests_example_runs_as_it_says"
     ),
+    "drop-in.json": "drop_ins/test_drop_ins.py::test_the_drop_in_examples_run_as_they_say",
 }
-LEFT_OUT = {
-    "drop-in.json": (
-        "The cloud opens no Drop In, and keeps no record of one: they come with ADR-0027's "
-        "part B. devices/test_link.py::test_the_drop_in_examples_setting_runs_as_they_say "
-        "replays its setting, the requests before."
-    ),
-}
+# The examples that no test replays, and why: none now.
+LEFT_OUT: dict[str, str] = {}
 
 
 def example(name: str) -> list[dict[str, Any]]:

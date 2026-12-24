@@ -19,6 +19,8 @@ class DropInsSweeps(Settings):
     unstarted: Annotated[float, Field(gt=0)]
     # Of the Drop Ins under way on a device that its home no longer holds.
     orphans: Annotated[float, Field(gt=0)]
+    # Of the records, once past drop_in_retention.
+    records: Annotated[float, Field(gt=0)]
 
 
 class DropInsSettings(Settings):
@@ -31,4 +33,7 @@ class DropInsSettings(Settings):
     # Seconds the cloud keeps a Drop In that ended before its device joined, which is no
     # record: for the device's session to read why it ended, until it resumes.
     unstarted_retention: Annotated[float, Field(gt=0)]
+    # Seconds the cloud keeps a Drop In's record once it ended: the app API's
+    # drop_in_retention.
+    drop_in_retention: Annotated[float, Field(gt=0)]
     sweeps: DropInsSweeps

@@ -276,6 +276,7 @@ def links(
     lowests: Lowests | None = None,
     releases: Any = None,
     relay: Relay | None = None,
+    conversations: Conversations | None = None,
     answer_timeout: float = 5,
     **changes: Any,
 ) -> Links:
@@ -292,7 +293,7 @@ def links(
         lowests=lowests or Lowests(),
         releases=releases or Releases(),
         relay=relay or Relay(),
-        conversations=Conversations(),
+        conversations=conversations or Conversations(),
         answer_timeout=answer_timeout,
     )
 
@@ -1569,6 +1570,7 @@ REPLAYED = {
     "update-required.json": (
         "devices/test_example.py::test_the_update_required_example_runs_as_it_says"
     ),
+    "drop-in.json": "drop_ins/test_drop_ins.py::test_the_drop_in_examples_run_as_they_say",
 }
 CONVERSATIONS = (
     "The cloud holds no conversations yet: it answers conversation.request with unavailable "
@@ -1577,11 +1579,6 @@ CONVERSATIONS = (
 # The examples whose parts the cloud does not take, and why.
 LEFT_OUT = {
     "conversation.json": CONVERSATIONS,
-    "drop-in.json": (
-        "The cloud opens no Drop In: its room, and conversation.start with drop_in, come with "
-        "ADR-0027's part B. test_the_drop_in_example_s_setting_runs_as_it_says replays its "
-        "setting, the messages before."
-    ),
     "reminder.json": CONVERSATIONS,
     "resume-after-idle.json": CONVERSATIONS,
     "resume-in-conversation.json": CONVERSATIONS,
@@ -3779,7 +3776,8 @@ def hello_3_15(drop_in: dict[str, Any] | None, **changes: Any) -> dict[str, Any]
 async def test_the_drop_in_example_s_setting_runs_as_it_says() -> None:
     """The cloud link's example of a Drop In, as far as its setting goes: a hello that names
     it a default, which gets none back, then its owner's change, relayed and kept (the cloud
-    link 3.15, examples/drop-in.json). Its Drop Ins come with their room, ADR-0027's part B."""
+    link 3.15, examples/drop-in.json). drop_ins/test_drop_ins.py replays it whole, its Drop
+    Ins too, against a whole cloud."""
     run = Example("drop-in.json")
     store, bus = Store(), Bus()
     replica = links(store, hints=bus)
@@ -3967,3 +3965,101 @@ async def test_a_session_of_3_14_resumed_by_a_hello_of_3_15_takes_no_drop_in_con
         channel.gone()
         await serving
     assert channel.sent.empty()
+
+
+# The ends of conversations that a device sends, kept by the module that opened them.
+
+
+class Keeping(Conversations):
+    """Keeps each end, but fails the first ``failures``, and holds the one numbered
+    ``holding``, from 1, until ``let`` is set, saying when it reached it."""
+
+    def __init__(self, failures: int = 0, holding: int | None = None) -> None:
+        super().__init__()
+        self.reached, self.let = asyncio.Event(), asyncio.Event()
+        self.failures, self.holding, self.calls = failures, holding, 0
+
+    async def ended(self, device_id: UUID, conversation: UUID, reason: str) -> None:
+        self.calls += 1
+        if self.calls == self.holding:
+            self.reached.set()
+            await self.let.wait()
+        if self.failures:
+            self.failures -= 1
+            raise ConnectionError("the database is gone")
+        await super().ended(device_id, conversation, reason)
+
+
+async def test_an_end_that_a_session_and_the_check_keep_at_once_is_kept_once() -> None:
+    """A session's end and the check's run over the ends not kept yet meet: the other run
+    passes the end that one keeps, instead of keeping it again, then failing to forget it,
+    which ended the check's loop (#75's CI)."""
+    conversations = Keeping(holding=1)
+    replica = links(Store(), conversations=conversations)
+    session = SimpleNamespace(device_id=uuid.uuid7())
+    conversation = uuid.uuid7()
+    first = asyncio.create_task(replica.conversation_ended(session, conversation, "muted"))  # type: ignore[arg-type]
+    async with asyncio.timeout(5):
+        await conversations.reached.wait()
+        # The check's run, which finds nothing more to keep.
+        await replica._record_ends()
+        conversations.let.set()
+        await first
+    assert conversations.kept == [(session.device_id, conversation, "muted")]
+
+
+async def test_an_end_that_cannot_be_kept_is_kept_by_the_next_run(caplog) -> None:
+    conversations = Keeping(failures=1)
+    replica = links(Store(), conversations=conversations)
+    session = SimpleNamespace(device_id=uuid.uuid7())
+    failed, later = uuid.uuid7(), uuid.uuid7()
+    await replica.conversation_ended(session, failed, "muted")  # type: ignore[arg-type]
+    assert conversations.kept == []
+    [warning] = [each for each in caplog.records if each.levelname == "WARNING"]
+    assert warning.getMessage().startswith("the end of a device's conversation could not be kept")
+    await replica.conversation_ended(session, later, "user")  # type: ignore[arg-type]
+    assert conversations.kept == [
+        (session.device_id, failed, "muted"),
+        (session.device_id, later, "user"),
+    ]
+
+
+async def test_an_end_that_another_run_took_meanwhile_is_passed_by() -> None:
+    """A run finds the next end that it would keep taken by another run meanwhile, and keeps
+    it no more."""
+    conversations = Keeping(failures=1, holding=2)
+    replica = links(Store(), conversations=conversations)
+    session = SimpleNamespace(device_id=uuid.uuid7())
+    held, taken = uuid.uuid7(), uuid.uuid7()
+    # One that could not be kept, which waits for the next run...
+    await replica.conversation_ended(session, held, "muted")  # type: ignore[arg-type]
+    # ...which keeps it, then would keep the next...
+    first = asyncio.create_task(replica.conversation_ended(session, taken, "user"))  # type: ignore[arg-type]
+    async with asyncio.timeout(5):
+        await conversations.reached.wait()
+        # ...which the check's run keeps meanwhile.
+        await replica._record_ends()
+        conversations.let.set()
+        await first
+    assert conversations.kept == [
+        (session.device_id, taken, "user"),
+        (session.device_id, held, "muted"),
+    ]
+
+
+async def test_an_end_whose_keeping_is_cancelled_is_kept_by_the_next_run() -> None:
+    """A session's task, cancelled as its device leaves while it keeps an end, leaves that end
+    for the check, and the cancel goes on."""
+    conversations = Keeping(holding=1)
+    replica = links(Store(), conversations=conversations)
+    session = SimpleNamespace(device_id=uuid.uuid7())
+    conversation = uuid.uuid7()
+    keeping = asyncio.create_task(replica.conversation_ended(session, conversation, "user"))  # type: ignore[arg-type]
+    async with asyncio.timeout(5):
+        await conversations.reached.wait()
+        keeping.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await keeping
+    assert conversations.kept == []
+    await replica._record_ends()
+    assert conversations.kept == [(session.device_id, conversation, "user")]

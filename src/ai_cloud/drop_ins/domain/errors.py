@@ -11,6 +11,11 @@ class Unauthenticated(DropInsError):
     """The access token is missing, invalid or expired, or its session ended: 401."""
 
 
+class RoleRequired(DropInsError):
+    """The person's role in the home does not allow the request: the owner alone deletes a
+    Drop In's record: 403."""
+
+
 class NotFound(DropInsError):
     """No such home among the account's, no such device in it, or no such Drop In that the
     person may see: 404 (SEC-6)."""

@@ -27,6 +27,8 @@ from ai_cloud.drop_ins.domain.errors import (
     IdempotencyKeyBusy,
     IdempotencyKeyReused,
     NotFound,
+    RoleRequired,
+    Unauthenticated,
 )
 from ai_cloud.drop_ins.domain.errors import DeviceTimedOut as NoAnswer
 from ai_cloud.drop_ins.domain.model import (
@@ -43,7 +45,7 @@ from ai_cloud.drop_ins.domain.model import (
 from ai_cloud.drop_ins.domain.switch import allowed
 from ai_cloud.drop_ins.ports import Devices, People, Rooms, Store, Transaction
 from ai_cloud.drop_ins.settings import DropInsSettings
-from ai_cloud.shared.app_api import AppApiSettings, IdempotencyKey
+from ai_cloud.shared.app_api import AppApiSettings, IdempotencyKey, Page, page_of
 
 log = logging.getLogger(__name__)
 
@@ -137,7 +139,7 @@ class DropInsService:
             if target.connection is None:
                 raise DeviceNotConnected("the device's control channel is not open")
         try:
-            await self._still_theirs(principal, drop_in)
+            await self._still_theirs(access_token, drop_in)
             return await self._open(drop_in, target.connection, access_token)
         except BaseException:
             # A request that fails, or is cancelled, leaves no Drop In waiting for it.
@@ -157,6 +159,44 @@ class DropInsService:
                 log.info("a Drop In was ended", extra={"drop_in": str(drop_in_id)})
             # Read again, whichever end stood: another may have come first.
             return _seen(await store.drop_in(drop_in_id), home_id, person)
+
+    # The records, which the requests read and delete while the service allows no Drop In
+    # too (the app API 1.17, Dropping in: "every request below but the records'").
+
+    async def records(
+        self, principal: Principal, home_id: UUID, page_size: int, before: UUID | None
+    ) -> Page[DropIn]:
+        """A page of the home's records, and Drop Ins under way, newest first, from the one
+        after ``before``: all of them for the owner and the admins, and their own for a
+        member."""
+        person = await self._person(principal, home_id)
+        async with self._store.transaction() as store:
+            found = await store.records(
+                home_id,
+                member_id=None if person.manages else person.member_id,
+                before=before,
+                limit=page_size + 1,
+            )
+        return page_of(found, page_size, lambda drop_in: drop_in.id)
+
+    async def record(self, principal: Principal, home_id: UUID, drop_in_id: UUID) -> DropIn:
+        """One of the home's records, or a Drop In under way, for those who read it."""
+        person = await self._person(principal, home_id)
+        async with self._store.transaction() as store:
+            return _seen(await store.drop_in(drop_in_id), home_id, person)
+
+    async def delete(self, principal: Principal, home_id: UUID, drop_in_id: UUID) -> None:
+        """Delete one of the home's records, for its owner alone, ending it first, user, if it
+        is under way, as :end does (PRIV-4). Another's record that a member may not read is
+        not found before their role is refused (SEC-6)."""
+        person = await self._person(principal, home_id)
+        async with self._store.transaction() as store:
+            _seen(await store.drop_in(drop_in_id), home_id, person)
+            if not person.owns:
+                raise RoleRequired("only the home's owner deletes a Drop In's record")
+            if not await store.delete_record(drop_in_id, EndReason.USER, now()):
+                raise NotFound("no such Drop In among the person's")
+        log.info("a Drop In's record was deleted", extra={"drop_in": str(drop_in_id)})
 
     # Helpers.
 
@@ -181,13 +221,15 @@ class DropInsService:
         if not allowed(await store.switch(), served=self._rooms is not None):
             raise DropInUnavailable("the service does not allow Drop In")
 
-    async def _still_theirs(self, principal: Principal, drop_in: DropIn) -> None:
-        """Check the person again, now that ``drop_in`` is stored: a deletion of the home, or of
-        their place in it, that came since the first check either finds the Drop In, or came
-        before this one, which forgets it. None outlives what it was asked for (PRIV-4)."""
+    async def _still_theirs(self, access_token: str, drop_in: DropIn) -> None:
+        """Check the session of the person's app and the person again, now that ``drop_in``
+        is stored: an end of that session, a deletion of the home, or of their place in it,
+        that came since the first check either finds the Drop In, or came before this one,
+        which forgets it. None outlives what it was asked for (PRIV-4)."""
         try:
+            principal = await self._people.principal(access_token)
             await self._person(principal, drop_in.home_id)
-        except NotFound:
+        except Unauthenticated, NotFound:
             async with self._store.transaction() as store:
                 await store.forget_unstarted(drop_in.id)
             raise

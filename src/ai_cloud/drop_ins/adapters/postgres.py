@@ -49,6 +49,8 @@ _COLUMNS = (
 # Those that have not ended, and those that ended before their device joined: no record.
 _UNENDED = drop_ins.c.end_time.is_(None)
 _UNSTARTED = and_(drop_ins.c.start_time.is_(None), drop_ins.c.end_time.is_not(None))
+# Those that their device took: the records, and those under way.
+_TAKEN = drop_ins.c.start_time.is_not(None)
 
 
 class PostgresStore:
@@ -186,6 +188,39 @@ class PostgresTransaction:
     async def end_all(self, reason: str, now: datetime) -> int:
         return await self._end_held(await self._held(_UNENDED), reason, now)
 
+    async def end_member(self, home_id: UUID, member_id: UUID, reason: str, now: datetime) -> int:
+        held = await self._held(
+            drop_ins.c.home_id == home_id, drop_ins.c.member_id == member_id, _UNENDED
+        )
+        return await self._end_held(held, reason, now)
+
+    async def end_session(self, session_id: UUID, reason: str, now: datetime) -> int:
+        held = await self._held(drop_ins.c.session_id == session_id, _UNENDED)
+        return await self._end_held(held, reason, now)
+
+    async def records(
+        self, home_id: UUID, *, member_id: UUID | None, before: UUID | None, limit: int
+    ) -> list[DropIn]:
+        query = select(*_COLUMNS).where(drop_ins.c.home_id == home_id, _TAKEN)
+        if member_id is not None:
+            query = query.where(drop_ins.c.member_id == member_id)
+        if before is not None:
+            query = query.where(drop_ins.c.id < before)
+        # UUIDv7: the newest asked for first.
+        rows = await self._db.execute(query.order_by(drop_ins.c.id.desc()).limit(limit))
+        return [_drop_in(row) for row in rows]
+
+    async def delete_record(self, drop_in_id: UUID, reason: str, now: datetime) -> bool:
+        held = await self._held(drop_ins.c.id == drop_in_id, _TAKEN)
+        if not held:
+            return False
+        await self._end_held(held, reason, now)
+        # No record any more, but its end, for its device's session: sweep_unstarted's.
+        await self._db.execute(
+            update(drop_ins).where(drop_ins.c.id == drop_in_id).values(start_time=None)
+        )
+        return True
+
     async def hold_unended(self, drop_in_ids: Collection[UUID]) -> set[UUID]:
         return set(
             await self._held(drop_ins.c.id == any_(_ids(drop_in_ids)), _UNENDED, skip_locked=True)
@@ -252,6 +287,18 @@ class PostgresTransaction:
             .scalar_subquery()
         )
         swept = await self._db.execute(delete(drop_ins).where(drop_ins.c.id.in_(unstarted)))
+        return swept.rowcount
+
+    async def sweep_records(self, *, before: datetime, limit: int) -> int:
+        past = (
+            select(drop_ins.c.id)
+            .where(_TAKEN, drop_ins.c.end_time < before)
+            .order_by(drop_ins.c.end_time)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+            .scalar_subquery()
+        )
+        swept = await self._db.execute(delete(drop_ins).where(drop_ins.c.id.in_(past)))
         return swept.rowcount
 
     async def _held(self, *which: ColumnElement[bool], skip_locked: bool = False) -> list[UUID]:

@@ -139,7 +139,7 @@ async def test_the_worker_runs_every_module_s_sweeps(make_settings: Any) -> None
     settings = make_settings(
         accounts={"sweeps": {"idle_sessions": 1, "expired_invitations": 2, "first_answers": 3}},
         devices={"sweeps": {"expired_challenges": 4, "first_answers": 5}},
-        drop_ins={"sweeps": {"abandoned": 6, "unstarted": 7, "orphans": 8}},
+        drop_ins={"sweeps": {"abandoned": 6, "unstarted": 7, "orphans": 8, "records": 9}},
     )
     engine = create_engine(DATABASE, settings.database, "ai-cloud tests")
     redis = create_redis(REDIS, settings.redis)
@@ -158,6 +158,7 @@ async def test_the_worker_runs_every_module_s_sweeps(make_settings: Any) -> None
         ("drop_ins.abandoned", 6),
         ("drop_ins.unstarted", 7),
         ("drop_ins.orphans", 8),
+        ("drop_ins.records", 9),
     ]
 
 

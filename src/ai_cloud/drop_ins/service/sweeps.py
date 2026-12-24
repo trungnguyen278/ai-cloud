@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 """What the worker does for Drop In: it closes the room of each that ends, and has its device's
-session send the cloud's end; and it sweeps those that nothing holds any more
-(docs/decisions/0016-sweeps.md, docs/decisions/0021-livekit-rooms.md)."""
+session send the cloud's end; it sweeps those that nothing holds any more, and the records past
+drop_in_retention (docs/decisions/0016-sweeps.md, docs/decisions/0021-livekit-rooms.md,
+docs/decisions/0022-drop-in-records.md)."""
 
 import logging
 from datetime import UTC, datetime, timedelta
@@ -45,6 +46,7 @@ class Sweeps:
     ) -> None:
         self._abandoned_after = timedelta(seconds=settings.abandoned_after)
         self._unstarted_retention = timedelta(seconds=settings.unstarted_retention)
+        self._retention = timedelta(seconds=settings.drop_in_retention)
         self._store = store
         self._registry = registry
         self._rooms = rooms
@@ -65,6 +67,12 @@ class Sweeps:
             return await store.sweep_unstarted(
                 before=now() - self._unstarted_retention, limit=limit
             )
+
+    async def records(self, limit: int) -> int:
+        """Forget the records that ended more than drop_in_retention ago (the app API 1.17,
+        Dropping in: "Each goes after drop_in_retention"; PRIV-4)."""
+        async with self._store.transaction() as store:
+            return await store.sweep_records(before=now() - self._retention, limit=limit)
 
     async def orphans(self, limit: int) -> int:
         """End the Drop Ins that nothing holds any more: on a device that its home no longer

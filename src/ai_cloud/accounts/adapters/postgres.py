@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import Row, delete, exists, func, insert, select, update
+from sqlalchemy import Delete, Row, delete, exists, func, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
@@ -25,7 +25,7 @@ from ai_cloud.accounts.db.tables import (
     sessions,
 )
 from ai_cloud.accounts.domain.errors import IdentityConflict
-from ai_cloud.accounts.domain.events import AccountsEvent
+from ai_cloud.accounts.domain.events import AccountsEvent, SessionEnded
 from ai_cloud.accounts.domain.model import (
     Account,
     FirstAnswer,
@@ -252,25 +252,40 @@ class PostgresTransaction:
         query = delete(sessions).where(sessions.c.id == session_id)
         if account_id is not None:
             query = query.where(sessions.c.account_id == account_id)
-        return (await self._db.execute(query.returning(sessions.c.id))).first() is not None
+        return await self._end_sessions(query) == 1
 
     async def end_other_sessions(self, account_id: UUID, *, keeping: UUID) -> int:
-        query = delete(sessions).where(
-            sessions.c.account_id == account_id, sessions.c.id != keeping
+        return await self._end_sessions(
+            delete(sessions).where(sessions.c.account_id == account_id, sessions.c.id != keeping)
         )
-        return (await self._db.execute(query)).rowcount
 
     async def end_idle_sessions(self, account_id: UUID, *, unused_since: datetime) -> None:
-        await self._db.execute(
+        await self._end_sessions(
             delete(sessions).where(
                 sessions.c.account_id == account_id, sessions.c.last_use_time < unused_since
             )
         )
 
     async def sweep_idle_sessions(self, *, unused_since: datetime, limit: int) -> int:
-        return await delete_some(
-            self._db, sessions, sessions.c.last_use_time < unused_since, limit=limit
+        # Those that no other transaction holds, as delete_some takes them, each one's end
+        # told.
+        idle = (
+            select(sessions.c.id)
+            .where(sessions.c.last_use_time < unused_since)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+            .scalar_subquery()
         )
+        return await self._end_sessions(delete(sessions).where(sessions.c.id.in_(idle)))
+
+    async def _end_sessions(self, query: Delete) -> int:
+        """Run ``query``, which deletes sessions, and tell each one's end; how many."""
+        ended = (
+            await self._db.execute(query.returning(sessions.c.id, sessions.c.account_id))
+        ).all()
+        for row in ended:
+            await self.emit(SessionEnded(row.id, row.account_id))
+        return len(ended)
 
     async def sessions(
         self, account_id: UUID, *, used_since: datetime, after: UUID | None, limit: int

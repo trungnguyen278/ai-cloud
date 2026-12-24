@@ -41,8 +41,10 @@ switch = Table(
 )
 
 # The Drop Ins, pending, under way, and their records (the app API 1.17, Dropping in): pending
-# until the device joins, then under way until they end. One that ended before the device
-# joined is no record, and goes after unstarted_retention (drop_ins/domain/model.py).
+# until the device joins, then under way until they end. A record goes drop_in_retention after
+# it ended, or with its home, or when the home's owner deletes it. One that ended before the
+# device joined is no record, nor is one deleted, and goes after unstarted_retention
+# (drop_ins/domain/model.py).
 drop_ins = Table(
     "drop_ins",
     tables,
@@ -73,8 +75,18 @@ drop_ins = Table(
     ),
     # A retry's Drop In.
     Index("ix_drop_ins_key", "account_id", "idempotency_key"),
-    # A home's Drop Ins, in the order that its deletion holds them.
+    # A home's Drop Ins, in the order that its deletion holds them, and its records, newest
+    # first; and a person's in it.
     Index("ix_drop_ins_home", "home_id", "id"),
+    Index("ix_drop_ins_member", "home_id", "member_id", "id"),
+    # The Drop Ins of a session of an app, whose end ends them.
+    Index("ix_drop_ins_session", "session_id", postgresql_where=text("end_time IS NULL")),
+    # The records, for their sweep past drop_in_retention.
+    Index(
+        "ix_drop_ins_records",
+        "end_time",
+        postgresql_where=text("start_time IS NOT NULL AND end_time IS NOT NULL"),
+    ),
     # Those that ended before their device joined, for their sweep.
     Index(
         "ix_drop_ins_unstarted",

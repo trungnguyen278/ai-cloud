@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-11-05
+- **Amended by:** [ADR-0022](0022-drop-in-records.md), which adds to decision 8's events `accounts.session.ended.v1`, with `session_id` and `account_id`, for each session of an app that ends, but those that go with their account, whose people's events end what they asked for.
 
 ## Context
 

@@ -6,8 +6,9 @@ speaks for from ``Accounts.authenticate``, and what that account is in a home fr
 ``Accounts.membership``; ``ai-cloud migrate`` runs ``MIGRATIONS``.
 
 The other modules learn what happened from the accounts' events: ``MemberRemoved``,
-``HomeDeleted`` and ``AccountDeleted``, each with its ``TYPE`` and its ``from_data``. The
-worker relays them from ``OUTBOX``, and runs ``sweeps``, which remove what is past its time.
+``HomeDeleted``, ``AccountDeleted`` and ``SessionEnded``, each with its ``TYPE`` and its
+``from_data``. The worker relays them from ``OUTBOX``, and runs ``sweeps``, which remove what
+is past its time.
 """
 
 from uuid import UUID
@@ -23,7 +24,12 @@ from ai_cloud.accounts.adapters.postgres import PostgresStore
 from ai_cloud.accounts.adapters.redis import RedisNonces
 from ai_cloud.accounts.db.tables import MIGRATIONS, OUTBOX
 from ai_cloud.accounts.domain.errors import Unauthenticated
-from ai_cloud.accounts.domain.events import AccountDeleted, HomeDeleted, MemberRemoved
+from ai_cloud.accounts.domain.events import (
+    AccountDeleted,
+    HomeDeleted,
+    MemberRemoved,
+    SessionEnded,
+)
 from ai_cloud.accounts.domain.model import Membership, Principal, Role
 from ai_cloud.accounts.routes import router
 from ai_cloud.accounts.service import AccountsService, HomesService, SignIns, Sweeps
@@ -45,6 +51,7 @@ __all__ = [
     "Membership",
     "Principal",
     "Role",
+    "SessionEnded",
     "Unauthenticated",
     "sweeps",
 ]
