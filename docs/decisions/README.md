@@ -23,8 +23,9 @@ Each significant decision is a short file: context, decision, alternatives consi
 | [0015](0015-update-notices-and-requests.md) | Update notices and requests: the channels' files read by each replica, and the owner's requests relayed over Redis to the session's replica | Accepted; decision 2's logs revised | 2026-12-03 |
 | [0016](0016-sweeps.md) | The worker's sweeps: what is past its time, removed in every worker by batches that skip what a request holds | Accepted | 2026-12-22 |
 | [0017](0017-voice-models.md) | The voice conversation's models: Gemini 4 Live first, a cascade of free tiers behind it, each turn's silence inferred | Accepted | 2026-12-23 |
-| [0018](0018-deployment-hardening.md) | The deployment, hardened: read-only containers with file secrets, a worker's heartbeat, pinned images that Dependabot renews, and a CI job that upgrades over rows | Accepted | 2026-12-23 |
+| [0018](0018-deployment-hardening.md) | The deployment, hardened: read-only containers with file secrets, a worker's heartbeat, pinned images that Dependabot renews, and a CI job that upgrades over rows | Accepted; amended by 0023 (decision 6) | 2026-12-23 |
 | [0019](0019-what-a-request-may-bring.md) | What a request may bring: its head bounded in the api's own HTTP protocol, its body in the app | Accepted | 2026-12-23 |
 | [0020](0020-drop-in.md) | Drop In in the cloud: its own module, the service's switch in PostgreSQL, the device's setting in the registry | Accepted | 2026-12-23 |
 | [0021](0021-livekit-rooms.md) | Drop In's rooms: one LiveKit room for each, made and closed by the cloud, a token for each participant, the device's join seen through the server API | Accepted; amended by 0022 | 2026-12-24 |
 | [0022](0022-drop-in-records.md) | Drop In's ends from the accounts, and its records: each session's end told as an event, the records served to the home and swept after `drop_in_retention` | Accepted | 2026-12-24 |
+| [0023](0023-one-uv.md) | One release of uv: the image's, which CI reads and a test holds the tests to | Accepted | 2026-12-24 |

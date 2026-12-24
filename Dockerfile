@@ -8,7 +8,8 @@
 # own syntax is the builder's: an image named by `# syntax=` is one that Dependabot does not
 # renew, which reads FROM lines only (dependabot-core's docker/file_parser.rb, 2026-12-23).
 
-# uv's release, pinned as its guide asks: a stage of its own, which Dependabot sees.
+# uv's release, pinned as its guide asks: a stage of its own, which Dependabot sees. It is CI's
+# and a checkout's too: CI reads it here, and a test holds the tests' own uv to it.
 FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
 
 # The Python of .python-version, which a test holds this to.

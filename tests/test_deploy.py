@@ -4,6 +4,7 @@ starts it cannot see, such as a port that it opens or a secret that a role lacks
 
 import importlib.util
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -37,6 +38,10 @@ ROLES = {
 SECRETS = "/run/secrets/"
 # An image by its full version, a suffix of its variant, and its digest.
 PINNED = re.compile(r"[\w./-]+:\d+(\.\d+)+(-[\w.-]+)?@sha256:[0-9a-f]{64}")
+# uv's image, whose release is CI's and a checkout's too (ADR-0023).
+UV_IMAGE = "ghcr.io/astral-sh/uv:"
+# A POSIX shell, which runs CI's steps here.
+SH = shutil.which("sh")
 
 
 def _seconds(duration: str) -> float:
@@ -268,6 +273,98 @@ def test_the_image_runs_the_python_that_the_checkout_names() -> None:
     assert len(set(pythons)) == 1
     assert pythons[0].startswith(f"python:{version}.")
     assert pythons[0].split("@")[0].endswith("-slim-trixie")
+
+
+def _uv_release() -> str:
+    """uv's release, as the Dockerfile's uv stage pins it (ADR-0023)."""
+    uvs = [image for image, *_ in _from_lines() if image.startswith(UV_IMAGE)]
+    assert len(uvs) == 1
+    return uvs[0].split("@")[0].split(":")[1]
+
+
+def _uv_installs(
+    workflows: Path = ROOT / ".github" / "workflows",
+) -> list[tuple[Path, dict[str, Any], list[dict[str, Any]]]]:
+    """Each setup-uv step of CI, with the steps before it in its job that read uv's release.
+    GitHub runs every `.yml` and `.yaml` file of the folder ("Workflow syntax", docs.github.com,
+    2026-12-24)."""
+    installs = []
+    for workflow in sorted(workflows.iterdir()):
+        if workflow.suffix not in {".yml", ".yaml"}:
+            continue
+        for job in yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"].values():
+            steps = job.get("steps", [])
+            for index, step in enumerate(steps):
+                if step.get("uses", "").startswith("astral-sh/setup-uv@"):
+                    reads = [each for each in steps[:index] if each.get("id") == "uv"]
+                    installs.append((workflow, step, reads))
+    return installs
+
+
+def test_the_tests_run_on_the_uv_that_the_image_is_built_with() -> None:
+    # One uv for the image, CI and a checkout: the image's, which Dependabot renews and CI reads
+    # (ci.yml). uv names the binary that runs the tests in UV (uv's "Environment variables").
+    release = _uv_release()
+    uv = os.environ.get("UV") or shutil.which("uv")
+    assert uv, "no uv runs the tests"
+    ran = subprocess.run([uv, "--version"], capture_output=True, text=True, check=True)
+    assert ran.stdout.split()[:2] == ["uv", release], (
+        f"the tests run on {ran.stdout.strip()}, at {uv}; run them on uv {release}, the image's"
+        " (README.md)"
+    )
+
+
+def test_every_job_of_ci_installs_the_uv_that_the_image_is_built_with() -> None:
+    # Without a version, setup-uv installs the latest release (its README, v10.4.2), which the
+    # test above sees only once it is not the image's.
+    installs = _uv_installs()
+    assert installs
+    for workflow, install, reads in installs:
+        assert install["with"]["version"] == "${{ steps.uv.outputs.release }}", workflow
+        assert len(reads) == 1, workflow
+
+
+def test_every_workflow_that_github_runs_is_read(tmp_path: Path) -> None:
+    job = {"steps": [{"id": "uv", "run": ":"}, {"uses": "astral-sh/setup-uv@0"}]}
+    for name in ("a.yml", "b.yaml", "c.json"):
+        (tmp_path / name).write_bytes(yaml.safe_dump({"jobs": {"test": job}}).encode())
+    assert [workflow.name for workflow, *_ in _uv_installs(tmp_path)] == ["a.yml", "b.yaml"]
+
+
+@pytest.mark.skipif(SH is None, reason="needs a POSIX shell")
+def test_ci_reads_the_image_s_uv_release_and_fails_without_one(tmp_path: Path) -> None:
+    # Each step that reads it, run as GitHub runs a step that names no shell, with `-e` ("Workflow
+    # syntax"), on the Dockerfile, then on one without its uv stage.
+    assert SH is not None
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    lines = dockerfile.splitlines(keepends=True)
+    without = "".join(line for line in lines if not line.startswith(f"FROM {UV_IMAGE}"))
+    assert without != dockerfile
+    output = tmp_path / "output"
+
+    def run(step: str, text: str) -> subprocess.CompletedProcess[str]:
+        (tmp_path / "Dockerfile").write_bytes(text.encode())
+        (tmp_path / "step.sh").write_bytes(step.encode())
+        output.write_bytes(b"")
+        return subprocess.run(
+            [SH, "-e", "step.sh"],
+            cwd=tmp_path,
+            env={**os.environ, "GITHUB_OUTPUT": output.as_posix()},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    for workflow, _, reads in _uv_installs():
+        for step in reads:
+            read = run(step["run"], dockerfile)
+            assert read.returncode == 0, (workflow, read.stdout, read.stderr)
+            assert output.read_text(encoding="utf-8") == f"release={_uv_release()}\n"
+            none = run(step["run"], without)
+            assert none.returncode != 0, workflow
+            assert output.read_text(encoding="utf-8") == ""
+            # An error on the Dockerfile ("Workflow commands", docs.github.com, 2026-12-24).
+            assert none.stdout.startswith("::error file=Dockerfile::"), none.stdout
 
 
 def test_every_image_is_pinned_by_its_version_and_digest() -> None:

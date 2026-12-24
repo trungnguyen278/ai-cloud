@@ -34,7 +34,7 @@ The code's layout is set in the [architecture](docs/architecture.md#repository-l
 
 ## Development
 
-It needs [uv](https://docs.astral.sh/uv/), which installs the Python that `.python-version` names, Docker, running, for PostgreSQL and Redis, and Google Chrome, which some tests open the cloud's pages in.
+It needs [uv](https://docs.astral.sh/uv/), which installs the Python that `.python-version` names, Docker, running, for PostgreSQL and Redis, and Google Chrome, which some tests open the cloud's pages in. Its uv is the release that the [Dockerfile](Dockerfile)'s uv stage names, which CI runs too and a test checks: `uv self update <release>` moves an install made by uv's installer to it, and a package manager's install moves with that manager.
 
 ```sh
 uv sync                                                    # the dependencies, as uv.lock has them
