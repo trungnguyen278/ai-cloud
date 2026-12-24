@@ -7,6 +7,7 @@ server; these count what the protocol parses and writes, through a transport of 
 import asyncio
 import logging
 from collections.abc import Callable, Iterator
+from importlib.metadata import version
 from types import SimpleNamespace
 from typing import Any
 
@@ -14,6 +15,7 @@ import pytest
 from uvicorn import Config
 from uvicorn.server import ServerState
 from websockets.frames import Frame, Opcode
+from websockets.http11 import MAX_LINE_LENGTH
 
 from ai_cloud.entry.websocket import PIECE, PINGS_A_SECOND, SMALLEST_FRAGMENT, WebSocketProtocol
 from ai_cloud.shared import rates
@@ -345,6 +347,25 @@ async def test_a_broken_rule_is_parsed_no_further_than_its_piece(
     assert not protocol._unread
 
 
+async def test_a_frame_that_websockets_refuses_is_parsed_no_further_than_its_piece(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport, app = Transport(), Application()
+    protocol = await opened(transport, app)
+    parsed: list[int] = []
+    receive = protocol.conn.receive_data
+    monkeypatch.setattr(
+        protocol.conn, "receive_data", lambda data: (parsed.append(len(data)), receive(data))
+    )
+    # Unmasked, as no client may send it (RFC 6455, 5.1), and more than a piece after it.
+    unmasked = Frame(Opcode.TEXT, b"{}").serialize(mask=False)
+    protocol.data_received(unmasked + frame(Opcode.BINARY, KIB * 2))
+    assert protocol.conn.parser_exc is not None
+    assert transport.closed == 1
+    assert parsed == [PIECE]
+    assert not protocol._unread
+
+
 async def test_what_waits_for_the_application_is_not_parsed() -> None:
     transport, app = Transport(), Application()
     protocol = await opened(transport, app)
@@ -569,6 +590,38 @@ async def test_no_pong_follows_a_close(monkeypatch: pytest.MonkeyPatch) -> None:
     assert b"\x8a" not in transport.written
 
 
+# Handshakes.
+
+
+@pytest.mark.parametrize(
+    ("head", "status"),
+    [
+        pytest.param(
+            HANDSHAKE[:-2] + b"X-Long: " + b"a" * 2 * MAX_LINE_LENGTH + b"\r\n\r\n",
+            b"431",
+            id="a field",
+        ),
+        pytest.param(
+            b"GET /" + b"a" * 2 * MAX_LINE_LENGTH + HANDSHAKE[HANDSHAKE.index(b" HTTP/1.1") :],
+            b"414",
+            id="the target",
+        ),
+    ],
+)
+async def test_a_handshake_that_websockets_cannot_parse_is_answered_once(
+    server_errors: Callable[[], list[str]], head: bytes, status: bytes
+) -> None:
+    transport = Transport()
+    protocol = connected(transport)
+    # Its line fails pieces before the head ends: uvicorn answers as websockets fails it.
+    protocol.data_received(head)
+    assert transport.written.startswith(b"HTTP/1.1 " + status + b" ")
+    assert transport.written.count(b"HTTP/1.1 ") == 1
+    assert transport.closed == 1
+    assert not protocol._unread
+    assert server_errors() == []
+
+
 # Refusals.
 
 
@@ -628,3 +681,33 @@ async def test_a_connection_lost_before_it_was_closed_is_not_cut() -> None:
     await asyncio.sleep(PAST)
     assert transport.closed == 1
     assert transport.aborted == 0
+
+
+# What the protocol was written against, and what to read again before either moves. uvicorn's
+# protocol on HTTP has its own list (tests/entry/test_http.py).
+WRITTEN_AGAINST = {
+    "uvicorn": (
+        "0.58.0",
+        "read uvicorn's protocols/websockets/websockets_sansio_impl.py again against "
+        "WebSocketProtocol (src/ai_cloud/entry/websocket.py): its send_receive_event_to_app, "
+        "which WebSocketProtocol's copies for text; its constructor, handle_ methods, "
+        "read_paused, handshake states and closes, which WebSocketProtocol builds on; and "
+        "each path of its data_received, which WebSocketProtocol feeds a piece at a time",
+    ),
+    "websockets": (
+        "17.4",
+        "read websockets' protocol.py, server.py and http11.py again against WebSocketProtocol "
+        "(src/ai_cloud/entry/websocket.py), for what it takes of them: an event for each "
+        "frame, a Pong queued for each Ping, fail and its close frame, the handshake's limits, "
+        "and parser_exc, handshake_exc and close_sent, of which websockets documents only "
+        "handshake_exc",
+    ),
+}
+
+
+@pytest.mark.parametrize("package", sorted(WRITTEN_AGAINST))
+def test_the_protocol_was_written_against_the_versions_that_run_it(package: str) -> None:
+    written, again = WRITTEN_AGAINST[package]
+    assert version(package) == written, (
+        f"{package} is no longer {written}: {again}; then name the version read here"
+    )

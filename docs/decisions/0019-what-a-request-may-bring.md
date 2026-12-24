@@ -2,6 +2,7 @@
 
 - **Status:** Accepted, 2026-12-23: technical decisions delegated to the assistant by the coordinator's brief on the request limits that the review of ai-cloud#56 asked for, as the prior art below agrees; the coordinator checks them in the pull request's review.
 - **Date:** 2026-12-23
+- **Revised:** 2026-12-24, for uvicorn 0.58: the protocol builds on uvicorn 0.58.0's own, not 0.54's, read again: `data_received`, which it copies, its callbacks, its cycles and `flow_control.py` did not change in what the protocol bounds; a field's value now loses its trailing whitespace after the protocol has counted it (pull request 3214). httptools stays 0.9.0, and `WRITTEN_AGAINST` names 0.58.0.
 
 ## Context
 

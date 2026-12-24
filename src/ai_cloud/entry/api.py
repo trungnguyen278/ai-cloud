@@ -158,7 +158,7 @@ def create_app(settings: CloudSettings, secrets: ApiSecrets, catalogs: Catalogs)
 
 class ApiServer(uvicorn.Server):
     """uvicorn's server, which asks the devices connected to it to connect again before it
-    stops. uvicorn 0.54 closes every WebSocket itself as it shuts down, with code 1012, before
+    stops. uvicorn 0.58 closes every WebSocket itself as it shuts down, with code 1012, before
     the application's lifespan ends (``Server.shutdown``): the cloud link wants a
     ``reconnect`` first."""
 
@@ -177,7 +177,7 @@ class ApiServer(uvicorn.Server):
 
 class ApiConfig(uvicorn.Config):
     """uvicorn's settings, whose ``access_log`` also holds the other lines written for each
-    request, which anyone can make. uvicorn 0.54 writes them to ``uvicorn.error`` whatever
+    request, which anyone can make. uvicorn 0.58 writes them to ``uvicorn.error`` whatever
     ``access_log`` says, where it mutes the access log of HTTP (its config.py): a WebSocket
     handshake's, ``"WebSocket /device/v3/link" 401`` say, at INFO, and websockets' beside it,
     ``connection rejected (401 Unauthorized)``; and a warning for a request it cannot parse
@@ -198,7 +198,7 @@ class _RequestLines(logging.Filter):
     "client sent too long URI" and "client sent too large request" (ngx_http_request.c, read
     2026-12-23).
 
-    A request that uvicorn's own code failed to parse is no peer's error, though uvicorn 0.54
+    A request that uvicorn's own code failed to parse is no peer's error, though uvicorn 0.58
     logs it as one: httptools gives an exception raised in one of uvicorn's callbacks as the
     parser's error, ``HttpParserCallbackError``, with the exception as its context (its
     parser.pyx, 0.9.0). That line is kept whatever the access log, with the exception, as

@@ -11,7 +11,7 @@ from ai_cloud.devices.domain.link import Closed
 
 # What sending raises once the connection is closed: Starlette's own, for a device that is
 # gone; and uvicorn's RuntimeError for any message after a close that it sent itself, as past
-# ws_max_size, until it sees the connection lost (uvicorn 0.54.0,
+# ws_max_size, until it sees the connection lost (uvicorn 0.58.0,
 # protocols/websockets/websockets_sansio_impl.py, send). Starlette raises no RuntimeError of
 # its own while the application's side is open, which _open checks first.
 _GONE = (WebSocketDisconnect, RuntimeError)

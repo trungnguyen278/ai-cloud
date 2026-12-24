@@ -11,7 +11,7 @@ from uvicorn.protocols.http.httptools_impl import STATUS_LINE, HttpToolsProtocol
 
 from ai_cloud.shared.problems import Problem
 
-# uvicorn's line as its HTTP protocols answer 400 (uvicorn 0.54, httptools_impl.py and
+# uvicorn's line as its HTTP protocols answer 400 (uvicorn 0.58, httptools_impl.py and
 # h11_impl.py).
 INVALID = "Invalid HTTP request received."
 # The blank line that ends a head, or a chunked body's trailer section (RFC 9112, 2.1, 7.1):
@@ -61,7 +61,7 @@ class _Refused(Exception):
 class _Flow(FlowControl):
     """uvicorn's control of what a connection reads, which a refusal stops for good: an
     application owed its answer before the refused request resumes reading as it receives
-    (uvicorn 0.54, httptools_impl.py), though what it would read is not served."""
+    (uvicorn 0.58, httptools_impl.py), though what it would read is not served."""
 
     stopped = False
 
@@ -76,7 +76,7 @@ class HttpProtocol(HttpToolsProtocol):
     blank line after its fields, and its fields within ``max_fields``, its trailers' too.
 
     httptools holds a field until it ends, and uvicorn every field and the target, with no
-    bound (uvicorn 0.54, httptools_impl.py; httptools 0.9.0, parser.pyx): a head of 10 MB was
+    bound (uvicorn 0.58, httptools_impl.py; httptools 0.9.0, parser.pyx): a head of 10 MB was
     taken (the review of ai-cloud#56). The protocol feeds the parser what came a piece at a
     time, each no larger than the bytes that the head may still hold, and cut after a blank
     line, the first after a head's start being its end, and at a body's declared length: so it
