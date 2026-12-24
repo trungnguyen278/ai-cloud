@@ -43,9 +43,14 @@ REPLAYED = {
         "devices/test_example.py::test_the_update_requests_example_runs_as_it_says"
     ),
     "drop-in.json": "drop_ins/test_drop_ins.py::test_the_drop_in_examples_run_as_they_say",
+    "setup-open.json": "devices/test_example.py::test_the_setup_open_example_runs_as_it_says",
 }
-# The examples that no test replays, and why: none now.
-LEFT_OUT: dict[str, str] = {}
+# The examples that no test replays, and why: those of minor versions above the one that the
+# cloud serves (README).
+LEFT_OUT = {
+    "drop-in-records.json": "The app API 1.20's deleteEnded, above the 1.19 that it serves.",
+    "held.json": "The app API 1.21's held devices, above the 1.19 that it serves.",
+}
 
 
 def example(name: str) -> list[dict[str, Any]]:

@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: MIT
-"""The app API's examples of a home's devices, of their updates and of the update requests
-(platform/protocols/app/examples/devices.json, updates.json and update-requests.json), from
-beginning to end: the app's requests as it makes them, and a robot of the tests' own that
-connects to the control channel, is told when it is removed or must update, and answers the
-update requests, where the examples say; and the cloud link's example of a device that must
+"""The app API's examples of a home's devices, of their updates, of the update requests and of
+opening set-up (platform/protocols/app/examples/devices.json, updates.json,
+update-requests.json and setup-open.json), from beginning to end: the app's requests as it
+makes them, and a robot of the tests' own that connects to the control channel, is told when
+it is removed or must update, and answers the update requests and the request to open set-up,
+where the examples say; and the cloud link's example of a device that must
 update (platform/protocols/cloud/examples/update-required.json), whose hellos the cloud
 refuses until it runs a version that the cloud allows."""
 
@@ -386,6 +387,76 @@ async def test_the_update_requests_example_runs_as_it_says(
     # A check every interval may tell it of beta's release once it follows beta, before it
     # reports it.
     assert robot.noticed in ([], ["0.9.0-beta.2"])
+
+
+class Opening(Updating):
+    """The robot of the example of opening set-up, which reports no updates, as the cloud
+    link's setup-open.json has it, and whether set-up is open on it."""
+
+    def __init__(self, cloud: Cloud, url: str, stack: AsyncExitStack, protocol: str) -> None:
+        super().__init__(cloud, url, stack, protocol)
+        self.software = "0.10.0"
+        self.setup = False
+
+    def _hello(self) -> dict[str, Any]:
+        described = {"kind": "robot", "model": "concept-v0", "software": self.software}
+        return {"protocol": self._protocol, "device": described, "setup": {"open": self.setup}}
+
+
+async def test_the_setup_open_example_runs_as_it_says(make_cloud) -> None:
+    """The app's example of a request to open set-up: Linh reads her robot, asks it to open
+    set-up, and again once the answer is lost, reads it once it has set up its new network
+    and connected again, and is told that it is not connected once it has lost its network
+    (the app API 1.19, Opening set-up). The robot answers as the cloud link's
+    setup-open.json has it."""
+    cloud = await make_cloud(devices={"device_answer_timeout": 0.5})
+    example = json.loads(
+        (platform_dir() / "app" / "examples" / "setup-open.json").read_text(encoding="utf-8")
+    )
+    linh = await cloud.sign_in("linh@example.com", "Linh")
+    home = await cloud.create_home(linh)
+    robot_id = str(ROBOT)
+    etags: set[str] = set()
+    async with served(cloud) as url, AsyncExitStack() as stack:
+        robot = Opening(cloud, url, stack, example["cloud_link"][robot_id])
+        await cloud.add_device(linh, home, robot.device, name="Bi")
+        await robot.connect()
+        messages = example["messages"]
+        for position, message in enumerate(messages):
+            if "note" in message:
+                if "reconnects through the new network" in message["note"]:
+                    # Set-up closed, and the robot connects again, with a hello that says so.
+                    await robot.switch_off()
+                    robot.setup = False
+                    await robot.connect()
+                if "loses its network" in message["note"]:
+                    await robot.switch_off()
+                continue
+            if "request" not in message:
+                continue
+            method, target = message["request"].split(" ", 1)
+            assert robot_id in target
+            answer = messages[position + 1]
+            expected = dict(answer["message"])
+            asking = asyncio.create_task(
+                cloud.http.request(method, target.replace(HOME, home["id"]), headers=bearer(linh))
+            )
+            if method == "POST" and answer["status"] == 200:
+                heard = await robot.hear()
+                assert heard == {"type": "setup.open", "seq": heard["seq"]}
+                robot.setup = True
+                await robot.say(
+                    {"type": "device.changed", "reply_to": heard["seq"], "setup": {"open": True}}
+                )
+            response = await asking
+            assert response.status_code == answer["status"], (target, response.text)
+            answered = response.json()
+            if "etag" in expected:
+                # The device's etag does not change.
+                etags.add(answered.pop("etag"))
+                del expected["etag"]
+            matches(expected, answered)
+    assert len(etags) == 1
 
 
 async def test_the_update_required_example_runs_as_it_says(make_cloud) -> None:

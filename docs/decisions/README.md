@@ -30,3 +30,4 @@ Each significant decision is a short file: context, decision, alternatives consi
 | [0022](0022-drop-in-records.md) | Drop In's ends from the accounts, and its records: each session's end told as an event, the records served to the home and swept after `drop_in_retention` | Accepted; amended by [ai-platform ADR-0028](https://github.com/trungnguyen278/ai-platform/blob/main/docs/decisions/0028-a-home-without-admins.md) (decision 2) | 2026-12-24 |
 | [0023](0023-one-uv.md) | One release of uv: the image's, which CI reads and a test holds the tests to | Accepted | 2026-12-24 |
 | [0024](0024-websocket-protocol-releases.md) | The api's WebSocket protocol held to the releases read, and a handshake that websockets refuses answered once | Accepted | 2026-12-24 |
+| [0025](0025-opening-set-up.md) | Opening set-up in the cloud: the device's `setup` in the registry as it last reported it, `setup.open` relayed as an update request | Accepted | 2026-12-25 |

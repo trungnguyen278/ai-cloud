@@ -35,6 +35,7 @@ from ai_cloud.devices.domain.link import (
     MINOR,
     NOT_FIRST,
     NOTICED,
+    SETUP_MINOR,
     Claim,
     Closed,
     Record,
@@ -121,9 +122,9 @@ class Store:
     lock is waited for, ``removing`` as a device is removed, before the registry holds it no
     more, and ``reporting`` as a device's updates are kept, which ``reports`` has, and
     ``described`` those of its hellos; ``drop_ins`` has what each report or hello gives of the
-    Drop In setting and ``allowed`` of the allowed classes. ``chosen`` has each device's
-    owner's choices of its updates, as the reports give them, and ``chosen_drop_in`` its
-    owner's Drop In setting."""
+    Drop In setting, ``allowed`` of the allowed classes and ``setups`` of whether set-up is
+    open. ``chosen`` has each device's owner's choices of its updates, as the reports give
+    them, and ``chosen_drop_in`` its owner's Drop In setting."""
 
     def __init__(self) -> None:
         self.held: dict[UUID, datetime] = {}
@@ -138,6 +139,7 @@ class Store:
         self.chosen_drop_in: dict[UUID, bool] = {}
         self.drop_ins: list[DropIn | None] = []
         self.allowed: list[tuple[str, ...] | None] = []
+        self.setups: list[bool | None] = []
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[Store]:
@@ -157,6 +159,7 @@ class Store:
         self.described.append(reported.update)
         self.drop_ins.append(reported.drop_in)
         self.allowed.append(reported.allowed_classes)
+        self.setups.append(reported.setup)
         self._choose(device_id, reported)
         return Kept(self.chosen.get(device_id, Choices()), self.chosen_drop_in.get(device_id))
 
@@ -176,6 +179,8 @@ class Store:
             self.drop_ins.append(reported.drop_in)
         if reported.allowed_classes is not None:
             self.allowed.append(reported.allowed_classes)
+        if reported.setup is not None:
+            self.setups.append(reported.setup)
         self._choose(device_id, reported)
         return self.held.get(device_id) == registered
 
@@ -1571,6 +1576,7 @@ REPLAYED = {
         "devices/test_example.py::test_the_update_required_example_runs_as_it_says"
     ),
     "drop-in.json": "drop_ins/test_drop_ins.py::test_the_drop_in_examples_run_as_they_say",
+    "setup-open.json": HERE + "test_the_setup_open_example_runs_as_it_says",
 }
 CONVERSATIONS = (
     "The cloud holds no conversations yet: it answers conversation.request with unavailable "
@@ -3962,6 +3968,170 @@ async def test_a_session_of_3_14_resumed_by_a_hello_of_3_15_takes_no_drop_in_con
         # The registry keeps the hello's drop_in, read by the hello's own minor.
         assert store.drop_ins[-1] == DropIn(on=False, default=True)
         assert await asked(replica, channel, DROP_IN_ON) is Reply.UNSUPPORTED
+        channel.gone()
+        await serving
+    assert channel.sent.empty()
+
+
+# Opening set-up (the cloud link 3.16, ADR-0029).
+
+SETUP_OPEN = {"type": "setup.open"}
+
+
+def hello_3_16(setup: bool | None, **changes: Any) -> dict[str, Any]:
+    """A robot's hello of 3.16, whose setup says ``setup`` unless it is None."""
+    said = {"protocol": "3.16", "device": ROBOT}
+    return hello(**(said | ({} if setup is None else {"setup": {"open": setup}}) | changes))
+
+
+async def test_the_setup_open_example_runs_as_it_says() -> None:
+    """The cloud link's example of a request to open set-up, relayed and answered, then again
+    while set-up is open, then set-up closing on the device (the cloud link 3.16,
+    examples/setup-open.json)."""
+    run = Example("setup-open.json")
+    store, bus = Store(), Bus()
+    replica = links(store, hints=bus)
+    channel = Channel()
+    async with running(replica, heard=bus):
+        serving, said = await opened(replica, held(store), channel, run.device(0))
+        run.check(said, 1)
+        assert store.setups == [False]
+        for request, answer in ((2, 3), (4, 5)):
+            asking = asked(replica, channel, run.cloud(request))
+            run.check(await channel.hear(), request)
+            channel.say(run.device(answer))
+            assert await asking is Reply.CHANGED
+            # Kept before the app reads the device again.
+            assert store.setups[-1] is True
+        channel.say(run.device(6))
+        await handled(channel, 3)
+        assert store.setups == [False, True, True, False]
+        channel.gone()
+        await serving
+
+
+@pytest.mark.parametrize(
+    ("minor", "kept"),
+    [pytest.param(SETUP_MINOR - 1, False, id="3.15"), pytest.param(MINOR, True, id="its own")],
+)
+async def test_a_device_s_setup_is_kept_from_a_session_of_3_16(minor: int, kept: bool) -> None:
+    """A hello's and a device.changed's setup, read in a session of 3.16 or later; a cloud of
+    before ignores them (the cloud link 3.16, Opening set-up)."""
+    store = Store()
+    replica = links(store)
+    channel = Channel()
+    first = hello_3_16(False, protocol=f"3.{minor}")
+    serving, _ = await opened(replica, held(store), channel, first)
+    channel.say({"type": "device.changed", "seq": 1, "setup": {"open": True}})
+    await handled(channel, 1)
+    channel.gone()
+    await serving
+    assert store.setups == ([False, True] if kept else [None])
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        pytest.param(hello_3_16(None, update=DEFAULTS), id="no setup"),
+        pytest.param(hello_3_16(False, protocol=f"3.{SETUP_MINOR - 1}"), id="3.15"),
+    ],
+)
+async def test_setup_open_reaches_only_a_device_that_opens_set_up_on_request(
+    first: dict[str, Any],
+) -> None:
+    """Only in a session of 3.16 or later, to a device whose latest hello carries setup (the
+    cloud link 3.16, Opening set-up): any other is answered unsupported, and is sent nothing."""
+    store, bus = Store(), Bus()
+    replica = links(store, hints=bus)
+    channel = Channel()
+    async with running(replica, heard=bus):
+        serving, _ = await opened(replica, held(store), channel, first)
+        assert await asked(replica, channel, SETUP_OPEN) is Reply.UNSUPPORTED
+        channel.gone()
+        await serving
+    assert channel.sent.empty()
+
+
+async def test_a_setup_open_answer_needs_setup_and_a_refusal_is_told_apart() -> None:
+    """A device.changed that answers setup.open carries setup, and one that answers an update
+    request update: one without it is no answer that the cloud can give back. A device that
+    does not open set-up on request answers not_supported, and any other code is a failure
+    (the cloud link 3.16, Opening set-up; Errors)."""
+    store, bus = Store(), Bus()
+    replica = links(store, hints=bus)
+    channel = Channel()
+    first = hello_3_16(False, update=DEFAULTS)
+    async with running(replica, heard=bus):
+        serving, _ = await opened(replica, held(store), channel, first)
+        asking = asked(replica, channel, SETUP_OPEN)
+        assert await channel.hear() == SETUP_OPEN | {"seq": 1}
+        channel.say({"type": "device.changed", "seq": 1, "reply_to": 1, "update": DEFAULTS})
+        assert await asking is Reply.FAILED
+        asking = asked(replica, channel, {"type": "update.configure", "automatic": False})
+        assert (await channel.hear())["seq"] == 2
+        channel.say({"type": "device.changed", "seq": 2, "reply_to": 2, "setup": {"open": True}})
+        assert await asking is Reply.FAILED
+        refusals = ((3, "not_supported", Reply.UNSUPPORTED), (4, "busy", Reply.FAILED))
+        for seq, code, reply in refusals:
+            asking = asked(replica, channel, SETUP_OPEN)
+            assert (await channel.hear())["seq"] == seq
+            refusal = {"type": "error", "seq": seq, "reply_to": seq, "code": code}
+            channel.say(refusal | {"message": "no set-up on request here"})
+            assert await asking is reply
+        channel.gone()
+        await serving
+
+
+async def test_a_device_changed_that_carries_setup_replaces_the_session_s() -> None:
+    """A device.changed replaces the session's setup, as a resuming hello does (Resuming a
+    session): once one carries it, the session takes setup.open, as the registry, which keeps
+    it, shows it (the cloud link 3.16, Opening set-up; the app API 1.19)."""
+    store, bus = Store(), Bus()
+    replica = links(store, hints=bus)
+    channel = Channel()
+    async with running(replica, heard=bus):
+        serving, _ = await opened(replica, held(store), channel, hello_3_16(None))
+        channel.say({"type": "device.changed", "seq": 1, "setup": {"open": False}})
+        await handled(channel, 1)
+        assert store.setups == [None, False]
+        asking = asked(replica, channel, SETUP_OPEN)
+        assert await channel.hear() == SETUP_OPEN | {"seq": 1}
+        channel.say({"type": "device.changed", "seq": 2, "reply_to": 1, "setup": {"open": True}})
+        assert await asking is Reply.CHANGED
+        channel.gone()
+        await serving
+
+
+@pytest.mark.parametrize(
+    ("minor", "setup"),
+    [
+        pytest.param(SETUP_MINOR - 1, True, id="a session of 3.15"),
+        pytest.param(MINOR, None, id="a hello without setup"),
+    ],
+)
+async def test_a_resumed_session_takes_setup_open_by_its_minor_and_its_latest_hello(
+    minor: int, setup: bool | None
+) -> None:
+    """A session keeps the minor that it began with (Resuming a session): one of 3.15 that a
+    device of 3.16 resumes is sent no setup.open, which goes only in a session of 3.16 or
+    later, though the registry keeps the hello's setup, read by the hello's own minor. And a
+    resuming hello's setup replaces the session's: one without it takes no setup.open."""
+    store, bus, records = Store(), Bus(), Records()
+    replica = links(store, hints=bus, records=records)
+    opening = held(store)
+    began = hello_3_16(False)
+    session = (await answered_hello(replica, opening, began))["session"]
+    parked = records.held[opening.device_id]
+    parked.record = dataclasses.replace(parked.record, minor=minor)
+    again = {name: value for name, value in began.items() if name != "setup"}
+    if setup is not None:
+        again["setup"] = {"open": setup}
+    channel = Channel()
+    async with running(replica, heard=bus):
+        serving, said = await opened(replica, opening, channel, resuming(session, 0, **again))
+        assert (said["resumed"], said["protocol"]) == (True, f"3.{minor}")
+        assert store.setups[-1] is setup
+        assert await asked(replica, channel, SETUP_OPEN) is Reply.UNSUPPORTED
         channel.gone()
         await serving
     assert channel.sent.empty()
