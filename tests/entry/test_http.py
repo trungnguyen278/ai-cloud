@@ -492,7 +492,7 @@ async def test_a_refused_request_is_not_answered_once_the_server_stops(
     protocol.data_received(padded(1000, target=b"/1") + padded(HEAD + 1, target=b"/2"))
     await settled()
     # As the server shuts down: the request before it is answered, with connection: close
-    # (uvicorn 0.54, httptools_impl.py).
+    # (uvicorn 0.58, httptools_impl.py).
     protocol.shutdown()
     app.go.set()
     assert await answered(transport, 1) == [200]
@@ -567,7 +567,7 @@ async def test_a_request_to_upgrade_to_what_is_not_served_is_served_as_it_came(
     protocol = connected(make_settings, app, transport)
     first = padded(HEAD - 100, b"Connection: Upgrade", b"Upgrade: h2c", target=b"/first")
     protocol.data_received(first[:-1])
-    # What came after it in the same read is dropped, as uvicorn drops it (uvicorn 0.54,
+    # What came after it in the same read is dropped, as uvicorn drops it (uvicorn 0.58,
     # httptools_impl.py).
     protocol.data_received(first[-1:] + padded(1000, target=b"/dropped"))
     protocol.data_received(padded(HEAD, target=b"/second"))
@@ -661,10 +661,50 @@ async def test_the_api_s_server_runs_the_protocol(make_settings: Any) -> None:
     assert refusal.endswith(b'"detail":"a request\'s head has %d bytes at most"}' % HEAD)
 
 
+async def test_the_api_s_server_answers_once_a_handshake_that_websockets_refuses(
+    make_settings: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A field past websockets' line (8,192 bytes, websockets 17.4, http11.py) in a head that
+    # the api takes whole: websockets fails it some 8 KiB before the head ends, and uvicorn
+    # 0.58 answered again for each piece after it, into the closed transport, which asyncio
+    # warns of from its fifth write.
+    head = b"GET / HTTP/1.1\r\n" + HOST + b"".join(field + b"\r\n" for field in WEBSOCKET)
+    head += b"X-Long: " + b"a" * (HEAD - len(head) - len(b"X-Long: \r\n\r\n")) + b"\r\n\r\n"
+    assert len(head) == HEAD
+    loggers = [logging.getLogger("uvicorn.error"), logging.getLogger("asyncio")]
+    for each in loggers:
+        each.addHandler(caplog.handler)
+    config = server_config(Application(), make_settings(), host="127.0.0.1", port=0, lifespan="off")  # type: ignore[arg-type]
+    server = uvicorn.Server(config)
+    serving = asyncio.create_task(server.serve())
+    try:
+        async with asyncio.timeout(WAIT):
+            while not server.started:
+                assert not serving.done(), "the server stopped"
+                await asyncio.sleep(0.01)
+        port = server.servers[0].sockets[0].getsockname()[1]
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            writer.write(head)
+            async with asyncio.timeout(WAIT):
+                written = await reader.read()
+        finally:
+            writer.close()
+    finally:
+        server.should_exit = True
+        await serving
+        for each in loggers:
+            each.removeHandler(caplog.handler)
+    # websockets' answer, not the api's own to a head too large.
+    assert re.findall(rb"HTTP/1\.1 (\d{3}) ", written) == [b"431"]
+    assert b"a request's head" not in written
+    assert [each.getMessage() for each in caplog.records if each.levelno >= logging.WARNING] == []
+
+
 # What the protocol was written against, and what to read again before either moves.
 WRITTEN_AGAINST = {
     "uvicorn": (
-        "0.54.0",
+        "0.58.0",
         "read uvicorn's protocols/http/httptools_impl.py and flow_control.py again against "
         "HttpProtocol (src/ai_cloud/entry/http.py): its data_received, which HttpProtocol's "
         "copies, and the callbacks, cycles, queue of pipelined requests and flow control that "

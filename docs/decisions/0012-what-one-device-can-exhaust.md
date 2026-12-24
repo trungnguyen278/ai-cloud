@@ -3,7 +3,10 @@
 - **Status:** Accepted, 2026-11-23: the owner left the choice to the assistant. The values are starting points, in `config/base.toml`.
 - **Date:** 2026-11-21, revised 2026-11-22 after the two reviews of ai-cloud#32, and as the cloud link 3.4 bounds the frames; 2026-11-23, as the cloud link 3.6 ends a session over 1002
 - **Amends:** [ADR-0011](0011-control-channels.md): it bounds what one device can exhaust of a control channel, cutting decision 7's connection whose device reads nothing once it is closed, limiting decision 2's handshake, and bounding the frames below the messages
-- **Revised:** 2026-12-12, for the cloud link 3.11: in decision 1, the Pings and unsolicited Pongs let through at once are two of `ping_interval`, each rounded up to a whole second, and one more, 41 at the starting point, not twice `ping_interval`, 40, which refused the next Ping, on time, after a stall that the device survives; and the api sends neither Pings nor unsolicited Pongs, which it never did.
+- **Amended by:** [ADR-0024](0024-websocket-protocol-releases.md): decision 1's protocol parses no further a handshake that websockets cannot parse once uvicorn has answered it; decision 5's finish of a refusal goes, as the follow-up below said once a release had uvicorn's pull request 3138; and the protocol is held by a test to the releases of uvicorn and websockets that were read.
+- **Revised:**
+  - 2026-12-12, for the cloud link 3.11: in decision 1, the Pings and unsolicited Pongs let through at once are two of `ping_interval`, each rounded up to a whole second, and one more, 41 at the starting point, not twice `ping_interval`, 40, which refused the next Ping, on time, after a stall that the device survives; and the api sends neither Pings nor unsolicited Pongs, which it never did.
+  - 2026-12-24, for uvicorn 0.58: the protocol runs on uvicorn 0.58.0, not 0.54, which marks a refused handshake complete from the refusal's start (pull request 3138, in 0.55.0); the protocol's own `send` that did so is gone (ADR-0024).
 
 ## Context
 

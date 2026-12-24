@@ -7,7 +7,6 @@ import asyncio
 import math
 from typing import Any, cast
 
-from uvicorn._types import ASGISendEvent
 from uvicorn.protocols.websockets.websockets_sansio_impl import WebSocketsSansIOProtocol
 from websockets.frames import CloseCode, Frame
 from websockets.protocol import State
@@ -45,7 +44,7 @@ class WebSocketProtocol(WebSocketsSansIOProtocol):
     the peer's errors and refusals logged as no error of the cloud's.
 
     What comes below the application. A Ping, a Pong or a fragment is no message that the
-    application sees, nor counts, and uvicorn 0.54 handles each as it comes. The cloud link
+    application sees, nor counts, and uvicorn 0.58 handles each as it comes. The cloud link
     bounds them (Messages, Frames, since 3.4), and past its bounds the connection closes with
     1008, "policy violation" (RFC 6455, 7.4.1): on a fragment under 1 KiB that is not its
     message's last, and on Pings and unsolicited Pongs past one a second, with two of the
@@ -70,32 +69,33 @@ class WebSocketProtocol(WebSocketsSansIOProtocol):
     to close one, and asyncio's then waits for what is buffered to leave: "buffered data will
     be flushed asynchronously" (asyncio's Transports, docs.python.org/3.14). A peer that
     reads nothing lets nothing leave, and holds its connection for ever. The protocol has no
-    other bound in uvicorn 0.54: its pull request 3230, which would add one, was open on
-    2026-11-21. So each close here is cut short, with ``abort``, once ``close_timeout`` has
+    other bound in uvicorn 0.58: its pull request 3230, which would add one, was still open on
+    2026-12-24. So each close here is cut short, with ``abort``, once ``close_timeout`` has
     passed without the connection ending, as Node's ws terminates a connection whose close
     took longer than its ``closeTimeout`` (its doc/ws.md, read 2026-11-12). The closing
     handshake waits as long for the peer's close frame, where uvicorn waits 10 s.
 
     The peer's errors. A frame that breaks WebSocket's rules before the handshake is answered
-    has no close frame to answer it, where uvicorn 0.54 asserts that one was sent, and asyncio
+    has no close frame to answer it, where uvicorn 0.58 asserts that one was sent, and asyncio
     then logs the failure with its traceback: the connection closes here, as it would. Text
     that is no UTF-8 fails the connection with 1007 (RFC 6455, 8.1 and 7.4.1), as in uvicorn,
     which logs it as an error of its own, with a traceback: the session's end notes it here,
     as it notes a message too large. A frame that breaks WebSocket's own rules after the
     handshake fails the connection with 1002, "protocol error" (RFC 6455, 5.1 to 5.5 and
-    7.4.1): websockets 17.3 sends the close, and uvicorn 0.54 passes its code on as the
+    7.4.1): websockets 17.3 sends the close, and uvicorn 0.58 passes its code on as the
     connection's end, which the session's end notes too (the cloud link, since 3.6).
 
-    Refusals. uvicorn 0.54 leaves the handshake of a connection that the application refused
-    unfinished, and so logs an error for each once the application returns, "ASGI callable
-    returned without completing handshake": anyone could write the log full. A refusal sent
-    whole finishes it here, as uvicorn's pull request 3138 does from the refusal's start
-    (merged 2026-10-25, in no release on 2026-11-22).
+    Handshakes. A handshake that websockets cannot parse, with a line past its 8 KiB or more
+    than 128 fields (websockets 17.4, http11.py), uvicorn 0.58 answers with websockets' 414 or
+    431, or a 400, and closes the connection (its pull request 3236, in 0.55); 0.54 answered
+    nothing, and held the connection open. Nothing after it is parsed here: uvicorn would
+    answer again for each piece. A refused handshake is finished from the refusal's start,
+    and logs no error (uvicorn's pull request 3138, in 0.55).
 
     Logs. websockets 17.3 logs, once its logger takes DEBUG, each header of the handshake that
     came and of its answer, and each frame but the middle of a long one (its server.py and
     protocol.py, behind ``Protocol.debug``, read as the protocol is made): a device's access
-    token with its ``Authorization``, and what both sides say. uvicorn 0.54 gives it
+    token with its ``Authorization``, and what both sides say. uvicorn 0.58 gives it
     ``uvicorn.error``, which takes the root's level, and whose own lines, errors among them, no
     level could keep without websockets'. So websockets logs none of them here, whatever the
     level (SEC-5); its lines at INFO, and uvicorn's, are kept."""
@@ -139,18 +139,21 @@ class WebSocketProtocol(WebSocketsSansIOProtocol):
         return not self.read_paused
 
     def _read(self) -> None:
-        while (
-            self._unread
-            and not self.read_paused
-            and not self._broken
-            and self.conn.parser_exc is None
-        ):
+        while self._unread and not self.read_paused and not self._ended():
             piece = bytes(self._unread[:PIECE])
             del self._unread[:PIECE]
             super().data_received(piece)
-        if self._broken or self.conn.parser_exc is not None:
+        if self._ended():
             # Nothing more of it is parsed.
             self._unread.clear()
+
+    def _ended(self) -> bool:
+        """Whether nothing more of what came is parsed: the peer broke the link's rules or
+        WebSocket's, or sent a handshake that websockets could not parse, which uvicorn has
+        answered (Handshakes, above)."""
+        return (
+            self._broken or self.conn.parser_exc is not None or self.conn.handshake_exc is not None
+        )
 
     def handle_text(self, event: Frame) -> None:
         if self._kept(event):
@@ -203,7 +206,7 @@ class WebSocketProtocol(WebSocketsSansIOProtocol):
         if self.curr_msg_data_type != "text":
             super().send_receive_event_to_app()
             return
-        # uvicorn 0.54's, but for text that is no UTF-8, whose failure it logs: decoding the
+        # uvicorn 0.58's, but for text that is no UTF-8, whose failure it logs: decoding the
         # text once more, to tell first, would cost about what reading its JSON costs, 0.5 ms
         # for 1 MiB (measured 2026-11-22).
         data = self.frames[0] if len(self.frames) == 1 else b"".join(self.frames)
@@ -250,12 +253,6 @@ class WebSocketProtocol(WebSocketsSansIOProtocol):
         self.handle_parser_exception()
 
     # Writing.
-
-    async def send(self, message: ASGISendEvent) -> None:
-        await super().send(message)
-        if self.initial_response is not None and self.close_sent:
-            # The refusal went whole, and the connection closes.
-            self.handshake_complete = True
 
     def resume_writing(self) -> None:
         super().resume_writing()
