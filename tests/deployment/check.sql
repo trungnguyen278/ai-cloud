@@ -33,6 +33,7 @@ BEGIN
         WHERE id = '0193f0a0-0000-7000-8000-000000000004'
             AND home_id = '0193f0a0-0000-7000-8000-000000000002'
             AND software = '1.0.0' AND link_major = 3 AND link_minor = 13
+            AND session_major = 3 AND session_minor = 13
             AND name = 'A robot' AND version = 1
     ) THEN
         RAISE EXCEPTION 'the device was not kept';

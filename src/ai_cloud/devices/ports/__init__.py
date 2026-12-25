@@ -16,6 +16,7 @@ from ai_cloud.devices.domain.link import Claim, Closed, Handing, Keeping, Record
 from ai_cloud.devices.domain.model import (
     Allowed,
     Answer,
+    Carried,
     Challenge,
     Description,
     Device,
@@ -126,9 +127,13 @@ class Transaction(Protocol):
         owner's, if it is still under the registration of ``registered``; whether it is."""
         ...
 
-    async def forget_setup(self, device_id: UUID, registered: datetime) -> None:
-        """Forget whether set-up is open on the device, as a hello without ``setup`` does, if
-        it is still under the registration of ``registered``."""
+    async def keep_session(
+        self, device_id: UUID, registered: datetime, link: tuple[int, int], carried: Carried
+    ) -> None:
+        """Keep ``link`` as the version of the device's latest session, and forget each part
+        of its reports that such a session does not carry, as a hello that lacks it does,
+        with its owner's choices of an update that it cannot report, if it is still under the
+        registration of ``registered``."""
         ...
 
     async def registrations(self, device_ids: Collection[UUID]) -> dict[UUID, datetime]:

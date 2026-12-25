@@ -89,7 +89,7 @@ from ai_cloud.devices.domain.link import (
     Record,
     Unanswerable,
 )
-from ai_cloud.devices.domain.model import Choices, DropIn, Kept, Opening, Reported
+from ai_cloud.devices.domain.model import Choices, Kept, Opening, Reported
 from ai_cloud.devices.domain.requests import (
     Answered,
     DeviceRequest,
@@ -286,19 +286,20 @@ class Links:
             # A newer connection of the device claimed the session meanwhile: it goes on there.
             session.end(TAKEN_OVER)
             return None
-        if (
-            isinstance(resumed, Record)
-            and resumed.minor < link.SETUP_MINOR
-            and hello.setup is not None
-        ):
-            # The session keeps the minor that it began with: one before 3.16, which this
-            # hello resumes, reads no setup in a device.changed and takes no setup.open, so the
-            # registry shows none until a session of 3.16 (ADR-0026).
-            async with self._store.transaction() as store:
-                await store.forget_setup(session.device_id, session.registered)
         record = resumed or Record(
             uuid.uuid7(), session.device_id, session.registered, hello.terms, hello.session_minor
         )
+        # The session's version, which a resume keeps: the app reads by it what the device
+        # reports and what it can be asked, and the registry holds nothing of the hello that
+        # a device.changed of it cannot carry, since nothing in the session corrects it (the
+        # cloud link 3.18, The session, hello: A resuming hello; ai-platform's ADR-0035).
+        async with self._store.transaction() as store:
+            await store.keep_session(
+                session.device_id,
+                session.registered,
+                (link.MAJOR, record.minor),
+                link.carried(record.minor),
+            )
         if resumed is None:
             await self.records.start(record, session.connection)
         session.begin(record, hello, choices, resumed=resumed is not None)
@@ -892,8 +893,14 @@ class Session:
         self._open = False
         # The versions that the session's notices named, oldest first, up to link.NOTICED.
         self._noticed: list[str] = []
-        # The update requests sent, by their number, with when their asker stops waiting.
-        self._asked: dict[int, tuple[Relayed, float]] = {}
+        # The update requests sent, by their number, until they are answered or their asker
+        # stops waiting.
+        self._asked: dict[int, Relayed] = {}
+        # Whether the session, resumed, is older than both sides, which ends it once quiet;
+        # and the number of the last message taken before the device's first ping on this
+        # connection, once it came (_quiet).
+        self._older = False
+        self._pinged: int | None = None
         # The conversation that the session holds, if any: one that it started, or the one
         # that the device's hello names, which the cloud holds; and the number of its
         # conversation.start, while the device may refuse it.
@@ -942,11 +949,10 @@ class Session:
         self.taken = record.received
         self.sent = record.sent
         self._noticed = list(record.noticed)
-        drop_in = hello.drop_in
         self._choices = Kept(
-            choices.update.only(hello.update.defaults) if hello.update else Choices(),
-            choices.drop_in if drop_in is not None and drop_in.default else None,
+            choices.update.only(hello.update.defaults) if hello.update else Choices()
         )
+        self._older = record.minor < hello.session_minor
         kept = record.kept
         if resumed and hello.resume is not None:
             kept = kept[len(kept) - (record.sent - hello.resume.received) :]
@@ -974,6 +980,7 @@ class Session:
             return
         self.conversation = self._starting = None
         self._send(link.conversation_end(conversation, reason))
+        self._quiet()
 
     async def run(self) -> str:
         """Hold the session until it ends; how it ended. A session that its connection holds
@@ -1152,11 +1159,11 @@ class Session:
             return Reply.UNSUPPORTED
         if request.start is not None and self.conversation is not None:
             return Reply.BUSY
-        now = asyncio.get_running_loop().time()
-        # Those whose asker stopped waiting need no answer.
-        self._asked = {seq: asked for seq, asked in self._asked.items() if asked[1] > now}
         self._send(request.message())
-        self._asked[self.sent] = (relayed, now + self._links.answer_timeout)
+        self._asked[self.sent] = relayed
+        asyncio.get_running_loop().call_later(
+            self._links.answer_timeout, self._stopped_waiting, self.sent
+        )
         if request.start is not None:
             self.hold(request.start.conversation, self.sent)
         return None
@@ -1352,6 +1359,7 @@ class Session:
             finally:
                 self._busy = False
             self._queued.popleft()
+            self._quiet()
 
     async def _halt(self, handling: asyncio.Task[None]) -> None:
         """Stop handling as the session pauses, once the message in hand, if any, is handled,
@@ -1406,7 +1414,32 @@ class Session:
         while self._kept and self.sent - len(self._kept) < message.body["received"]:
             self._kept.popleft()
         self._outbox.put_nowait(link.encode({"type": "pong", "received": self.received}))
+        if self._pinged is None:
+            # Its first ping on this connection follows what it sends again and the
+            # device.changed that corrects its hello (Resuming a session: Its first ping).
+            self._pinged = self.taken
+            self._quiet()
         return None
+
+    def _quiet(self) -> None:
+        """End the session, if older than both sides, at its first quiet moment from the
+        device's first ping on this connection, with ``bye`` ``newer_version``, for a session
+        of the newer version: all that came before that ping handled, no message in hand, no
+        conversation open, and no request whose asker still waits for its answer (The session,
+        hello: A session older than both sides; ai-platform's ADR-0035, decision 3). What
+        comes after the ping and crosses the bye is not handled, as with any bye."""
+        if not self._older or not self._sending or self._pinged is None:
+            return
+        if self.received < self._pinged or self._busy or self.conversation is not None:
+            return
+        if not self._asked:
+            self.end(Bye.NEWER_VERSION)
+
+    def _stopped_waiting(self, seq: int) -> None:
+        """Forget the request ``seq`` once its asker stops waiting: it needs no answer, which
+        the session then takes as any that comes late (_answered)."""
+        self._asked.pop(seq, None)
+        self._quiet()
 
     def _unanswerable(self, frame: Unanswerable) -> str:
         """End the session over a frame that it cannot answer (Messages, Validation)."""
@@ -1484,7 +1517,7 @@ class Session:
         if "update" in message and self.minor >= link.UPDATE_MINOR:
             update = link.read_update(message["update"], self.minor)
         if "drop_in" in message and self.minor >= link.DROP_IN_MINOR:
-            drop_in = DropIn.read(message["drop_in"])
+            drop_in = message["drop_in"]["on"]
         if "setup" in message and self.minor >= link.SETUP_MINOR:
             setup = message["setup"]["open"]
         allowed = message.get("allowed_classes")
@@ -1507,8 +1540,7 @@ class Session:
 
     def _answered(self, message: dict[str, Any]) -> Relayed | None:
         """The request that ``message`` answers, while its asker waits: once."""
-        asked = self._asked.pop(message.get("reply_to"), None)
-        return None if asked is None else asked[0]
+        return self._asked.pop(message.get("reply_to"), None)
 
     async def _leave(self, seq: int) -> None:
         """Remove the device from its home, as its leave ``seq`` asks, then end the session

@@ -41,10 +41,10 @@ from ai_cloud.devices.domain.link import (
     Record,
 )
 from ai_cloud.devices.domain.model import (
+    Carried,
     Choices,
     Description,
     Device,
-    DropIn,
     Kept,
     Opening,
     Reported,
@@ -130,9 +130,10 @@ class Store:
     more, and ``reporting`` as a device's updates are kept, which ``reports`` has, and
     ``described`` those of its hellos; ``drop_ins`` has what each report or hello gives of the
     Drop In setting, ``allowed`` of the allowed classes and ``setups`` of whether set-up is
-    open, with None for each time that it is forgotten. ``chosen`` has each device's owner's
-    choices of its updates, as the reports give them, and ``chosen_drop_in`` its owner's Drop
-    In setting."""
+    open. ``chosen`` has each device's owner's choices of its updates, as the reports give
+    them, and ``sessions`` the version of each session kept, with what it carries of the
+    reports, which the registry forgets the rest of, and the owner's update choices with
+    them before 3.8 (keep_session)."""
 
     def __init__(self) -> None:
         self.held: dict[UUID, datetime] = {}
@@ -144,10 +145,10 @@ class Store:
         self.reports: list[UpdateReport] = []
         self.described: list[UpdateReport | None] = []
         self.chosen: dict[UUID, Choices] = {}
-        self.chosen_drop_in: dict[UUID, bool] = {}
-        self.drop_ins: list[DropIn | None] = []
+        self.drop_ins: list[bool | None] = []
         self.allowed: list[tuple[str, ...] | None] = []
         self.setups: list[bool | None] = []
+        self.sessions: list[tuple[tuple[int, int], Carried]] = []
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[Store]:
@@ -169,14 +170,12 @@ class Store:
         self.allowed.append(reported.allowed_classes)
         self.setups.append(reported.setup)
         self._choose(device_id, reported)
-        return Kept(self.chosen.get(device_id, Choices()), self.chosen_drop_in.get(device_id))
+        return Kept(self.chosen.get(device_id, Choices()))
 
     def _choose(self, device_id: UUID, reported: Reported) -> None:
         if (update := reported.update) is not None:
             before = self.chosen.get(device_id, Choices())
             self.chosen[device_id] = dataclasses.replace(before, **update.chosen().fields())
-        if reported.drop_in is not None and reported.drop_in.chosen is not None:
-            self.chosen_drop_in[device_id] = reported.drop_in.chosen
 
     async def report(self, device_id: UUID, registered: datetime, reported: Reported) -> bool:
         assert reported != Reported(), "a report holds at least one part"
@@ -192,9 +191,14 @@ class Store:
         self._choose(device_id, reported)
         return self.held.get(device_id) == registered
 
-    async def forget_setup(self, device_id: UUID, registered: datetime) -> None:
-        if self.held.get(device_id) == registered:
-            self.setups.append(None)
+    async def keep_session(
+        self, device_id: UUID, registered: datetime, link: tuple[int, int], carried: Carried
+    ) -> None:
+        if self.held.get(device_id) != registered:
+            return
+        self.sessions.append((link, carried))
+        if not carried.update:
+            self.chosen.pop(device_id, None)
 
     async def registrations(self, device_ids: Collection[UUID]) -> dict[UUID, datetime]:
         return {each: self.held[each] for each in device_ids if each in self.held}
@@ -1580,6 +1584,7 @@ REPLAYED = {
     "lost-data.json": HERE + "test_the_lost_data_example_runs_as_it_says",
     "resume.json": HERE + "test_the_resume_example_runs_as_it_says",
     "resume-older-version.json": HERE + "test_the_resume_older_version_example_runs_as_it_says",
+    "resume-older-drop-in.json": HERE + "test_the_resume_older_drop_in_example_runs_as_it_says",
     "takeover.json": HERE + "test_the_takeover_example_runs_as_it_says",
     "update.json": HERE + "test_the_update_example_runs_as_it_says",
     "update-hello.json": HERE + "test_the_update_hello_example_runs_as_it_says",
@@ -2778,6 +2783,19 @@ async def handled(channel: Channel, seq: int) -> None:
             await asyncio.sleep(0.01)
 
 
+PING = {"type": "ping", "received": 0}
+NEWER_VERSION = {"type": "bye", "reason": "newer_version"}
+
+
+async def quieted(channel: Channel) -> None:
+    """The device's first ping on ``channel``, which resumed a session older than both sides,
+    its pong, and the bye that ends the session once quiet (the cloud link 3.18, The session,
+    hello: A session older than both sides)."""
+    channel.say(PING)
+    assert (await channel.hear())["type"] == "pong"
+    assert await channel.hear() == NEWER_VERSION
+
+
 UPDATE = {
     "channel": "beta",
     "automatic": False,
@@ -3742,7 +3760,11 @@ async def test_a_resumed_session_s_device_changed_counts_by_the_session_s_versio
     assert store.chosen[opening.device_id] == Choices("beta", False)
     changed = DEFAULTS | {"defaults": ["channel"]}
     channel.say({"type": "device.changed", "seq": 1, "update": changed})
-    await handled(channel, 1)
+    if minor < 12:
+        # Of 3.11, below both sides: it ends once quiet, which is after its device.changed.
+        await quieted(channel)
+    else:
+        await handled(channel, 1)
     assert store.chosen[opening.device_id] == chosen
     channel.gone()
     await serving
@@ -3772,10 +3794,11 @@ async def test_the_resume_older_version_example_runs_as_it_says() -> None:
     run.check(said | {"conversations": True}, 1)
     assert store.chosen[opening.device_id] == Choices("stable", False)
     channel.say(run.device(2))
-    await handled(channel, 13)
+    # Its first ping, which the example leaves out, comes after: the session, of 3.11, is
+    # below both sides, and ends once quiet (the cloud link 3.18).
+    await quieted(channel)
     assert store.reports[-1] == UpdateReport.read(run.device(2)["update"])
     assert store.chosen[opening.device_id] == Choices("stable", False)
-    channel.gone()
     await serving
 
 
@@ -3805,55 +3828,41 @@ async def test_the_drop_in_example_s_setting_runs_as_it_says() -> None:
         serving, said = await opened(replica, opening, channel, run.device(0))
         # The cloud holds conversations from 3.15, as the example's does.
         run.check(said, 1)
-        assert store.drop_ins == [DropIn(on=False, default=True)]
+        assert store.drop_ins == [False]
         assert store.allowed == [tuple(run.device(0)["allowed_classes"])]
-        assert store.chosen_drop_in == {}
         asking = asked(replica, channel, run.cloud(2))
         run.check(await channel.hear(), 2)
         channel.say(run.device(3))
         assert await asking == Replied(Reply.CHANGED, sent=True)
         # Kept before the app reads the device again.
-        assert store.drop_ins[-1] == DropIn(on=True)
-        assert store.chosen_drop_in == {opening.device_id: True}
+        assert store.drop_ins[-1] is True
         channel.gone()
         await serving
 
 
-async def test_a_device_that_names_its_drop_in_a_default_gets_back_its_owner_s() -> None:
+@pytest.mark.parametrize("minor", [DROP_IN_MINOR, MINOR])
+async def test_a_device_gets_back_no_drop_in_setting(minor: int) -> None:
+    """The cloud keeps no Drop In setting to give back, and gives none back, in a session of
+    any version: a device that loses its data starts from off, since a turn-off on the device
+    may never have reached the cloud (the cloud link 3.18, Drop In; PRIV-1)."""
     store = Store()
     replica = links(store)
     opening = held(store)
-    # Nothing kept, and a default is never taken for the owner's.
-    assert "choices" not in await answered_hello(replica, opening, hello_3_15(OFF_BY_DEFAULT))
-    assert store.chosen_drop_in == {}
-    # The value that a hello reports without default is the owner's, given back to one that
-    # names it a default.
-    assert "choices" not in await answered_hello(replica, opening, hello_3_15({"on": True}))
-    answer = await answered_hello(replica, opening, hello_3_15(OFF_BY_DEFAULT))
-    assert answer["choices"] == {"drop_in": {"on": True}}
-    # A hello without drop_in, or a session of 3.14, gets none, and changes none.
-    assert "choices" not in await answered_hello(replica, opening, hello_3_15(None))
-    before = hello_3_15(OFF_BY_DEFAULT, protocol=f"3.{DROP_IN_MINOR - 1}")
-    assert "choices" not in await answered_hello(replica, opening, before)
-    assert store.chosen_drop_in == {opening.device_id: True}
-    # Off is the owner's too.
-    assert "choices" not in await answered_hello(replica, opening, hello_3_15({"on": False}))
-    answer = await answered_hello(replica, opening, hello_3_15(OFF_BY_DEFAULT))
-    assert answer["choices"] == {"drop_in": {"on": False}}
+    for drop_in in ({"on": True}, OFF_BY_DEFAULT, {"on": False}, OFF_BY_DEFAULT):
+        first = hello_3_15(drop_in, protocol=f"3.{minor}")
+        assert "choices" not in await answered_hello(replica, opening, first)
+    # Each as the device reported it, its default or not.
+    assert store.drop_ins == [True, False, False, False]
 
 
-async def test_the_owner_s_drop_in_and_updates_are_given_back_together() -> None:
+async def test_the_update_s_choices_alone_are_given_back_to_a_device_that_takes_drop_ins() -> None:
     store = Store()
     replica = links(store)
     opening = held(store)
     store.chosen[opening.device_id] = Choices("beta", automatic=False)
-    store.chosen_drop_in[opening.device_id] = True
     lost = DEFAULTS | {"defaults": ["channel", "automatic"]}
     answer = await answered_hello(replica, opening, hello_3_15(OFF_BY_DEFAULT, update=lost))
-    assert answer["choices"] == {
-        "update": {"channel": "beta", "automatic": False},
-        "drop_in": {"on": True},
-    }
+    assert answer["choices"] == {"update": {"channel": "beta", "automatic": False}}
 
 
 @pytest.mark.parametrize(
@@ -3871,17 +3880,12 @@ async def test_a_device_s_drop_in_is_kept_from_a_session_of_3_15(minor: int, kep
     serving, _ = await opened(replica, opening, channel, first)
     channel.say({"type": "device.changed", "seq": 1, "drop_in": {"on": True}})
     await handled(channel, 1)
-    # A default reported later leaves the owner's as kept.
+    # A default is the device's setting as well.
     channel.say({"type": "device.changed", "seq": 2, "drop_in": OFF_BY_DEFAULT})
     await handled(channel, 2)
     channel.gone()
     await serving
-    if kept:
-        assert store.drop_ins == [DropIn(False, True), DropIn(True), DropIn(False, True)]
-        assert store.chosen_drop_in == {opening.device_id: True}
-    else:
-        assert store.drop_ins == [None]
-        assert store.chosen_drop_in == {}
+    assert store.drop_ins == ([False, True, False] if kept else [None])
 
 
 async def test_a_device_s_allowed_classes_are_kept_as_it_reports_them() -> None:
@@ -3977,8 +3981,10 @@ async def test_a_session_of_3_14_resumed_by_a_hello_of_3_15_takes_no_drop_in_con
     async with running(replica, heard=bus):
         serving, said = await opened(replica, opening, channel, resuming(session, 0, **began))
         assert (said["resumed"], said["protocol"]) == (True, f"3.{DROP_IN_MINOR - 1}")
-        # The registry keeps the hello's drop_in, read by the hello's own minor.
-        assert store.drop_ins[-1] == DropIn(on=False, default=True)
+        # The hello is read by its own minor, and the registry then forgets its drop_in, which
+        # a session of 3.14 does not carry (the cloud link 3.18, A resuming hello).
+        assert store.drop_ins[-1] is False
+        assert store.sessions[-1] == ((3, DROP_IN_MINOR - 1), Carried(True, False, False))
         assert await asked(replica, channel, DROP_IN_ON) == Replied(Reply.UNSUPPORTED, sent=False)
         channel.gone()
         await serving
@@ -4115,22 +4121,23 @@ async def test_a_device_changed_that_carries_setup_replaces_the_session_s() -> N
 
 
 @pytest.mark.parametrize(
-    ("minor", "setup", "kept", "takes"),
+    ("minor", "setup", "takes"),
     [
-        pytest.param(SETUP_MINOR - 1, True, [True, None], False, id="a session of 3.15"),
-        pytest.param(SETUP_MINOR - 1, None, [None], False, id="3.15, a hello without setup"),
-        pytest.param(MINOR, None, [None], False, id="a hello without setup"),
-        pytest.param(MINOR, True, [True], True, id="a session of 3.16"),
+        pytest.param(SETUP_MINOR - 1, True, False, id="a session of 3.15"),
+        pytest.param(SETUP_MINOR - 1, None, False, id="3.15, a hello without setup"),
+        pytest.param(MINOR, None, False, id="a hello without setup"),
+        pytest.param(MINOR, True, True, id="a session of 3.16"),
     ],
 )
 async def test_a_resumed_session_takes_setup_open_by_its_minor_and_its_latest_hello(
-    minor: int, setup: bool | None, kept: list[bool | None], takes: bool
+    minor: int, setup: bool | None, takes: bool
 ) -> None:
     """A session keeps the minor that it began with (Resuming a session): one of 3.15 that a
     device of 3.16 resumes is sent no setup.open, which goes only in a session of 3.16 or
     later, and the registry forgets the setup that the hello gave, which no device.changed
-    of the session would change (docs/decisions/0026-setup-in-an-older-session.md). And a
-    resuming hello's setup replaces the session's: one without it takes no setup.open."""
+    of the session would change (the cloud link 3.18, A resuming hello; ai-platform's
+    ADR-0035, decision 1). And a resuming hello's setup replaces the session's: one without
+    it takes no setup.open."""
     store, bus, records = Store(), Bus(), Records()
     replica = links(store, hints=bus, records=records)
     opening = held(store)
@@ -4145,7 +4152,9 @@ async def test_a_resumed_session_takes_setup_open_by_its_minor_and_its_latest_he
     async with running(replica, heard=bus):
         serving, said = await opened(replica, opening, channel, resuming(session, 0, **again))
         assert (said["resumed"], said["protocol"]) == (True, f"3.{minor}")
-        assert store.setups == [False, *kept]
+        assert store.setups == [False, setup]
+        carried = Carried(True, True, minor >= SETUP_MINOR)
+        assert store.sessions == [((3, MINOR), Carried(True, True, True)), ((3, minor), carried)]
         if not takes:
             assert await asked(replica, channel, SETUP_OPEN) == Replied(
                 Reply.UNSUPPORTED, sent=False
@@ -4153,6 +4162,263 @@ async def test_a_resumed_session_takes_setup_open_by_its_minor_and_its_latest_he
         channel.gone()
         await serving
     assert channel.sent.empty()
+
+
+# A session older than both sides (the cloud link 3.18; ai-platform's ADR-0035, decision 3).
+
+CONFIGURE = {"type": "update.configure", "automatic": False}
+
+
+async def resumed_older(
+    replica: Links,
+    records: Records,
+    opening: Opening,
+    channel: Channel,
+    first: dict[str, Any],
+    minor: int,
+) -> tuple[asyncio.Task[None], str]:
+    """The session that ``first`` began, as a cloud of ``minor`` kept it, resumed on
+    ``channel`` by the same hello; and the session."""
+    session = (await answered_hello(replica, opening, first))["session"]
+    parked = records.held[opening.device_id]
+    parked.record = dataclasses.replace(parked.record, minor=minor)
+    serving, said = await opened(replica, opening, channel, resuming(session, 0, **first))
+    assert (said["resumed"], said["protocol"]) == (True, f"3.{minor}")
+    return serving, session
+
+
+async def test_the_resume_older_drop_in_example_runs_as_it_says() -> None:
+    """A device of 3.15 resumes a session that a cloud of 3.14 began: the registry takes none
+    of its hello's drop_in, and the session ends once quiet, from the device's first ping,
+    with bye newer_version; its new session, of 3.15, takes it. Then, registered again after
+    a loss of its data, it gets no Drop In setting back (the cloud link 3.18, A resuming
+    hello, A session older than both sides, Drop In)."""
+    run = Example("resume-older-drop-in.json")
+    store, records = Store(), Records()
+    replica = links(store, records=records)
+    opening = held(store)
+    # The session, which its first hello began, the same but for the resume: a cloud of 3.14
+    # answered it, handled 9 of its messages and sent it 5.
+    first = run.steps[0]["message"]
+    began = {name: value for name, value in first.items() if name != "resume"}
+    session = (await answered_hello(replica, opening, began))["session"]
+    parked = records.held[opening.device_id]
+    parked.record = dataclasses.replace(parked.record, minor=14, received=9, sent=5)
+    run.sessions[first["resume"]["session"]] = session
+    channel = Channel()
+    serving, said = await opened(replica, opening, channel, run.device(0))
+    # The example's cloud holds conversations, which this one does not before 3.15.
+    assert said["conversations"] is False
+    run.check(said | {"conversations": True}, 1)
+    assert store.sessions[-1] == ((3, 14), Carried(True, False, False))
+    channel.say(run.device(2))
+    run.check(await channel.hear(), 3)
+    run.check(await channel.hear(), 4)
+    await serving
+    assert channel.closed == 1000
+    channel = Channel()
+    serving, said = await opened(replica, opening, channel, run.device(5))
+    run.check(said, 6)
+    assert store.sessions[-1] == ((3, 15), Carried(True, True, False))
+    assert store.drop_ins[-1] is True
+    channel.gone()
+    await serving
+    # Registered again, after its data was lost: of its own registration, which the registry
+    # keeps nothing of from the one before.
+    again = REGISTERED + timedelta(hours=6)
+    store.held[opening.device_id] = again
+    said = await answered_hello(replica, Opening(opening.device_id, HOME, again), run.device(7))
+    run.check(said, 8)
+    assert store.drop_ins[-1] is False
+
+
+@pytest.mark.parametrize(
+    ("protocol", "minor", "ends"),
+    [
+        pytest.param(f"3.{DROP_IN_MINOR}", DROP_IN_MINOR - 1, True, id="below both"),
+        pytest.param(f"3.{DROP_IN_MINOR}", DROP_IN_MINOR, False, id="the hello's"),
+        pytest.param(f"3.{MINOR + 1}", MINOR, False, id="the cloud's"),
+    ],
+)
+async def test_a_resumed_session_below_both_sides_ends_from_the_first_ping_once_quiet(
+    protocol: str, minor: int, ends: bool
+) -> None:
+    """With bye newer_version, for good, so that the device begins a session of the newer
+    version (The session, hello: A session older than both sides). A session of the
+    hello's version, or of the cloud's, goes on."""
+    store, records = Store(), Records()
+    replica = links(store, records=records)
+    opening = held(store)
+    channel = Channel()
+    first = hello_3_15({"on": True}, protocol=protocol)
+    serving, session = await resumed_older(replica, records, opening, channel, first, minor)
+    if not ends:
+        for _ in range(2):
+            channel.say(PING)
+            assert await channel.hear() == {"type": "pong", "received": 0}
+        # A pong can cross a bye: the session itself says that it goes on.
+        assert session_of(replica, channel).ending is None
+        channel.gone()
+        await serving
+    else:
+        await quieted(channel)
+        await serving
+        assert channel.closed == 1000
+    said = await answered_hello(replica, opening, resuming(session, 0, **first))
+    assert said["resumed"] is not ends
+
+
+async def test_an_older_session_ends_once_all_before_the_first_ping_is_handled() -> None:
+    """The device pings after what it sends again and the device.changed that corrects its
+    hello (Resuming a session): the cloud handles all of it before it ends the session, and
+    nothing ends it before that ping."""
+    store, records = Store(), Records()
+    replica = links(store, records=records)
+    opening = held(store)
+    channel = Channel()
+    first = hello_3_15({"on": True})
+    serving, _ = await resumed_older(replica, records, opening, channel, first, DROP_IN_MINOR - 1)
+    older = session_of(replica, channel)
+    channel.say({"type": "device.changed", "seq": 1, "allowed_classes": ["informational"]})
+    await until(lambda: older.received == 1)
+    assert older.ending is None
+    # One in hand, one that waits, then the first ping.
+    letting = asyncio.Event()
+    store.reporting = letting.wait  # type: ignore[assignment]
+    channel.say({"type": "device.changed", "seq": 2, "allowed_classes": ["system"]})
+    await until(lambda: older._busy)
+    channel.say({"type": "device.changed", "seq": 3, "allowed_classes": ["privacy"]})
+    channel.say(PING)
+    assert await channel.hear() == {"type": "pong", "received": 1}
+    assert older.ending is None
+    letting.set()
+    assert await channel.hear() == NEWER_VERSION
+    await serving
+    assert store.allowed[-3:] == [("informational",), ("system",), ("privacy",)]
+
+
+async def test_what_comes_after_the_first_ping_may_cross_the_bye() -> None:
+    """The first quiet moment counts from the device's first ping: a later one does not put
+    it off, and what comes after that first ping and crosses the bye is not handled, as with
+    any bye; the device's new session restates it (The session, hello: A session older than
+    both sides)."""
+    store, bus, records = Store(), Bus(), Records()
+    replica = links(store, hints=bus, records=records, answer_timeout=0.1)
+    opening = held(store)
+    channel = Channel()
+    first = hello_3_15(None, update=DEFAULTS)
+    async with running(replica, heard=bus):
+        serving, _ = await resumed_older(
+            replica, records, opening, channel, first, DROP_IN_MINOR - 1
+        )
+        older = session_of(replica, channel)
+        asking = asked(replica, channel, CONFIGURE)
+        assert (await channel.hear())["type"] == "update.configure"
+        channel.say(PING)
+        assert await channel.hear() == {"type": "pong", "received": 0}
+        letting = asyncio.Event()
+        store.reporting = letting.wait  # type: ignore[assignment]
+        channel.say({"type": "device.changed", "seq": 1, "allowed_classes": ["informational"]})
+        await until(lambda: older._busy)
+        channel.say({"type": "device.changed", "seq": 2, "allowed_classes": ["system"]})
+        channel.say(PING)
+        assert await channel.hear() == {"type": "pong", "received": 0}
+        await timed_out(asking)
+        # Its asker no longer waits, but a message is in hand.
+        await until(lambda: not older._asked)
+        assert older.ending is None
+        letting.set()
+        assert await channel.hear() == NEWER_VERSION
+        await serving
+    assert store.allowed[-1] == ("informational",)
+
+
+@pytest.mark.parametrize("answered", [True, False], ids=["answered", "its asker stops waiting"])
+async def test_an_older_session_ends_once_it_waits_on_its_device_for_no_answer(
+    answered: bool,
+) -> None:
+    store, bus, records = Store(), Bus(), Records()
+    replica = links(store, hints=bus, records=records, answer_timeout=5 if answered else 0.1)
+    opening = held(store)
+    channel = Channel()
+    first = hello_3_15(None, update=DEFAULTS)
+    async with running(replica, heard=bus):
+        serving, _ = await resumed_older(
+            replica, records, opening, channel, first, DROP_IN_MINOR - 1
+        )
+        asking = asked(replica, channel, CONFIGURE)
+        seq = (await channel.hear())["seq"]
+        channel.say(PING)
+        assert await channel.hear() == {"type": "pong", "received": 0}
+        assert session_of(replica, channel).ending is None
+        if answered:
+            channel.say({"type": "device.changed", "seq": 1, "reply_to": seq, "update": DEFAULTS})
+            assert await asking == Replied(Reply.CHANGED, sent=True)
+        else:
+            await timed_out(asking)
+        assert await channel.hear() == NEWER_VERSION
+        await serving
+
+
+@pytest.mark.parametrize("by", ["device", "cloud"])
+async def test_an_older_session_ends_once_its_conversation_ends(by: str) -> None:
+    """A session of 3.15, which holds conversations, that a device of 3.16 resumes: ended by
+    the device's conversation.end or by the cloud's."""
+    store, records = Store(), Records()
+    replica = links(store, records=records)
+    opening = held(store)
+    channel = Channel()
+    first = hello_3_16(False)
+    serving, _ = await resumed_older(replica, records, opening, channel, first, SETUP_MINOR - 1)
+    older = session_of(replica, channel)
+    conversation = uuid.uuid7()
+    older.hold(conversation, None)
+    for _ in range(2):
+        channel.say(PING)
+        assert await channel.hear() == {"type": "pong", "received": 0}
+    assert older.ending is None
+    if by == "device":
+        end = {"type": "conversation.end", "seq": 1, "conversation": str(conversation)}
+        channel.say(end | {"reason": "user"})
+    else:
+        older.end_conversation(conversation, "user")
+        assert (await channel.hear())["type"] == "conversation.end"
+    assert await channel.hear() == NEWER_VERSION
+    await serving
+
+
+async def test_an_older_session_that_pauses_waits_for_the_next_connection_s_first_ping() -> None:
+    """A pause is no quiet moment: the session stays to resume, even once the message in hand
+    as it paused is handled, and the connection that resumes it waits for its own first
+    ping."""
+    store, records = Store(), Records()
+    replica = links(store, records=records)
+    opening = held(store)
+    channel = Channel()
+    first = hello_3_15({"on": True})
+    serving, session = await resumed_older(
+        replica, records, opening, channel, first, DROP_IN_MINOR - 1
+    )
+    older = session_of(replica, channel)
+    letting = asyncio.Event()
+    store.reporting = letting.wait  # type: ignore[assignment]
+    channel.say({"type": "device.changed", "seq": 1, "allowed_classes": ["informational"]})
+    await until(lambda: older._busy)
+    channel.say(PING)
+    assert await channel.hear() == {"type": "pong", "received": 0}
+    channel.gone()
+    await until(lambda: older._halted)
+    letting.set()
+    await serving
+    assert channel.sent.empty()
+    second = Channel()
+    serving, said = await opened(replica, opening, second, resuming(session, 0, **first))
+    assert (said["resumed"], said["received"]) == (True, 1)
+    second.say({"type": "device.changed", "seq": 2, "allowed_classes": ["system"]})
+    await until(lambda: store.allowed[-1] == ("system",))
+    assert session_of(replica, second).ending is None
+    await quieted(second)
+    await serving
 
 
 # The ends of conversations that a device sends, kept by the module that opened them.

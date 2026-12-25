@@ -2,7 +2,9 @@
 
 - **Status:** Accepted, 2026-12-23: technical decisions delegated to the assistant by the coordinator's brief on Drop In, part A, within ai-platform's [ADR-0027](https://github.com/trungnguyen278/ai-platform/blob/main/docs/decisions/0027-drop-in.md), which decides what each side does.
 - **Date:** 2026-12-23
-- **Amended by:** ai-platform's [ADR-0028](https://github.com/trungnguyen278/ai-platform/blob/main/docs/decisions/0028-a-home-without-admins.md), 2026-12-25: decision 7 no longer holds; with the app API 1.18, the owner and the members alike turn a device's Drop In on and off, and the devices module asks the accounts only whether a person is of the home (`People.in_home`).
+- **Amended by:**
+  - ai-platform's [ADR-0028](https://github.com/trungnguyen278/ai-platform/blob/main/docs/decisions/0028-a-home-without-admins.md), 2026-12-25: decision 7 no longer holds; with the app API 1.18, the owner and the members alike turn a device's Drop In on and off, and the devices module asks the accounts only whether a person is of the home (`People.in_home`).
+  - ai-platform's [ADR-0035](https://github.com/trungnguyen278/ai-platform/blob/main/docs/decisions/0035-fields-a-resumed-session-cannot-carry.md), 2026-12-25, with the cloud link 3.18 and the app API 1.23: the cloud gives back no Drop In setting, in a session of any version, so decision 4's `chosen_drop_in` is dropped (`devices_0011`) and decision 5's cloud reads and keeps each device's setting, but gives none back; the registry keeps the version of each device's latest session (`session_major`, `session_minor`), by which the app API gives `drop_in`, and holds no `drop_in` from a `hello` that resumes a session of before 3.15.
 
 ## Context
 
