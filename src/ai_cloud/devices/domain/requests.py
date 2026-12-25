@@ -183,8 +183,20 @@ class Relayed:
 
 
 @dataclass(frozen=True)
+class Replied:
+    """How a request ended, and whether the device was asked: a session sends nothing when it
+    cannot take the request, and gives its own reply at once, ``not_connected``,
+    ``unsupported`` or ``busy``. A request that the device was not asked does not count
+    against the rates of the requests relayed (the app API 1.22, How often a device is
+    asked)."""
+
+    reply: Reply
+    sent: bool
+
+
+@dataclass(frozen=True)
 class Answered:
     """A request's answer, on its way back to the replica that asked."""
 
     id: UUID
-    reply: Reply
+    replied: Replied

@@ -34,7 +34,7 @@ from ai_cloud.devices.db.tables import MIGRATIONS
 from ai_cloud.devices.domain.errors import DeviceTimedOut
 from ai_cloud.devices.domain.link import MAJOR, MAX_MESSAGE, MINOR, EndReason
 from ai_cloud.devices.domain.model import Held, Target
-from ai_cloud.devices.domain.requests import ConversationStart, Reply
+from ai_cloud.devices.domain.requests import ConversationStart, Replied, Reply
 from ai_cloud.devices.ports import Conversations, DropInSwitch, Lowests, Releases
 from ai_cloud.devices.routes import router
 from ai_cloud.devices.service import DevicesService, DeviceTokens, Forgetting, Links, Sweeps
@@ -57,6 +57,7 @@ __all__ = [
     "EndReason",
     "Held",
     "Registry",
+    "Replied",
     "Reply",
     "Target",
     "consumers",
@@ -69,6 +70,8 @@ LINK_VERSION = (MAJOR, MINOR)
 CHALLENGE_RATE_PREFIX = "devices:challenge-rate:"
 TOKEN_RATE_PREFIX = "devices:token-rate:"
 CONNECTION_RATE_PREFIX = "devices:connection-rate:"
+RELAY_RATE_PREFIX = "devices:relay-rate:"
+DEVICE_RELAY_RATE_PREFIX = "devices:device-relay-rate:"
 
 
 class Devices:
@@ -103,7 +106,7 @@ class Devices:
             keys=keys,
             store=store,
             assertions=RedisAssertions(redis),
-            token_rate=RedisRateLimiter(redis, TOKEN_RATE_PREFIX, settings.token_rate),
+            token_rate=RedisRateLimiter(redis, (TOKEN_RATE_PREFIX, settings.token_rate)),
         )
         self._links = Links(
             settings=settings.link,
@@ -114,7 +117,7 @@ class Devices:
             sessions=sessions,
             hints=hints,
             connection_rate=RedisRateLimiter(
-                redis, CONNECTION_RATE_PREFIX, settings.connection_rate
+                redis, (CONNECTION_RATE_PREFIX, settings.connection_rate)
             ),
             lowests=lowests,
             releases=releases,
@@ -131,7 +134,14 @@ class Devices:
             presence=presence,
             sessions=sessions,
             hints=hints,
-            challenge_rate=RedisRateLimiter(redis, CHALLENGE_RATE_PREFIX, settings.challenge_rate),
+            challenge_rate=RedisRateLimiter(
+                redis, (CHALLENGE_RATE_PREFIX, settings.challenge_rate)
+            ),
+            relay_rate=RedisRateLimiter(
+                redis,
+                (RELAY_RATE_PREFIX, settings.relay_rate),
+                (DEVICE_RELAY_RATE_PREFIX, settings.device_relay_rate),
+            ),
             lowests=lowests,
             releases=releases,
             requests=self._links,
@@ -144,13 +154,24 @@ class Devices:
         home holds no such device."""
         return await self._service.target(home_id, device_id)
 
+    async def count_relay(self, account_id: UUID, device_id: UUID) -> float:
+        """0 if the rates of the requests relayed to the devices take one more from the account
+        to the device, which counts against both; otherwise the seconds until both would, and
+        nothing counts. ``RatesUnavailable`` if they cannot be counted now."""
+        return await self._service.count_relay(account_id, device_id)
+
+    async def give_back_relay(self, account_id: UUID, device_id: UUID) -> None:
+        """Give back what ``count_relay`` counted, for a request that the device was not asked
+        after all; while the rates cannot count, it stays counted."""
+        await self._service.give_back_relay(account_id, device_id)
+
     async def start(
         self, device_id: UUID, connection: UUID, start: ConversationStart, *, by: float
-    ) -> Reply:
+    ) -> Replied:
         """Send a Drop In's conversation.start in the session that ``connection`` holds, on
-        whichever replica holds it; why the session could not take it, or the device's
-        refusal. ``DeviceTimedOut`` if none came by the loop's time ``by``: a device that joins
-        the room answers nothing."""
+        whichever replica holds it; why the session could not take it, unsent, or the
+        device's refusal. ``DeviceTimedOut`` if none came by the loop's time ``by``: a device
+        that joins the room answers nothing."""
         return await self._service.start(device_id, connection, start, by=by)
 
     async def run(self, stop: asyncio.Event) -> None:

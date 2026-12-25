@@ -315,6 +315,22 @@ ipv6_prefix = 64
 limit = 10
 period = 60
 
+[devices.relay_rate]
+# How many requests one account has the cloud relay to devices, whichever it asks: 10 at once,
+# then 10 a minute, past which the request gets 429 and when to ask again, and the device is
+# not asked (the app API 1.22, How often a device is asked). Google's Device Access takes 10
+# commands a minute from each person of a project (its limits, read 2026-12-25).
+limit = 10
+period = 60
+
+[devices.device_relay_rate]
+# How many requests the cloud relays to one device, whoever asks: 30 at once, then one every
+# 36 s, 100 an hour, the most that the app API's limit allows (its Limits, 1.22), after Google's
+# Device Access numbers for a camera (30 a minute, 100 an hour, read 2026-12-25). Each request
+# to open set-up lets someone near the device try codes, which this bounds (SEC-16).
+limit = 30
+period = 1080
+
 [devices.link]
 # The devices' control channels (the cloud link's Settings, and
 # docs/decisions/0011-control-channels.md).

@@ -9,6 +9,7 @@ the one keyspace.
 from typing import Annotated
 
 from pydantic import Field
+from redis import exceptions
 from redis.asyncio import Redis
 
 from ai_cloud.shared.config import ConfigError, Settings
@@ -16,6 +17,13 @@ from ai_cloud.shared.config import ConfigError, Settings
 REDIS_URL_ENV = "AI_CLOUD_REDIS_URL"
 
 _SCHEMES = ("redis://", "rediss://", "unix://")
+
+# The errors by which redis-py says that Redis cannot be reached now: no connection, or no
+# answer in time. What needs Redis then answers 503, with no Retry-After, as a rate that cannot
+# count does (docs/decisions/0027-rates-without-redis.md).
+UNREACHABLE = (exceptions.ConnectionError, exceptions.TimeoutError)
+# What such an answer says, which names no value (SEC-5).
+UNREACHABLE_DETAIL = "a store that the request needs cannot be reached now"
 
 
 class RedisSettings(Settings):

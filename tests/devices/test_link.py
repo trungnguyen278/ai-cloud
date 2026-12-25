@@ -38,6 +38,7 @@ from link import (
     token,
     url,
 )
+from outage import Outage
 from releases import publishing
 from uvicorn.protocols.http.httptools_impl import HttpToolsProtocol
 from websockets.asyncio.client import ClientConnection, connect
@@ -54,15 +55,30 @@ from ai_cloud.devices.adapters.redis import (
     RedisRelay,
     _relayed,
 )
-from ai_cloud.devices.api import CONNECTION_RATE_PREFIX, LINK_VERSION, MAX_MESSAGE, consumers
+from ai_cloud.devices.api import (
+    CONNECTION_RATE_PREFIX,
+    DEVICE_RELAY_RATE_PREFIX,
+    LINK_VERSION,
+    MAX_MESSAGE,
+    RELAY_RATE_PREFIX,
+    consumers,
+)
 from ai_cloud.devices.domain.link import DROP_IN_MINOR, SETUP_MINOR
-from ai_cloud.devices.domain.requests import CONFIGURE, Answered, DeviceRequest, Relayed, Reply
-from ai_cloud.devices.service.links import Links
+from ai_cloud.devices.domain.requests import (
+    CONFIGURE,
+    Answered,
+    DeviceRequest,
+    Relayed,
+    Replied,
+    Reply,
+)
+from ai_cloud.devices.service.links import Links, Session
 from ai_cloud.drop_ins.api import DropIns
 from ai_cloud.entry import websocket
 from ai_cloud.entry.api import ApiServer, server_config
 from ai_cloud.shared.database import create_engine
 from ai_cloud.shared.events import Event
+from ai_cloud.shared.rates import RatesUnavailable, RedisRateLimiter
 from ai_cloud.updates.api import Updates
 
 pytestmark = pytest.mark.anyio
@@ -1741,8 +1757,8 @@ async def test_each_reply_reaches_the_app_as_the_app_api_names_it(
         await link.open(device=ROBOT, **said)
         for reply, status, code in replies:
 
-            async def replied(*_: Any, reply: Reply = reply) -> Reply:
-                return reply
+            async def replied(*_: Any, reply: Reply = reply) -> Replied:
+                return Replied(reply, sent=True)
 
             monkeypatch.setattr(Links, "ask", replied)
             problem(await asked(cloud, tokens, path, action, body), status, code)
@@ -1763,14 +1779,290 @@ async def test_a_device_that_leaves_its_home_before_it_is_read_back_is_not_found
     tokens, home, device = await registered(cloud)
     path = f"/app/v1/homes/{home['id']}/devices/{device.id}"
 
-    async def answered_then_removed(*_: Any) -> Reply:
+    async def answered_then_removed(*_: Any) -> Replied:
         assert (await cloud.http.delete(path, headers=bearer(tokens))).status_code == 204
-        return Reply.CHANGED
+        return Replied(Reply.CHANGED, sent=True)
 
     async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
         await link.open(device=ROBOT, **said)
         monkeypatch.setattr(Links, "ask", answered_then_removed)
         problem(await asked(cloud, tokens, path, action, body), 404)
+
+
+# Each request that counts against the rates of the requests relayed, its body, and a hello
+# whose device takes it (the app API 1.22, How often a device is asked).
+COUNTED = [
+    pytest.param(
+        "installUpdate",
+        {"version": "0.8.0"},
+        {"protocol": "3.9", "update": FOLLOWS},
+        id="installUpdate",
+    ),
+    pytest.param(
+        "cancelUpdate", {"version": "0.8.0"}, {"protocol": "3.9", "update": FOLLOWS}, id="cancel"
+    ),
+    pytest.param(
+        "configureUpdates",
+        {"automatic": True},
+        {"protocol": "3.9", "update": FOLLOWS},
+        id="configureUpdates",
+    ),
+    pytest.param("openSetup", None, {"protocol": "3.16", "setup": {"open": False}}, id="setup"),
+    pytest.param(
+        "configureDropIn", {"on": True}, {"protocol": "3.15", "drop_in": {"on": False}}, id="on"
+    ),
+]
+
+
+def over_the_rate(response: httpx2.Response, retry_after: str) -> None:
+    problem(response, 429)
+    assert response.headers["retry-after"] == retry_after
+
+
+async def free(cloud: Cloud, prefix: str) -> None:
+    """Let the rates of ``prefix`` have room again, as time would."""
+    await cloud.redis("DEL", *await cloud.redis("KEYS", prefix + "*"))
+
+
+@pytest.mark.parametrize(("action", "body", "said"), COUNTED)
+async def test_a_relayed_request_counts_against_both_rates_or_neither(
+    make_cloud,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    body: dict[str, Any] | None,
+    said: dict[str, Any],
+) -> None:
+    """Past the account's rate or the device's, 429 with Retry-After in whole seconds, and the
+    device is asked nothing; a request that either refuses counts for neither (the app API
+    1.22, How often a device is asked)."""
+    relay_rate = {"limit": 2, "period": 60}  # one every 30 s
+    device_relay_rate = {"limit": 3, "period": 1080}  # one every 360 s
+    cloud = await make_cloud(
+        devices={"relay_rate": relay_rate, "device_relay_rate": device_relay_rate}
+    )
+    await turned(cloud, True)
+    family = await cloud.family()
+    device = Device()
+    await cloud.add_device(family.owner, family.home, device)
+    path = f"{family.path}/devices/{device.id}"
+    sent: list[DeviceRequest] = []
+
+    async def changed(*asked: Any, **_: Any) -> Replied:
+        sent.append(asked[-1])
+        return Replied(Reply.CHANGED, sent=True)
+
+    async def ask(tokens: dict[str, Any]) -> httpx2.Response:
+        return await asked(cloud, tokens, path, action, body)
+
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(device=ROBOT, **said)
+        monkeypatch.setattr(Links, "ask", changed)
+        assert [(await ask(family.owner)).status_code for _ in range(2)] == [200, 200]
+        # The owner's rate refuses, so the device's counts nothing...
+        over_the_rate(await ask(family.owner), "30")
+        # ...and takes a member's request, its third.
+        assert (await ask(family.member)).status_code == 200
+        # Then it refuses, whoever asks, so the member's rate counts nothing...
+        over_the_rate(await ask(family.member), "360")
+        over_the_rate(await ask(family.second), "360")
+        assert len(sent) == 3
+        # ...and takes the member's second once the device's has room again.
+        await free(cloud, DEVICE_RELAY_RATE_PREFIX)
+        assert (await ask(family.member)).status_code == 200
+        over_the_rate(await ask(family.member), "30")
+    assert len(sent) == 4
+
+
+async def test_what_the_cloud_answers_itself_counts_for_no_rate(make_cloud) -> None:
+    """The roles' problems, device_unsupported and device_not_connected come before the rates,
+    and count for neither (the app API 1.22, How often a device is asked)."""
+    cloud = await make_cloud(
+        devices={
+            "relay_rate": {"limit": 1, "period": 60},
+            "device_answer_timeout": 0.3,
+        }
+    )
+    family = await cloud.family()
+    device = Device()
+    await cloud.add_device(family.owner, family.home, device)
+    path = f"{family.path}/devices/{device.id}"
+
+    async def ask(tokens: dict[str, Any]) -> httpx2.Response:
+        return await asked(cloud, tokens, path, "openSetup", None)
+
+    problem(await ask(family.outsider), 404)
+    problem(await ask(family.owner), 409, "device_unsupported")
+    async with served(cloud) as url:
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open(protocol="3.16", device=ROBOT, setup={"open": False})
+        await until(lambda: _disconnected(cloud, family.owner, family.home, device))
+        problem(await ask(family.owner), 409, "device_not_connected")
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open(protocol="3.16", device=ROBOT, setup={"open": False})
+            # The first that the device is asked, which it does not answer in time.
+            asking = asyncio.create_task(ask(family.owner))
+            assert (await link.hear())["type"] == "setup.open"
+            problem(await asking, 504)
+            over_the_rate(await ask(family.owner), "60")
+
+
+async def test_what_the_device_s_session_does_not_send_counts_for_no_rate(
+    make_cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A request that the device's session refuses at once, sending nothing, as not_connected
+    or unsupported, counts for neither rate: the replica that holds it says so with its
+    answer, and the one that asked gives the count back (the app API 1.22, How often a device
+    is asked)."""
+    cloud = await make_cloud(
+        devices={
+            "relay_rate": {"limit": 1, "period": 60},
+            "device_relay_rate": {"limit": 2, "period": 1080},
+        }
+    )
+    family = await cloud.family()
+    device = Device()
+    await cloud.add_device(family.owner, family.home, device)
+    path = f"{family.path}/devices/{device.id}"
+    sent: list[DeviceRequest] = []
+
+    async def changed(*asked: Any, **_: Any) -> Replied:
+        sent.append(asked[-1])
+        return Replied(Reply.CHANGED, sent=True)
+
+    async def ask(tokens: dict[str, Any]) -> httpx2.Response:
+        return await asked(cloud, tokens, path, "openSetup", None)
+
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(protocol="3.16", device=ROBOT, setup={"open": False})
+        refusals = [
+            (Reply.NOT_CONNECTED, "device_not_connected"),
+            (Reply.UNSUPPORTED, "device_unsupported"),
+        ]
+        for reply, code in refusals:
+            with monkeypatch.context() as patched:
+                patched.setattr(Session, "ask", lambda *_, reply=reply: reply)
+                problem(await ask(family.owner), 409, code)
+        # Both rates have their whole share still: the owner's one, and the device's two.
+        monkeypatch.setattr(Links, "ask", changed)
+        assert (await ask(family.owner)).status_code == 200
+        over_the_rate(await ask(family.owner), "60")
+        assert (await ask(family.member)).status_code == 200
+        over_the_rate(await ask(family.second), "540")
+    assert len(sent) == 2
+
+
+async def test_turning_drop_in_off_is_never_refused_for_a_rate(
+    make_cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nor does it count, so that a person of the home can stop at once anyone who hears the
+    room (the app API 1.22, How often a device is asked)."""
+    cloud = await make_cloud(devices={"relay_rate": {"limit": 2, "period": 60}})
+    await turned(cloud, True)
+    family = await cloud.family()
+    device = Device()
+    await cloud.add_device(family.owner, family.home, device)
+    path = f"{family.path}/devices/{device.id}"
+    sent: list[DeviceRequest] = []
+
+    async def changed(*asked: Any, **_: Any) -> Replied:
+        sent.append(asked[-1])
+        return Replied(Reply.CHANGED, sent=True)
+
+    async def turn(on: bool) -> httpx2.Response:
+        return await asked(cloud, family.owner, path, "configureDropIn", {"on": on})
+
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(protocol="3.15", device=ROBOT, drop_in={"on": False})
+        monkeypatch.setattr(Links, "ask", changed)
+        assert (await turn(True)).status_code == 200
+        assert [(await turn(False)).status_code for _ in range(3)] == [200] * 3
+        assert (await turn(True)).status_code == 200
+        over_the_rate(await turn(True), "30")
+        assert (await turn(False)).status_code == 200
+    assert [request.on for request in sent] == [True, False, False, False, True, False]
+
+
+async def uncounted(*_: Any) -> float:
+    raise RatesUnavailable("the rates cannot be counted now")
+
+
+async def test_while_the_rates_cannot_count_a_relayed_request_reaches_nothing(
+    cloud, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """503 with no Retry-After, before the device is asked, and not logged
+    (docs/decisions/0027-rates-without-redis.md)."""
+    tokens, home, device = await registered(cloud)
+    path = f"/app/v1/homes/{home['id']}/devices/{device.id}"
+    sent: list[DeviceRequest] = []
+
+    async def changed(*asked: Any, **_: Any) -> Replied:
+        sent.append(asked[-1])
+        return Replied(Reply.CHANGED, sent=True)
+
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(device=ROBOT, protocol="3.16", setup={"open": False})
+        monkeypatch.setattr(Links, "ask", changed)
+        monkeypatch.setattr(RedisRateLimiter, "wait", uncounted)
+        with caplog.at_level(logging.INFO):
+            refused = await asked(cloud, tokens, path, "openSetup", None)
+        problem(refused, 503)
+        assert "retry-after" not in refused.headers
+    assert sent == []
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert await cloud.redis("KEYS", RELAY_RATE_PREFIX + "*") == []
+
+
+async def test_while_redis_cannot_be_reached_a_relayed_request_answers_503(
+    make_cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Redis really gone, as the request reads the device's presence, before its rates, or
+    once they have counted, as the cloud would relay it; or too slow to take it: 503 with no
+    Retry-After, as while the rates cannot count, and the device is asked nothing. What Redis
+    did not carry counts for no rate, once Redis can give it back
+    (docs/decisions/0027-rates-without-redis.md)."""
+    outage = Outage(monkeypatch)
+    cloud = await make_cloud(devices={"relay_rate": {"limit": 1, "period": 60}})
+    tokens, home, device = await registered(cloud)
+    path = f"/app/v1/homes/{home['id']}/devices/{device.id}"
+    counting = RedisRateLimiter.wait
+
+    async def counted_then_cut(limiter: RedisRateLimiter, *subjects: str) -> float:
+        waited = await counting(limiter, *subjects)
+        await outage.cut()
+        return waited
+
+    async def slow(*_: Any) -> None:
+        raise redis.exceptions.TimeoutError("Timeout reading from socket")
+
+    async def changed(*_: Any, **__: Any) -> Replied:
+        return Replied(Reply.CHANGED, sent=True)
+
+    async def refused() -> None:
+        try:
+            answer = await asked(cloud, tokens, path, "openSetup", None)
+        finally:
+            await outage.mend()
+        problem(answer, 503)
+        assert "retry-after" not in answer.headers
+
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(device=ROBOT, protocol="3.16", setup={"open": False})
+        await outage.cut()
+        await refused()
+        with monkeypatch.context() as patched:
+            patched.setattr(RedisRelay, "ask", slow)
+            await refused()
+        # The owner's one share, given back.
+        with monkeypatch.context() as patched:
+            patched.setattr(Links, "ask", changed)
+            assert (await asked(cloud, tokens, path, "openSetup", None)).status_code == 200
+        await free(cloud, RELAY_RATE_PREFIX)
+        with monkeypatch.context() as patched:
+            patched.setattr(RedisRateLimiter, "wait", counted_then_cut)
+            await refused()
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.5):
+                await link.hear()
 
 
 async def test_update_requests_and_their_answers_cross_redis(cloud) -> None:
@@ -1812,13 +2104,23 @@ async def test_update_requests_and_their_answers_cross_redis(cloud) -> None:
             assert await next_here == relayed
         next_here = asyncio.create_task(anext(heard_here))
         next_there = asyncio.create_task(anext(heard_there))
-        await client.publish(f"{ANSWERS_PREFIX}{here.address}", json.dumps({"id": "x"}))
-        await there.answer(relayed, Reply.UPDATE_UNAVAILABLE)
-        # To the replica that asked only.
+        answers = f"{ANSWERS_PREFIX}{here.address}"
+        await client.publish(answers, json.dumps({"id": "x"}))
+        unsent = {"id": str(relayed.id), "reply": "unsupported", "sent": "no"}
+        await client.publish(answers, json.dumps(unsent))
+        await there.answer(relayed, Replied(Reply.UNSUPPORTED, sent=False))
+        # To the replica that asked only, whether the device was asked too.
         async with asyncio.timeout(5):
-            assert await next_here == Answered(relayed.id, Reply.UPDATE_UNAVAILABLE)
+            assert await next_here == Answered(relayed.id, Replied(Reply.UNSUPPORTED, sent=False))
         await asyncio.sleep(0.1)
         assert not next_there.done()
+        # The answer of a replica that says nothing of it, of an older version, was sent.
+        next_here = asyncio.create_task(anext(heard_here))
+        older = {"id": str(relayed.id), "reply": "update_unavailable"}
+        await client.publish(answers, json.dumps(older))
+        async with asyncio.timeout(5):
+            replied = Replied(Reply.UPDATE_UNAVAILABLE, sent=True)
+            assert await next_here == Answered(relayed.id, replied)
     finally:
         next_here.cancel()
         next_there.cancel()

@@ -26,7 +26,7 @@ from ai_cloud.devices.domain.model import (
     Kept,
     Reported,
 )
-from ai_cloud.devices.domain.requests import Answered, DeviceRequest, Relayed, Reply
+from ai_cloud.devices.domain.requests import Answered, DeviceRequest, Relayed, Replied
 from ai_cloud.shared.app_api import IdempotencyKey
 
 
@@ -427,8 +427,8 @@ class Relay(Protocol):
         """Send ``relayed`` to every replica."""
         ...
 
-    async def answer(self, relayed: Relayed, reply: Reply) -> None:
-        """Send ``reply`` to ``relayed`` to the replica that asked."""
+    async def answer(self, relayed: Relayed, replied: Replied) -> None:
+        """Send ``replied`` to ``relayed`` to the replica that asked."""
         ...
 
     def listen(self) -> AsyncIterator[Relayed | Answered]:
@@ -443,8 +443,9 @@ class Requests(Protocol):
 
     async def ask(
         self, device_id: UUID, connection: UUID, request: DeviceRequest, *, by: float | None = None
-    ) -> Reply:
+    ) -> Replied:
         """Relay ``request`` to the session of ``device_id`` that ``connection`` holds; the
-        device's reply, or why the session could not take it. ``DeviceTimedOut`` if none came
-        by the event loop's time ``by``, or within ``device_answer_timeout`` if not given."""
+        device's reply, or why the session could not take it, unsent. ``DeviceTimedOut`` if
+        none came by the event loop's time ``by``, or within ``device_answer_timeout`` if not
+        given."""
         ...

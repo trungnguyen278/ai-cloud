@@ -99,7 +99,7 @@ class Accounts:
             keys=keys,
             store=store,
             nonces=nonces,
-            nonce_rate=RedisRateLimiter(redis, NONCE_RATE_PREFIX, settings.nonce_rate),
+            nonce_rate=RedisRateLimiter(redis, (NONCE_RATE_PREFIX, settings.nonce_rate)),
             sign_ins=sign_ins,
             development=development,
             catalogs=catalogs,
@@ -110,7 +110,7 @@ class Accounts:
             store=store,
             sign_ins=sign_ins,
             invitation_rate=RedisRateLimiter(
-                redis, INVITATION_RATE_PREFIX, settings.invitation_rate
+                redis, (INVITATION_RATE_PREFIX, settings.invitation_rate)
             ),
         )
         self.router = router(

@@ -90,7 +90,14 @@ from ai_cloud.devices.domain.link import (
     Unanswerable,
 )
 from ai_cloud.devices.domain.model import Choices, DropIn, Kept, Opening, Reported
-from ai_cloud.devices.domain.requests import Answered, DeviceRequest, Relayed, Reply, refused
+from ai_cloud.devices.domain.requests import (
+    Answered,
+    DeviceRequest,
+    Relayed,
+    Replied,
+    Reply,
+    refused,
+)
 from ai_cloud.devices.ports import (
     Channel,
     Conversations,
@@ -169,7 +176,7 @@ class Links:
         # yet, by device and conversation, which each check tries again.
         self._unrecorded: dict[tuple[UUID, UUID], str] = {}
         # The update requests asked from here, by their identifier, until their reply comes.
-        self._replies: dict[UUID, asyncio.Future[Reply]] = {}
+        self._replies: dict[UUID, asyncio.Future[Replied]] = {}
         # Connections this replica takes, from all devices together.
         self._connections = TokenBucket(settings.connect_rate, settings.connect_burst)
         # The sessions held here, by device: one, or two while a newer one replaces another.
@@ -722,14 +729,14 @@ class Links:
 
     async def ask(
         self, device_id: UUID, connection: UUID, request: DeviceRequest, *, by: float | None = None
-    ) -> Reply:
+    ) -> Replied:
         """Relay ``request`` to the session of ``device_id`` that ``connection`` holds, on
-        whichever replica holds it; the reply that comes back. ``DeviceTimedOut`` if none
+        whichever replica holds it; the answer that comes back. ``DeviceTimedOut`` if none
         comes by the loop's time ``by``, or within ``answer_timeout`` if not given: the
         device's answer, should it come later, still sets its updates."""
         relayed = Relayed(uuid.uuid7(), device_id, connection, request, self._relay.address)
         loop = asyncio.get_running_loop()
-        reply: asyncio.Future[Reply] = loop.create_future()
+        reply: asyncio.Future[Replied] = loop.create_future()
         self._replies[relayed.id] = reply
         try:
             async with asyncio.timeout_at(loop.time() + self.answer_timeout if by is None else by):
@@ -740,13 +747,13 @@ class Links:
         finally:
             del self._replies[relayed.id]
 
-    def answer(self, relayed: Relayed, reply: Reply) -> None:
-        """Send ``reply`` to ``relayed`` back to the replica that asked, without waiting."""
-        self._spawn(self._answer(relayed, reply))
+    def answer(self, relayed: Relayed, replied: Replied) -> None:
+        """Send ``replied`` to ``relayed`` back to the replica that asked, without waiting."""
+        self._spawn(self._answer(relayed, replied))
 
-    async def _answer(self, relayed: Relayed, reply: Reply) -> None:
+    async def _answer(self, relayed: Relayed, replied: Replied) -> None:
         try:
-            await self._relay.answer(relayed, reply)
+            await self._relay.answer(relayed, replied)
         except Exception:
             log.warning(
                 "an update request's reply could not be relayed: its asker stops waiting",
@@ -761,7 +768,7 @@ class Links:
                     if isinstance(heard, Answered):
                         reply = self._replies.get(heard.id)
                         if reply is not None and not reply.done():
-                            reply.set_result(heard.reply)
+                            reply.set_result(heard.replied)
                     else:
                         self._take_request(heard)
             except Exception:
@@ -793,7 +800,7 @@ class Links:
     def _send_request(self, session: Session, relayed: Relayed) -> None:
         reply = session.ask(relayed)
         if reply is not None:
-            self.answer(relayed, reply)
+            self.answer(relayed, Replied(reply, sent=False))
 
     def _spawn(self, work: Coroutine[Any, Any, None]) -> None:
         task = asyncio.create_task(work)
@@ -1432,13 +1439,15 @@ class Session:
             if (asked := self._answered(message)) is not None:
                 answer = asked.request.answer
                 carried = answer is not None and getattr(reported, answer) is not None
-                self._links.answer(asked, Reply.CHANGED if kept and carried else Reply.FAILED)
+                reply = Reply.CHANGED if kept and carried else Reply.FAILED
+                self._links.answer(asked, Replied(reply, sent=True))
         elif kind == "error":
             if self._starting is not None and message.get("reply_to") == self._starting:
                 # The device refused the conversation that the session started: none is held.
                 self.conversation = self._starting = None
             if (asked := self._answered(message)) is not None:
-                self._links.answer(asked, refused(asked.request.type, message["code"]))
+                reply = refused(asked.request.type, message["code"])
+                self._links.answer(asked, Replied(reply, sent=True))
             else:
                 # An answer that comes late, or to what the cloud sent before, such as a
                 # conversation's end: the first code is logged, as the first type is.

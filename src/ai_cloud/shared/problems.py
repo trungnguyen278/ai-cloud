@@ -14,6 +14,9 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from starlette.exceptions import HTTPException
 
+from ai_cloud.shared.rates import RatesUnavailable
+from ai_cloud.shared.redis import UNREACHABLE, UNREACHABLE_DETAIL
+
 MEDIA_TYPE = "application/problem+json"
 
 
@@ -67,6 +70,19 @@ def install(app: FastAPI) -> None:
         # The routes read their own bodies; this is a path or query FastAPI checked.
         return Problem(400, "the request's parameters are malformed").response()
 
+    async def uncounted(_: Request, error: Exception) -> Response:
+        # A rate that cannot count refuses: 503 with no Retry-After, since nobody knows how
+        # long Redis stays away, and logged by the rates alone, once while it lasts
+        # (docs/decisions/0027-rates-without-redis.md).
+        return Problem(503, str(error)).response()
+
+    async def unreachable(_: Request, _error: Exception) -> Response:
+        # Redis away answers as a rate that cannot count, whatever reached it first, such as
+        # the presence that a request reads before its rate: one cause, one answer, and
+        # not logged, since every request would log it, and the api's listeners on Redis warn
+        # of it (docs/decisions/0027-rates-without-redis.md).
+        return Problem(503, UNREACHABLE_DETAIL).response()
+
     async def failed(_: Request, _error: Exception) -> Response:
         # Starlette raises the error again once this is sent, and the server logs it.
         return Problem(500).response()
@@ -74,4 +90,7 @@ def install(app: FastAPI) -> None:
     app.add_exception_handler(Problem, problem)
     app.add_exception_handler(HTTPException, http_error)
     app.add_exception_handler(RequestValidationError, invalid)
+    app.add_exception_handler(RatesUnavailable, uncounted)
+    for error in UNREACHABLE:
+        app.add_exception_handler(error, unreachable)
     app.add_exception_handler(Exception, failed)

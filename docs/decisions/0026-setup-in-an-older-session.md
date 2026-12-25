@@ -3,6 +3,11 @@
 - **Status:** Accepted, 2026-12-25: technical decisions delegated to the assistant by the coordinator's brief on the review of #81 and the app API 1.20.
 - **Date:** 2026-12-25
 - **Amends:** [ADR-0025](0025-opening-set-up.md), decision 1: a `hello` that resumes a session of 3.15 leaves no `setup` in the registry, where it was read by the `hello`'s own minor.
+- **Revised:** 2026-12-25, for the review of #82, finding 2, its decisions unchanged:
+  - the context's stale `open: true` has the app offer `:openSetup` wrongly, not going on with set-up: the app offers the request while `open` is false, and the session refuses it with `unsupported`, while going on with set-up is a Bluetooth LE run "with nothing more from the cloud" (the app API, Opening set-up);
+  - the forget also hides an `open: true` that is still true at the resume, for example when set-up was opened on the device just before: while that window lasts, the app offers neither going on with set-up nor the request, and the person reads the code on the device's screen as for any device that does not open set-up on request;
+  - the race of the consequences opens at the resuming connection's `describe`, before the lowests and the claim (`Links.establish`), not between the claim and the forget, with the same outcome;
+  - the forget departs also from the cloud link, which lists `setup` among the fields of a resuming `hello` "which replace the session's as a `device.changed` does", and from its 3.12 rule that a `hello` counts by the version that it speaks; ai-platform's [#100](https://github.com/trungnguyen278/ai-platform/pull/100) settles it (a65e7d4, 2026-12-25: its ADR-0035, the cloud link 3.18 and the app API 1.23), which the cloud implements with the pin's move.
 
 ## Context
 

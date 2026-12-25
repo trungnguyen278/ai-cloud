@@ -18,16 +18,22 @@ from device import Device
 from drop_in_rows import added, ends_written
 from examples import steps
 from link import Link, linked, served, token
+from outage import Outage
+from redis.exceptions import MaxConnectionsError
 from rooms import URL, Rooms
 from sqlalchemy import text
 
 from ai_cloud.accounts.api import MemberRemoved, SessionEnded
+from ai_cloud.devices.adapters.redis import REQUESTS, RedisRelay
+from ai_cloud.devices.api import RELAY_RATE_PREFIX, Reply
+from ai_cloud.devices.service.links import Session
 from ai_cloud.drop_ins.adapters.postgres import PostgresStore
 from ai_cloud.drop_ins.api import DropIns
 from ai_cloud.drop_ins.service import Endings
 from ai_cloud.shared.app_api import PAGE_SIZE_MAX
 from ai_cloud.shared.database import create_engine
 from ai_cloud.shared.events import Event
+from ai_cloud.shared.rates import RatesUnavailable, RedisRateLimiter
 
 pytestmark = pytest.mark.anyio
 
@@ -368,6 +374,149 @@ async def test_each_problem_comes_in_the_app_api_order(make_cloud) -> None:
                 await start(cloud, family.member, family, device.id), 409, "drop_in_not_allowed"
             )
     assert await records(cloud) == 1  # the owner's, which the device took
+
+
+async def test_a_drop_in_past_its_rates_reaches_nothing_and_keeps_no_answer(
+    make_cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Past a rate of the requests relayed, 429 with Retry-After, after device_busy and before
+    the device is asked, and 503 while the rates cannot count: the request leaves no Drop In,
+    and its Idempotency-Key keeps no answer, so that the same request later is a new one (the
+    app API 1.22, How often a device is asked; docs/decisions/0027-rates-without-redis.md)."""
+    rooms = Rooms()
+    devices = QUICK["devices"] | {"relay_rate": {"limit": 1, "period": 60}}
+    cloud, family, device = await ready(make_cloud, rooms=rooms, devices=devices)
+    key = f'"{uuid.uuid7()}"'
+
+    async def kept() -> int:
+        [[count]] = await cloud.sql("SELECT count(*) FROM drop_ins.drop_ins")
+        return count
+
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(**TAKES)
+        # The member's one, and then the owner's, under way.
+        room = (await live(cloud, rooms, link, family, device))["id"]
+        assert (await end(cloud, family.member, family, room)).status_code == 200
+        await ended(link, room, "user")
+        room = (await live(cloud, rooms, link, family, device, family.owner))["id"]
+        problem(await start(cloud, family.member, family, device.id), 409, "device_busy")
+        assert (await end(cloud, family.owner, family, room)).status_code == 200
+        await ended(link, room, "user")
+        refused = await start(cloud, family.member, family, device.id, key)
+        problem(refused, 429)
+        assert 0 < int(refused.headers["retry-after"]) <= 60
+        assert await kept() == 2
+        with monkeypatch.context() as patched:
+
+            async def uncounted(*_: Any) -> float:
+                raise RatesUnavailable("the rates cannot be counted now")
+
+            patched.setattr(RedisRateLimiter, "wait", uncounted)
+            refused = await start(cloud, family.member, family, device.id, key)
+            problem(refused, 503)
+            assert "retry-after" not in refused.headers
+        assert await kept() == 2
+        # Once the member's rate has room, the same request is a new one, and the device hears
+        # it first.
+        await cloud.redis("DEL", *await cloud.redis("KEYS", RELAY_RATE_PREFIX + "*"))
+        starting = start(cloud, family.member, family, device.id, key)
+        heard = await opened(link)
+        joins(rooms, heard, device)
+        answer = await starting
+        assert answer.status_code == 201, answer.text
+        assert conforms(answer, "drop_in")["id"] == heard["conversation"]
+
+
+async def listening(cloud: Cloud) -> bool:
+    """Whether a replica hears the requests relayed to the devices."""
+    [_, subscribers] = await cloud.redis("PUBSUB", "NUMSUB", REQUESTS)
+    return subscribers > 0
+
+
+async def test_while_redis_cannot_be_reached_a_drop_in_answers_503_and_keeps_nothing(
+    make_cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Redis really gone, as the cloud reads the device's presence, or once the room is open,
+    as it would ask the device to join; or too busy to take the request: 503 with no
+    Retry-After, as while the rates cannot count. The request leaves no Drop In, its
+    Idempotency-Key keeps no answer, and what Redis did not carry counts for no rate once
+    Redis can give it back, so that the same request later is a new one
+    (docs/decisions/0027-rates-without-redis.md)."""
+    outage = Outage(monkeypatch)
+    rooms = Rooms()
+    # Longer than Redis gone costs a request: a connection where nothing listens is refused
+    # after about 2 s on Windows (measured 2026-12-25), once for each call to Redis. The
+    # device's presence outlives that, and the request's wait for the device too.
+    checks = QUICK["devices"]["link"] | {"presence_ttl": 30}
+    devices = QUICK["devices"] | {
+        "relay_rate": {"limit": 1, "period": 60},
+        "device_answer_timeout": 10,
+        "link": checks,
+    }
+    cloud, family, device = await ready(make_cloud, rooms=rooms, devices=devices)
+    key = f'"{uuid.uuid7()}"'
+    opening = rooms.open_room
+
+    async def opened_then_cut(room: str) -> None:
+        await opening(room)
+        await outage.cut()
+
+    async def full(*_: Any) -> None:
+        raise MaxConnectionsError("Too many connections")
+
+    async def refused() -> None:
+        try:
+            answer = await start(cloud, family.member, family, device.id, key)
+        finally:
+            await outage.mend()
+        problem(answer, 503)
+        assert "retry-after" not in answer.headers
+        assert await kept(cloud) == 0
+
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(**TAKES)
+        await outage.cut()
+        await refused()
+        with monkeypatch.context() as patched:
+            patched.setattr(rooms, "open_room", opened_then_cut)
+            await refused()
+        # The count that the rates could not give back while Redis was gone, gone.
+        await cloud.redis("DEL", *await cloud.redis("KEYS", RELAY_RATE_PREFIX + "*"))
+        with monkeypatch.context() as patched:
+            patched.setattr(RedisRelay, "ask", full)
+            await refused()
+        await until(lambda: listening(cloud))
+        starting = start(cloud, family.member, family, device.id, key)
+        heard = await opened(link)
+        joins(rooms, heard, device)
+        answer = await starting
+        assert answer.status_code == 201, answer.text
+        assert conforms(answer, "drop_in")["id"] == heard["conversation"]
+
+
+async def test_what_the_device_was_not_asked_counts_for_no_rate(
+    make_cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Drop In whose room LiveKit did not open in time, or that the device's session
+    refused unsent, as busy, counts for no rate: the device was not asked (the app API 1.22,
+    How often a device is asked)."""
+    rooms = Rooms(silent=True)
+    devices = QUICK["devices"] | {"relay_rate": {"limit": 1, "period": 60}}
+    cloud, family, device = await ready(make_cloud, rooms=rooms, devices=devices)
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(**TAKES)
+        problem(await start(cloud, family.member, family, device.id), 504)
+        rooms.silent = False
+        with monkeypatch.context() as patched:
+            patched.setattr(Session, "ask", lambda *_: Reply.BUSY)
+            problem(await start(cloud, family.member, family, device.id), 409, "device_busy")
+        # The member's one share, whole still.
+        room = (await live(cloud, rooms, link, family, device))["id"]
+        assert (await end(cloud, family.member, family, room)).status_code == 200
+        await ended(link, room, "user")
+        over = await start(cloud, family.member, family, device.id)
+        problem(over, 429)
+        assert 0 < int(over.headers["retry-after"]) <= 60
 
 
 async def test_a_cloud_that_names_no_livekit_server_offers_no_drop_in(make_cloud) -> None:

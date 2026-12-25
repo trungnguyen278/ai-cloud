@@ -22,7 +22,7 @@ from link import Link, hello, linked, served, token
 from releases import publishing
 
 from ai_cloud.devices.adapters.redis import PRESENCE_PREFIX
-from ai_cloud.devices.api import LINK_VERSION
+from ai_cloud.devices.api import LINK_VERSION, RELAY_RATE_PREFIX
 from ai_cloud.shared.database import create_engine
 from ai_cloud.shared.protocols import platform_dir
 from ai_cloud.updates.api import Updates
@@ -450,6 +450,78 @@ async def test_the_setup_open_example_runs_as_it_says(make_cloud) -> None:
                 )
             response = await asking
             assert response.status_code == answer["status"], (target, response.text)
+            answered = response.json()
+            if "etag" in expected:
+                # The device's etag does not change.
+                etags.add(answered.pop("etag"))
+                del expected["etag"]
+            matches(expected, answered)
+    assert len(etags) == 1
+
+
+async def test_the_relay_rates_example_runs_as_it_says(make_cloud) -> None:
+    """The app's example of the rates of the requests relayed: Minh's app asks the robot to
+    open set-up ten times at once, which spends his account's relay_rate, so the next request
+    gets 429 with Retry-After and reaches nothing; he reads the robot, and once his rate has
+    room again, the cloud relays the request (the app API 1.22, How often a device is
+    asked). The robot answers as the cloud link's setup-open.json has it."""
+    cloud = await make_cloud()
+    example = json.loads(
+        (platform_dir() / "app" / "examples" / "relay-rates.json").read_text(encoding="utf-8")
+    )
+    linh = await cloud.sign_in("linh@example.com", "Linh")
+    home = await cloud.create_home(linh)
+    minh = await cloud.sign_in("minh@example.com", "Minh")
+    await cloud.join(minh, home, linh)
+    robot_id = str(ROBOT)
+    etags: set[str] = set()
+    async with served(cloud) as url, AsyncExitStack() as stack:
+        robot = Opening(cloud, url, stack, example["cloud_link"][robot_id])
+        robot.setup = True
+        await cloud.add_device(linh, home, robot.device, name="Bi")
+        await robot.connect()
+        messages = example["messages"]
+        requests = [message for message in messages if "request" in message]
+        # Ten requests at once, each relayed, and answered with the code that it shows.
+        target = requests[0]["request"].split(" ", 1)[1].replace(HOME, home["id"])
+        asking = [
+            asyncio.create_task(cloud.http.post(target, headers=bearer(minh))) for _ in range(10)
+        ]
+        heard = [await robot.hear() for _ in asking]
+        for each in heard:
+            assert each == {"type": "setup.open", "seq": each["seq"]}
+            await robot.say(
+                {"type": "device.changed", "reply_to": each["seq"], "setup": {"open": True}}
+            )
+        assert [response.status_code for response in await asyncio.gather(*asking)] == [200] * 10
+        last = max(each["seq"] for each in heard)
+        for position, message in enumerate(messages):
+            if "note" in message and "Set-up closes" in message["note"]:
+                robot.setup = False
+                await robot.say({"type": "device.changed", "setup": {"open": False}})
+                # Long after Retry-After, when the account's rate has room again.
+                await cloud.redis("DEL", *await cloud.redis("KEYS", RELAY_RATE_PREFIX + "*"))
+            if "request" not in message:
+                continue
+            method, target = message["request"].split(" ", 1)
+            assert robot_id in target
+            answer = messages[position + 1]
+            expected = dict(answer["message"])
+            asking = asyncio.create_task(
+                cloud.http.request(method, target.replace(HOME, home["id"]), headers=bearer(minh))
+            )
+            if method == "POST" and answer["status"] == 200:
+                said = await robot.hear()
+                # Nothing reached the robot since its tenth.
+                assert said == {"type": "setup.open", "seq": last + 1}
+                robot.setup = True
+                await robot.say(
+                    {"type": "device.changed", "reply_to": said["seq"], "setup": {"open": True}}
+                )
+            response = await asking
+            assert response.status_code == answer["status"], (target, response.text)
+            for name, value in answer.get("headers", {}).items():
+                assert response.headers[name] == value
             answered = response.json()
             if "etag" in expected:
                 # The device's etag does not change.

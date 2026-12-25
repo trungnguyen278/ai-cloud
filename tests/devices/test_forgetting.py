@@ -356,8 +356,11 @@ class Managing:
 
 
 class Unlimited:
-    async def wait(self, subject: str) -> float:
+    async def wait(self, *subjects: str) -> float:
         return 0.0
+
+    async def give_back(self, *subjects: str) -> None:
+        pass
 
 
 class Unswitched:
@@ -409,6 +412,7 @@ async def test_a_registration_after_its_home_or_account_went_adds_nothing(
         sessions=Records(),
         hints=Unheard(),
         challenge_rate=Unlimited(),
+        relay_rate=Unlimited(),
         lowests=Lowests(),
         releases=Releases(),
         requests=None,  # type: ignore[arg-type]  # no update request here
@@ -445,6 +449,7 @@ async def test_a_removal_waits_for_a_registration_in_its_home(cloud, engine) -> 
         sessions=Records(),
         hints=Unheard(),
         challenge_rate=Unlimited(),
+        relay_rate=Unlimited(),
         lowests=Lowests(),
         releases=Releases(),
         requests=None,  # type: ignore[arg-type]  # no update request here
@@ -508,6 +513,7 @@ async def test_a_challenge_issued_as_its_home_or_person_goes_is_not_kept(
         sessions=Records(),
         hints=Unheard(),
         challenge_rate=Unlimited(),
+        relay_rate=Unlimited(),
         lowests=Lowests(),
         releases=Releases(),
         requests=None,  # type: ignore[arg-type]  # no update request here
@@ -534,6 +540,7 @@ async def test_a_removal_takes_a_device_s_answers_before_the_device(cloud, engin
         sessions=Records(),
         hints=Unheard(),
         challenge_rate=Unlimited(),
+        relay_rate=Unlimited(),
         lowests=Lowests(),
         releases=Releases(),
         requests=None,  # type: ignore[arg-type]  # no update request here

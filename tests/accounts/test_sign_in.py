@@ -21,6 +21,7 @@ from app_api import (
     problem,
     spaced,
 )
+from outage import Outage
 
 from ai_cloud.accounts.adapters import development
 from ai_cloud.shared.protocols import platform_dir
@@ -61,6 +62,25 @@ async def test_a_nonce_is_good_for_one_sign_in(cloud) -> None:
     assert (await cloud.exchange(await cloud.id_token(nonce=nonce))).status_code == 200
     again = await cloud.exchange(await cloud.id_token(nonce=nonce))
     assert "nonce" in oauth_error(again, "invalid_grant")
+
+
+async def test_while_redis_cannot_be_reached_a_sign_in_waits(
+    make_cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """At the nonces' store: 503 temporarily_unavailable with no Retry-After, as the token
+    endpoint answers a provider that cannot be reached, and the nonce stays unused
+    (docs/decisions/0027-rates-without-redis.md)."""
+    outage = Outage(monkeypatch)
+    cloud = await make_cloud()
+    id_token = await cloud.id_token()
+    await outage.cut()
+    try:
+        refused = await cloud.exchange(id_token)
+    finally:
+        await outage.mend()
+    oauth_error(refused, "temporarily_unavailable", 503)
+    assert "retry-after" not in refused.headers
+    assert (await cloud.exchange(id_token)).status_code == 200
 
 
 async def test_a_nonce_the_cloud_did_not_issue_is_refused(cloud) -> None:

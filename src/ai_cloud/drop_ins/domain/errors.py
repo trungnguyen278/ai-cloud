@@ -2,6 +2,8 @@
 """Why a Drop In's request fails, as the app API 1.17 names each (Dropping in). Each error's
 text says what went wrong, and never a value that the request carried (SEC-5)."""
 
+import math
+
 
 class DropInsError(Exception):
     """A request about Drop Ins that the cloud refuses."""
@@ -44,6 +46,16 @@ class DeviceBusy(DropInsError):
 
 class DeviceNotConnected(DropInsError):
     """The device's control channel is not open: 409."""
+
+
+class RateLimited(DropInsError):
+    """Past a rate of the requests relayed to the devices: 429, with ``retry_after`` (the app
+    API 1.22, How often a device is asked)."""
+
+    def __init__(self, retry_after: float) -> None:
+        # In whole seconds, as Retry-After says it: 0.2 s rounded would be 0.
+        super().__init__(f"over the rate: retry after {math.ceil(retry_after)} s")
+        self.retry_after = retry_after
 
 
 class DeviceFailed(DropInsError):
