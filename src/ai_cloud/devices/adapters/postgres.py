@@ -28,6 +28,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from ai_cloud.devices.db.tables import challenges, devices, idempotency_keys, keys
+from ai_cloud.devices.domain.holds import Bond
 from ai_cloud.devices.domain.model import (
     Answer,
     Carried,
@@ -119,6 +120,11 @@ class PostgresTransaction:
             _update(devices)
             .where(devices.c.id == device.id)
             .values(name=device.name, version=device.version)
+        )
+
+    async def save_bond(self, device_id: UUID, bond: Bond) -> None:
+        await self._db.execute(
+            _update(devices).where(devices.c.id == device_id).values(**_bond(bond))
         )
 
     async def key_holder(self, thumbprint: str) -> UUID | None:
@@ -223,6 +229,7 @@ class PostgresTransaction:
                         create_time=device.create_time,
                         name=device.name,
                         version=device.version,
+                        **_bond(device.bond),
                     )
                 )
                 await self._db.execute(
@@ -385,7 +392,23 @@ def _device(row: Row[Any]) -> Device:
         drop_in=row.drop_in,
         allowed_classes=None if row.allowed_classes is None else tuple(row.allowed_classes),
         setup=row.setup_open,
+        bond=Bond(
+            row.registration_hash,
+            row.registration_named,
+            row.held,
+            row.held_registration_hash,
+        ),
     )
+
+
+def _bond(bond: Bond) -> dict[str, Any]:
+    """The columns that keep ``bond``."""
+    return {
+        "registration_hash": bond.registration,
+        "registration_named": bond.named,
+        "held": bond.held,
+        "held_registration_hash": bond.held_registration,
+    }
 
 
 def _reported(reported: Reported) -> dict[str, Any]:

@@ -5,7 +5,9 @@ requests (ai-platform ADR-0012, ADR-0013 and ADR-0017, its app API 1.11, and the
 3.9), and their Drop In's setting, which the cloud relays as one (ai-platform's ADR-0027,
 decisions 2 and 6; the app API 1.17, Dropping in; the cloud link 3.15, Drop In), and a
 request to open set-up, which the cloud relays as one too (ai-platform's ADR-0029; the app API
-1.19, Opening set-up; the cloud link 3.16, Opening set-up). A device
+1.19, Opening set-up; the cloud link 3.16, Opening set-up), and a device held for its home, which
+gets no token until a person of its home sets it up again or confirms it (ai-platform's
+ADR-0032; the cloud link 3.17, Held for its home; the app API 1.21). A device
 removed, or gone with its home, is hinted at, so that its control channel ends
 (docs/decisions/0011-control-channels.md); one that leaves its home is removed as here by its
 own control channel (links.py), which also carries the requests to the device
@@ -25,14 +27,16 @@ import contextlib
 import logging
 import uuid
 from collections.abc import Callable, Collection, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from ai_cloud.accounts.api import AccountDeleted, HomeDeleted, MemberRemoved
-from ai_cloud.devices.domain import assertion, link, registration
+from ai_cloud.devices.domain import assertion, holds, link, registration
 from ai_cloud.devices.domain.errors import (
     AssertionInvalid,
     DeviceFailed,
+    DeviceHeld,
     DeviceLimitReached,
     DeviceNotConnected,
     DevicesError,
@@ -318,7 +322,11 @@ class DevicesService:
         often a device is asked)."""
         await self._check_in_home(account_id, home_id)
         device = await self._device_in(home_id, device_id)
-        if not link.takes_requests(device, device.session_link):
+        # By the version that the app reads its actions by: its latest hello's while it is
+        # required, which then installs that update by itself, and is not connected (the app
+        # API 1.23, Reading a home's devices, and 1.11, Updating a device).
+        required = device.id in await self._required([device])
+        if not link.takes_requests(device, link.given_by(device, required)):
             raise DeviceUnsupported("the device takes no update request")
         reply = await self._relay(account_id, device_id, request)
         log.info(
@@ -415,6 +423,28 @@ class DevicesService:
                 raise DeviceFailed("the device's answer could not be taken")
         return (await self._shown([await self._device_in(home_id, device_id)]))[0]
 
+    async def confirm(self, account_id: UUID, home_id: UUID, device_id: UUID) -> Shown:
+        """Confirm one of the home's devices that the cloud holds, for the owner and the
+        members, so that its next request for a token gets one: the registration that its
+        latest held request named binds it (the app API 1.21, Confirming a held device; the
+        cloud link 3.17, Held for its home). A device that is not held gets nothing from it, and
+        the same answer, so a request repeated finds what the first did."""
+        await self._check_in_home(account_id, home_id)
+        async with self._store.transaction() as store:
+            device = await store.hold_device(device_id)
+            if device is None or device.home_id != home_id:
+                raise NotFound("no such device in the home")
+            was_held = device.held
+            if was_held:
+                device = replace(device, bond=holds.confirmed(device.bond))
+                await store.save_bond(device_id, device.bond)
+        if was_held:
+            log.info(
+                "a held device was confirmed",
+                extra={"home": str(home_id), "device": str(device_id)},
+            )
+        return (await self._shown([device]))[0]
+
     # Drop Ins, which the drop-ins module opens and keeps.
 
     async def target(self, home_id: UUID, device_id: UUID) -> Target | None:
@@ -509,6 +539,10 @@ class DevicesService:
             if (named := named_again(held, name)) is not None:
                 held = named
                 await store.save_name(held)
+            # Set up again by a person of its home: this registration binds it, which lifts any
+            # hold for its next request (the cloud link 3.17, Held for its home).
+            held = replace(held, bond=holds.bound(verified.jti))
+            await store.save_bond(held.id, held.bond)
             return Registered((await self._shown([held]))[0], new=False)
         # The limit counts new devices only: a full home takes back one that lost its state.
         if await store.count_devices(home_id) >= self._settings.devices_per_home:
@@ -520,6 +554,7 @@ class DevicesService:
             description=None,
             name=name,
             version=1,
+            bond=holds.bound(verified.jti),
         )
         if not await store.add_device(device, verified.key):
             raise DeviceTaken("another registration took its identifier or its key meanwhile")
@@ -532,19 +567,7 @@ class DevicesService:
         notes of the release that it reports as available, and whether the app sees its Drop
         In: the service's switch is read only for devices that take them."""
         connected = await self._presence.connected([device.id for device in devices])
-        described = [
-            (device, device.description) for device in devices if device.description is not None
-        ]
-        required: set[UUID] = set()
-        if described:
-            allowed = await self._lowests.allowed(
-                {(description.kind, description.model) for _, description in described}
-            )
-            required = {
-                device.id
-                for device, description in described
-                if link.required(allowed, device.link, description)
-            }
+        required = await self._required(devices)
         takes = {device.id for device in devices if link.takes_drop_ins(device)}
         if takes and not await self._drop_ins.allowed():
             takes = set()
@@ -558,6 +581,23 @@ class DevicesService:
             )
             for device in devices
         )
+
+    async def _required(self, devices: Sequence[Device]) -> set[UUID]:
+        """Those of ``devices`` whose latest hello the cloud would refuse now, under the lowests
+        it allows: they must update before they work with the cloud again."""
+        described = [
+            (device, device.description) for device in devices if device.description is not None
+        ]
+        if not described:
+            return set()
+        allowed = await self._lowests.allowed(
+            {(description.kind, description.model) for _, description in described}
+        )
+        return {
+            device.id
+            for device, description in described
+            if link.required(allowed, device.link, description)
+        }
 
     def _notes(self, device: Device) -> str | None:
         """The address of the notes of the version that ``device`` reports as available, as
@@ -623,7 +663,8 @@ class DeviceTokens:
         ``address``. ``client_id``, if the request has one, names the same device (RFC 7521,
         4.2). ``AssertionMalformed`` if the assertion is no JWT or names no key;
         ``UnknownDevice`` if the cloud holds no such key; ``AssertionInvalid`` if the
-        assertion does not verify, or was used before."""
+        assertion does not verify, or was used before; ``DeviceHeld`` if it passes all of that,
+        but the cloud holds the device for its home (the cloud link 3.17, Held for its home)."""
         subject = address_subject(address, self._settings.token_rate.ipv6_prefix)
         wait = await self._token_rate.wait(subject)
         if wait > 0:
@@ -646,9 +687,10 @@ class DeviceTokens:
         until = asserted.expire_time + self._leeway
         if not await self._assertions.first_use(held.device_id, asserted.jti, until):
             raise AssertionInvalid("this assertion was used before")
+        device = str(held.device_id)
+        await self._hold(held.device_id, asserted.registration)
         issued = int(now().timestamp())
         lifetime = self._settings.access_lifetime
-        device = str(held.device_id)
         token = self._keys.sign(
             {
                 "iss": self._tokens.issuer,
@@ -663,6 +705,28 @@ class DeviceTokens:
         )
         log.info("device token issued", extra={"device": device})
         return DeviceToken(token, lifetime)
+
+    async def _hold(self, device_id: UUID, named: bytes | None) -> None:
+        """Hold the device for its home, unless its assertion names the registration that bound
+        it, or none from a device that has never named it, or the cloud recorded none; keep
+        what changes, the device held meanwhile, as a confirmation and a registration hold it.
+        ``DeviceHeld`` if it is held; ``UnknownDevice`` if it was removed meanwhile."""
+        async with self._store.transaction() as store:
+            device = await store.hold_device(device_id)
+            if device is None:
+                raise UnknownDevice("no device holds this key")
+            bond = holds.asked(device.bond, named)
+            if bond != device.bond:
+                await store.save_bond(device_id, bond)
+        if not bond.held:
+            return
+        if not device.held:
+            # What it named stays out of the logs, as the assertion does (SEC-5).
+            log.info(
+                "a device is held for its home",
+                extra={"home": str(device.home_id), "device": str(device_id)},
+            )
+        raise DeviceHeld("it does not name the registration that bound it")
 
     def authenticate(self, access_token: str) -> TokenHolder:
         """The device that an access token from this endpoint speaks for, and when it was

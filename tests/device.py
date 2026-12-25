@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: MIT
 """A device of the tests' own, with a key it made, as a robot's TPM makes one: it signs its
-registration as set-up says (platform/protocols/setup/README.md, The registration), and the
-tests make it sign what a broken or a forged one would."""
+registration as set-up says (platform/protocols/setup/README.md, The registration), keeps the
+jti of the one it signed last, and names it in its assertions, as a device of the cloud link
+3.17 does (Held for its home); and the tests make it sign what a broken or a forged one
+would."""
 
 import json
 import secrets
@@ -36,13 +38,15 @@ def p256_jwk(key: ec.EllipticCurvePublicKey) -> dict[str, str]:
 
 
 class Device:
-    """A device: its identifier, and its key."""
+    """A device: its identifier, its key, and the jti of the registration that it signed last,
+    if it signed one."""
 
     def __init__(
         self, device_id: UUID | None = None, key: ec.EllipticCurvePrivateKey | None = None
     ) -> None:
         self.id = device_id or uuid.uuid7()
         self.key = key or ec.generate_private_key(ec.SECP256R1())
+        self.registered: Any = None
 
     @property
     def jwk(self) -> dict[str, str]:
@@ -64,7 +68,8 @@ class Device:
     ) -> str:
         """Its registration with ``server`` for ``challenge``: a JWT signed with ES256 by its
         key, or by ``signer``, carrying its public key. ``header`` and ``claims`` change what
-        it says, and ``without`` leaves parts of either out."""
+        it says, and ``without`` leaves parts of either out. One that its own key signs is the
+        one that it signed last, whose jti it keeps: none, if it has none."""
         head = {"alg": "ES256", "typ": REGISTRATION_TYPE, "jwk": self.jwk, **(header or {})}
         body = {
             "iss": str(self.id),
@@ -74,7 +79,10 @@ class Device:
             "jti": secrets.token_urlsafe(16),
             **(claims or {}),
         }
-        return self._signed(head, body, without, signer)
+        signed = self._signed(head, body, without, signer)
+        if signer is None:
+            self.registered = body.get("jti")
+        return signed
 
     def assertion(
         self,
@@ -86,10 +94,12 @@ class Device:
         signer: ec.EllipticCurvePrivateKey | None = None,
     ) -> str:
         """Its assertion for the token endpoint at ``audience``, as the robot makes one: a JWT
-        signed with ES256 by its key, naming the key's thumbprint, valid for a minute (the
-        cloud link, Tokens from the server)."""
+        signed with ES256 by its key, naming the key's thumbprint, valid for a minute, and the
+        registration that it signed last, if it signed one (the cloud link, Tokens from the
+        server)."""
         issued = int(time.time())
         head = {"alg": "ES256", "typ": "JWT", "kid": self.thumbprint, **(header or {})}
+        named = {} if self.registered is None else {"registration": self.registered}
         body = {
             "iss": str(self.id),
             "sub": str(self.id),
@@ -97,6 +107,7 @@ class Device:
             "iat": issued,
             "exp": issued + 60,
             "jti": secrets.token_urlsafe(16),
+            **named,
             **(claims or {}),
         }
         return self._signed(head, body, without, signer)

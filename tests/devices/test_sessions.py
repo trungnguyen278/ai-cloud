@@ -4125,8 +4125,8 @@ async def test_a_device_changed_that_carries_setup_replaces_the_session_s() -> N
     [
         pytest.param(SETUP_MINOR - 1, True, False, id="a session of 3.15"),
         pytest.param(SETUP_MINOR - 1, None, False, id="3.15, a hello without setup"),
-        pytest.param(MINOR, None, False, id="a hello without setup"),
-        pytest.param(MINOR, True, True, id="a session of 3.16"),
+        pytest.param(SETUP_MINOR, None, False, id="a hello without setup"),
+        pytest.param(SETUP_MINOR, True, True, id="a session of 3.16"),
     ],
 )
 async def test_a_resumed_session_takes_setup_open_by_its_minor_and_its_latest_hello(
@@ -4154,7 +4154,8 @@ async def test_a_resumed_session_takes_setup_open_by_its_minor_and_its_latest_he
         assert (said["resumed"], said["protocol"]) == (True, f"3.{minor}")
         assert store.setups == [False, setup]
         carried = Carried(True, True, minor >= SETUP_MINOR)
-        assert store.sessions == [((3, MINOR), Carried(True, True, True)), ((3, minor), carried)]
+        began_at = ((3, SETUP_MINOR), Carried(True, True, True))
+        assert store.sessions == [began_at, ((3, minor), carried)]
         if not takes:
             assert await asked(replica, channel, SETUP_OPEN) == Replied(
                 Reply.UNSUPPORTED, sent=False

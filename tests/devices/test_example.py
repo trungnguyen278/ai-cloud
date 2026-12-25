@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: MIT
-"""The app API's examples of a home's devices, of their updates, of the update requests and of
-opening set-up (platform/protocols/app/examples/devices.json, updates.json,
-update-requests.json and setup-open.json), from beginning to end: the app's requests as it
-makes them, and a robot of the tests' own that connects to the control channel, is told when
-it is removed or must update, and answers the update requests and the request to open set-up,
-where the examples say; and the cloud link's example of a device that must
+"""The app API's examples of a home's devices, of their updates, of the update requests, of
+opening set-up and of a held device (platform/protocols/app/examples/devices.json,
+updates.json, update-requests.json, setup-open.json and held.json), from beginning to end: the
+app's requests as it makes them, and a robot of the tests' own that connects to the control
+channel, is told when it is removed or must update, answers the update requests and the
+request to open set-up, and asks for its token with a registration of another home, where the
+examples say; and the cloud link's example of a device that must
 update (platform/protocols/cloud/examples/update-required.json), whose hellos the cloud
 refuses until it runs a version that the cloud allows."""
 
@@ -15,7 +16,7 @@ from contextlib import AsyncExitStack
 from typing import Any
 
 import pytest
-from app_api import Cloud, bearer
+from app_api import Cloud, bearer, problem
 from device import Device
 from examples import unaccounted
 from link import Link, hello, linked, served, token
@@ -455,6 +456,71 @@ async def test_the_setup_open_example_runs_as_it_says(make_cloud) -> None:
                 # The device's etag does not change.
                 etags.add(answered.pop("etag"))
                 del expected["etag"]
+            matches(expected, answered)
+    assert len(etags) == 1
+
+
+class Lost(Updating):
+    """The robot of the example of a held device, which reports neither its updates nor its
+    set-up, as held.json shows it."""
+
+    def __init__(self, cloud: Cloud, url: str, stack: AsyncExitStack, protocol: str) -> None:
+        super().__init__(cloud, url, stack, protocol)
+        self.software = "0.11.0"
+
+    def _hello(self) -> dict[str, Any]:
+        described = {"kind": "robot", "model": "concept-v0", "software": self.software}
+        return {"protocol": self._protocol, "device": described}
+
+
+async def test_the_held_example_runs_as_it_says(make_cloud) -> None:
+    """The app's example of a held device: Linh's robot, which lost its data, signs a
+    registration for her son's home, which the cloud refuses, and is held when it asks for a
+    token with it; she reads it held, confirms it, and again once the answer is lost, then
+    reads it connected, once it has asked again (the app API 1.21, Confirming a held device;
+    the cloud link 3.17, Held for its home)."""
+    cloud = await make_cloud()
+    example = json.loads(
+        (platform_dir() / "app" / "examples" / "held.json").read_text(encoding="utf-8")
+    )
+    linh = await cloud.sign_in("linh@example.com", "Linh")
+    home = await cloud.create_home(linh)
+    son = await cloud.sign_in("nam@example.com", "Nam")
+    his = await cloud.create_home(son, name="Nhà Nam")
+    robot_id = str(ROBOT)
+    etags: set[str] = set()
+    async with served(cloud) as url, AsyncExitStack() as stack:
+        robot = Lost(cloud, url, stack, example["cloud_link"][robot_id])
+        await cloud.add_device(linh, home, robot.device, name="Bi")
+        await robot.connect()
+        messages = example["messages"]
+        for position, message in enumerate(messages):
+            if "note" in message:
+                if "recreated its data partition" in message["note"]:
+                    await robot.switch_off()
+                    issued = await cloud.challenge(son, his)
+                    signed = robot.device.registration(issued["challenge"], issued["server"])
+                    problem(await cloud.register(son, his, signed), 409, "device_taken")
+                    asked = await cloud.device_token(robot.device.assertion(cloud.token_endpoint))
+                    assert asked.status_code == 400, asked.text
+                    assert asked.json()["error"] == "authorization_pending"
+                if "names the registration that she confirmed" in message["note"]:
+                    await robot.connect()
+                continue
+            if "request" not in message:
+                continue
+            method, target = message["request"].split(" ", 1)
+            assert robot_id in target
+            answer = messages[position + 1]
+            expected = dict(answer["message"])
+            response = await cloud.http.request(
+                method, target.replace(HOME, home["id"]), headers=bearer(linh)
+            )
+            assert response.status_code == answer["status"], (target, response.text)
+            answered = response.json()
+            # The device's etag does not change.
+            etags.add(answered.pop("etag"))
+            del expected["etag"]
             matches(expected, answered)
     assert len(etags) == 1
 

@@ -117,7 +117,7 @@ NEWEST = {
     ),
     DEVICES.schema: (
         ["alembic_version", "challenges", "devices", "idempotency_keys", "keys"],
-        "devices_0011",
+        "devices_0012",
     ),
     UPDATES.schema: (["alembic_version", "link_lowests", "software_lowests"], "updates_0001"),
     DROP_INS.schema: (["alembic_version", "drop_ins", "outbox", "switch"], "drop_ins_0004"),
@@ -933,6 +933,55 @@ def test_a_kept_device_s_session_is_its_link_as_far_as_the_cloud_speaks(
     assert kept == {
         ids[name]: (*session, *(link or (None, None)), 3) for name, (link, session) in links.items()
     }
+
+
+def test_a_device_kept_before_its_registration_was_recorded_is_never_held(
+    fresh: str, settings: DatabaseSettings
+) -> None:
+    """A device bound before the cloud kept a registration's jti has none recorded, which the
+    cloud link 3.17 never holds (Held for its home): it is not held, nor has it named one, and
+    its ETag stays."""
+    device_id = uuid.uuid4()
+
+    def rows(connection: Connection) -> None:
+        _insert(
+            connection,
+            "devices.devices",
+            id=device_id,
+            home_id=uuid.uuid4(),
+            create_time=datetime.now(UTC),
+            version=3,
+        )
+
+    _kept_at(fresh, settings, [(DEVICES, "devices_0011", rows)])
+    asyncio.run(migrate(fresh, settings))
+    kept = _rows(
+        fresh,
+        settings,
+        "SELECT id, registration_hash, registration_named, held, held_registration_hash, version"
+        " FROM devices.devices",
+    )
+    assert kept == {device_id: (None, False, False, None, 3)}
+    # The CHECKs refuse a bond that holds or names what no registration recorded, and one that
+    # keeps what a held request named while the device is not held, by the names that the
+    # tables declare.
+    for change, constraint in (
+        ("held = true", "ck_devices_held_bound"),
+        ("registration_named = true", "ck_devices_held_bound"),
+        ("held_registration_hash = 'x'::bytea", "ck_devices_held_names"),
+    ):
+
+        def broken(connection: Connection, change: str = change) -> None:
+            connection.execute(text(f"UPDATE devices.devices SET {change}"))
+
+        with pytest.raises(IntegrityError) as refused:
+            _on(fresh, settings, broken)
+        original = refused.value.orig
+        assert original is not None
+        assert getattr(original.__cause__, "constraint_name", None) == constraint
+    # Its downgrade drops them by those names, and keeps the device.
+    _downgraded(fresh, settings, DEVICES, "devices_0011")
+    assert _rows(fresh, settings, "SELECT id, version FROM devices.devices") == {device_id: (3,)}
 
 
 def test_a_revision_is_written_from_what_the_tables_lack(

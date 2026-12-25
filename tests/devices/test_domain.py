@@ -14,8 +14,9 @@ import pytest
 from device import Device, b64url_json
 from forge import hs256, public_pem
 
-from ai_cloud.devices.domain import assertion, link
+from ai_cloud.devices.domain import assertion, holds, link
 from ai_cloud.devices.domain.errors import AssertionInvalid, RegistrationInvalid
+from ai_cloud.devices.domain.holds import Bond
 from ai_cloud.devices.domain.model import (
     Binding,
     Carried,
@@ -208,6 +209,92 @@ def test_an_assertion_says_who_until_when() -> None:
         device.assertion(SERVER, claims=claims), device.jwk, device.id, audience=SERVER, leeway=5
     )
     assert (said.device_id, said.expire_time) == (device.id, datetime.fromtimestamp(now + 60, UTC))
+
+
+def test_an_assertion_names_a_registration_by_its_sha_256() -> None:
+    device = Device()
+    for named, kept in (({"registration": "r"}, holds.hashed("r")), ({}, None)):
+        said = assertion.verify(
+            device.assertion(SERVER, claims=named), device.jwk, device.id, audience=SERVER, leeway=0
+        )
+        assert said.registration == kept
+
+
+@pytest.mark.parametrize("registration", ["", 7, None, ["r"]])
+def test_an_assertion_s_registration_is_a_jti(registration: Any) -> None:
+    device = Device()
+    signed = device.assertion(SERVER, claims={"registration": registration})
+    with pytest.raises(AssertionInvalid, match=r"^its registration is not a registration's jti$"):
+        assertion.verify(signed, device.jwk, device.id, audience=SERVER, leeway=0)
+
+
+def test_a_registration_s_jti_is_kept_as_its_sha_256() -> None:
+    device = Device()
+    signed = device.registration(new_challenge(), SERVER)
+    assert verify(signed, audience=SERVER).jti == holds.hashed(device.registered)
+    # A registration without one binds a device that is never held.
+    for changes in ({"without": ("jti",)}, {"claims": {"jti": ""}}):
+        assert verify(forged(**changes), audience=SERVER).jti is None
+
+
+def test_what_the_cloud_keeps_of_a_jti_is_its_sha_256() -> None:
+    assert holds.hashed("abc") == hashlib.sha256(b"abc").digest()
+    # Any text that JSON carries, a lone surrogate too, which UTF-8 does not encode.
+    assert holds.hashed(chr(0xD800)) == hashlib.sha256(bytes([0xED, 0xA0, 0x80])).digest()
+
+
+# What two registrations' jtis are kept as.
+A, B = holds.hashed("a"), holds.hashed("b")
+
+
+@pytest.mark.parametrize(
+    ("bond", "named", "after"),
+    [
+        # A binding with no jti recorded is never held.
+        (Bond(None), A, Bond(None)),
+        (Bond(None), None, Bond(None)),
+        # Its registration: named from then on, with any hold lifted.
+        (Bond(A), A, Bond(A, named=True)),
+        (Bond(A, named=True, held=True, held_registration=B), A, Bond(A, named=True)),
+        # None, from a device that has never named it, as a device of 3.16 does.
+        (Bond(A), None, Bond(A)),
+        (Bond(A, held=True, held_registration=B), None, Bond(A)),
+        # Anything else holds it, and keeps what it named.
+        (Bond(A, named=True), None, Bond(A, named=True, held=True)),
+        (Bond(A), B, Bond(A, held=True, held_registration=B)),
+        (Bond(A, named=True), B, Bond(A, named=True, held=True, held_registration=B)),
+        (
+            Bond(A, named=True, held=True, held_registration=B),
+            None,
+            Bond(A, named=True, held=True),
+        ),
+    ],
+)
+def test_what_an_assertion_s_registration_does_to_a_bond(
+    bond: Bond, named: bytes | None, after: Bond
+) -> None:
+    assert holds.asked(bond, named) == after
+
+
+@pytest.mark.parametrize(
+    ("bond", "after"),
+    [
+        # Not held: it confirms nothing ahead.
+        (Bond(A), Bond(A)),
+        (Bond(A, named=True), Bond(A, named=True)),
+        # What the latest held assertion named binds it.
+        (Bond(A, named=True, held=True, held_registration=B), Bond(B, named=True)),
+        # None: the registration that bound it, as one that it has never named.
+        (Bond(A, named=True, held=True), Bond(A)),
+    ],
+)
+def test_what_a_confirmation_does_to_a_bond(bond: Bond, after: Bond) -> None:
+    assert holds.confirmed(bond) == after
+
+
+def test_a_registration_binds_a_device_that_has_not_named_it() -> None:
+    assert holds.bound(B) == Bond(B)
+    assert holds.bound(None) == Bond(None)
 
 
 def forged(**changes: Any) -> str:
@@ -451,19 +538,43 @@ def test_the_app_api_gives_a_device_s_update_by_its_session_or_while_required_it
     assert link.given_by(device, required) == given
 
 
+# A device's report of its updates, as one of 3.9 or later gives it, and what a version of 3.8
+# gives of it: no channels, and no install's waiting_for (the app API 1.23, Reading a home's
+# devices: update).
+REPORTED = {
+    "channel": "stable",
+    "channels": ["stable", "beta"],
+    "automatic": True,
+    "available": "0.8.0",
+    "install": {"version": "0.8.0", "state": "waiting", "waiting_for": "idle", "progress": 0},
+}
+OF_3_8 = {
+    "channel": "stable",
+    "automatic": True,
+    "available": "0.8.0",
+    "install": {"version": "0.8.0", "state": "waiting", "progress": 0},
+}
+
+
 @pytest.mark.parametrize(
-    ("given", "gives"),
+    ("given", "report", "gives"),
     [
-        pytest.param((3, link.UPDATE_MINOR), True, id="3.8"),
-        pytest.param((link.MAJOR + 1, 0), True, id="a later major"),
-        pytest.param((3, link.UPDATE_MINOR - 1), False, id="3.7"),
-        pytest.param(None, False, id="none"),
+        pytest.param((3, link.CHANNELS_MINOR), REPORTED, REPORTED, id="3.9"),
+        pytest.param((link.MAJOR + 1, 0), REPORTED, REPORTED, id="a later major"),
+        pytest.param((3, link.UPDATE_MINOR), REPORTED, OF_3_8, id="3.8"),
+        pytest.param((3, link.UPDATE_MINOR), {"channels": ["stable"]}, {}, id="3.8, no install"),
+        pytest.param((3, link.UPDATE_MINOR - 1), REPORTED, None, id="3.7"),
+        pytest.param(None, REPORTED, None, id="no version"),
+        pytest.param((3, link.CHANNELS_MINOR), None, None, id="no report"),
     ],
 )
-def test_the_app_api_gives_update_fields_by_a_version_of_3_8_or_later(
-    given: tuple[int, int] | None, gives: bool
+def test_the_app_api_gives_update_fields_from_3_8_and_channels_and_waits_from_3_9(
+    given: tuple[int, int] | None,
+    report: dict[str, Any] | None,
+    gives: dict[str, Any] | None,
 ) -> None:
-    assert link.gives_update(given) is gives
+    reported = None if report is None else UpdateReport.read(report)
+    assert link.given_update(reported, given) == gives
 
 
 @pytest.mark.parametrize(

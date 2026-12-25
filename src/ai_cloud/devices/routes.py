@@ -208,6 +208,14 @@ def router(service: DevicesService, tokens: DeviceTokens, links: Links) -> APIRo
         device = await call(service.open_setup(account, item_id(home_id), item_id(device_id)))
         return JSONResponse(_device(device), headers=NO_STORE)
 
+    # Confirming a device that the cloud holds for its home (the app API 1.21, Confirming a
+    # held device): no body, and no Idempotency-Key, for it is idempotent.
+
+    @routes.post(API + "/homes/{home_id}/devices/{device_id}:confirm")
+    async def confirm(home_id: str, device_id: str, account: Account) -> Response:
+        device = await call(service.confirm(account, item_id(home_id), item_id(device_id)))
+        return JSONResponse(_device(device), headers=NO_STORE)
+
     # The cloud link's token endpoint, which devices reach without the app API's version.
 
     @routes.post(TOKEN_PATH)
@@ -319,7 +327,9 @@ def _refused(error: errors.DevicesError) -> OAuthError:
     holds that fails, as RFC 6749 answers a grant that is invalid (5.2), not RFC 7523's
     ``invalid_client``, after which a clock far off would unbind a device. It tries again
     after its backoff after any refusal but the first (the cloud link 3.7, Tokens from the
-    server)."""
+    server), and after ``authorization_pending``, for a device that the cloud holds for its
+    home, in a band of its own, as RFC 8628's device polls (3.5; the cloud link 3.17, Held for
+    its home)."""
     match error:
         case errors.RateLimited():
             # Not logged: a flood would fill the logs.
@@ -331,6 +341,8 @@ def _refused(error: errors.DevicesError) -> OAuthError:
             refused = OAuthError("invalid_grant", str(error))
         case errors.AssertionMalformed():
             refused = OAuthError("invalid_request", str(error))
+        case errors.DeviceHeld():
+            refused = OAuthError("authorization_pending", str(error))
         case _:
             raise error
     log.info("a device's token request was refused", extra={"reason": str(error)})
@@ -368,11 +380,12 @@ def _device(shown: Shown) -> dict[str, Any]:
         # The app API 1.10: what the device reports of its updates, from the cloud link 3.8,
         # and whether it must update, which the cloud says; from 1.11, the cloud's notes of
         # the version available, and the requests that the device takes; from 1.23, by the
-        # version of its latest session, or of its latest hello while it is required.
+        # version of its latest session, or of its latest hello while it is required, which
+        # also says which of its fields: channels and waiting_for from the cloud link 3.9.
         given = link.given_by(device, shown.required)
         body["update"] = {"required": shown.required}
-        if device.update is not None and link.gives_update(given):
-            body["update"] |= device.update.fields()
+        if (fields := link.given_update(device.update, given)) is not None:
+            body["update"] |= fields
             if shown.notes is not None:
                 body["update"]["notes"] = shown.notes
         if link.takes_requests(device, given):
@@ -385,6 +398,9 @@ def _device(shown: Shown) -> dict[str, Any]:
         # The app API 1.19: from a device that opens set-up on request, as it last reported
         # it, by the version of its latest session from 1.23.
         body["setup"] = {"open": device.setup}
+    if device.held:
+        # The app API 1.21: while the cloud holds it for its home, and absent otherwise.
+        body["held"] = True
     body["connected"] = shown.connected
     body["create_time"] = instant(device.create_time)
     body["etag"] = device.etag

@@ -12,6 +12,7 @@ from sqlalchemy import (
     JSON,
     BigInteger,
     Boolean,
+    CheckConstraint,
     Column,
     DateTime,
     ForeignKey,
@@ -21,6 +22,7 @@ from sqlalchemy import (
     Table,
     Text,
     Uuid,
+    false,
 )
 
 from ai_cloud.shared.database import Migrations, metadata
@@ -76,6 +78,24 @@ devices = Table(
     Column("name", Text),
     # Its version, which its name alone changes: its ETag's.
     Column("version", BigInteger, nullable=False),
+    # The SHA-256 of the jti of the registration that bound it into its home, with a 200 or a
+    # 201 to a person of that home: none for a binding made before the cloud link 3.17, or by a
+    # registration without one, which is never held (the cloud link 3.17, Held for its home).
+    Column("registration_hash", LargeBinary),
+    # Whether the device has named that registration in an assertion that the cloud accepted.
+    Column("registration_named", Boolean, nullable=False, server_default=false()),
+    # Whether the cloud holds it for its home, and gives it no token, until a person of that
+    # home sets it up again or confirms it (the app API 1.21, Confirming a held device).
+    Column("held", Boolean, nullable=False, server_default=false()),
+    # The SHA-256 of the registration that its latest held assertion named: none if it named
+    # none, and while it is not held.
+    Column("held_registration_hash", LargeBinary),
+    # A device bound without a registration recorded is never held, nor has it named one.
+    CheckConstraint(
+        "registration_hash IS NOT NULL OR NOT (held OR registration_named)",
+        name="held_bound",
+    ),
+    CheckConstraint("held OR held_registration_hash IS NULL", name="held_names"),
     # A home's devices, in the order its lists show them.
     Index("ix_devices_home_id_id", "home_id", "id"),
 )

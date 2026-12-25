@@ -12,6 +12,7 @@ from datetime import datetime
 from typing import Protocol
 from uuid import UUID
 
+from ai_cloud.devices.domain.holds import Bond
 from ai_cloud.devices.domain.link import Claim, Closed, Handing, Keeping, Record
 from ai_cloud.devices.domain.model import (
     Allowed,
@@ -45,9 +46,10 @@ class Transaction(Protocol):
     registration racing a deletion keeps outlives it.
 
     A rename holds its device, and nothing else: whoever deletes the device waits for it, or
-    it finds the device gone. A registration of a device into its home again holds the device
-    last, once its challenge is used, so a deletion waits for the registration at the
-    challenge, before it reaches the device.
+    it finds the device gone. So do a confirmation and a device's request for a token, which
+    keep what binds the device into its home. A registration of a device into its home again
+    holds the device last, once its challenge is used, so a deletion waits for the
+    registration at the challenge, before it reaches the device.
     """
 
     async def hold_home(self, home_id: UUID) -> None:
@@ -88,6 +90,11 @@ class Transaction(Protocol):
 
     async def save_name(self, device: Device) -> None:
         """Keep the device's name and its version."""
+        ...
+
+    async def save_bond(self, device_id: UUID, bond: Bond) -> None:
+        """Keep what binds the device into its home, and whether the cloud holds it (the cloud
+        link 3.17, Held for its home). Its version stays."""
         ...
 
     async def key_holder(self, thumbprint: str) -> UUID | None:
@@ -141,8 +148,8 @@ class Transaction(Protocol):
         ...
 
     async def add_device(self, device: Device, key: DeviceKey) -> bool:
-        """Store the device with its key; whether it was stored: ``False`` if another
-        transaction stored its identifier or its key first."""
+        """Store the device with its key and its bond; whether it was stored: ``False`` if
+        another transaction stored its identifier or its key first."""
         ...
 
     async def remove_device(self, home_id: UUID, device_id: UUID) -> bool:

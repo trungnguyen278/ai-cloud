@@ -6,6 +6,7 @@ RFC 7523)."""
 import asyncio
 import hashlib
 import logging
+import secrets
 import time
 import uuid
 from collections.abc import Callable
@@ -15,11 +16,13 @@ from typing import Any
 import httpx2
 import pytest
 import redis.asyncio
-from app_api import Cloud, bearer
+from app_api import Cloud, bearer, conforms, problem
 from device import Device
 from forge import hs256, public_pem
 from outage import Outage
 from records import Records
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from ai_cloud.accounts.api import HomeDeleted
 from ai_cloud.devices.adapters.postgres import PostgresStore
@@ -168,6 +171,9 @@ MALFORMED = ("not a JWT", "names no key")
         (lambda now, cloud: {"without": ("jti",)}, "no jti claim"),
         (lambda now, cloud: {"claims": {"jti": ""}}, "its jti is empty"),
         (lambda now, cloud: {"claims": {"jti": 7}}, "invalid"),
+        (lambda now, cloud: {"claims": {"registration": ""}}, "its registration is not"),
+        (lambda now, cloud: {"claims": {"registration": 7}}, "its registration is not"),
+        (lambda now, cloud: {"claims": {"registration": None}}, "its registration is not"),
         (
             lambda now, cloud: {"claims": {"iss": str(uuid.uuid7())}},
             "it does not speak for its key's device",
@@ -202,6 +208,9 @@ MALFORMED = ("not a JWT", "names no key")
         "no jti",
         "jti empty",
         "jti number",
+        "registration empty",
+        "registration number",
+        "registration null",
         "another device",
         "not an identifier",
     ],
@@ -464,3 +473,219 @@ async def test_no_assertion_or_token_reaches_the_logs(cloud, caplog) -> None:
         r for r in caplog.records if r.getMessage() == "a device's token request was refused"
     ]
     assert refused.reason == "this assertion was used before"
+
+
+# Held for its home (the cloud link 3.17; the app API 1.21, Confirming a held device).
+
+HELD = "it does not name the registration that bound it"
+# The tests' own connection, which holds what the api waits for.
+REMOVING = "ai-cloud tests removing"
+
+
+async def asks(cloud: Cloud, device: Device, **changes: Any) -> httpx2.Response:
+    """The device's request for a token, its assertion naming the registration that it signed
+    last, as ``changes`` leave it."""
+    return await cloud.device_token(device.assertion(cloud.token_endpoint, **changes))
+
+
+async def given_away(cloud: Cloud, device: Device) -> None:
+    """Someone of another home sets ``device`` up, as they would once it lost its data: it signs
+    that registration, which the cloud refuses, and names it from then on."""
+    tokens = await cloud.sign_in("lan@example.com", "Lan")
+    home = await cloud.create_home(tokens, name="Nhà Lan")
+    challenge = await cloud.challenge(tokens, home)
+    signed = device.registration(challenge["challenge"], challenge["server"])
+    problem(await cloud.register(tokens, home, signed), 409, "device_taken")
+
+
+async def viewed(
+    cloud: Cloud, tokens: dict[str, Any], home: dict[str, Any], device: Device
+) -> dict[str, Any]:
+    """The device as its home's people read it."""
+    response = await cloud.http.get(
+        f"/app/v1/homes/{home['id']}/devices/{device.id}", headers=bearer(tokens)
+    )
+    assert response.status_code == 200, response.text
+    return conforms(response, "device")
+
+
+def logged(caplog: pytest.LogCaptureFixture) -> str:
+    return "\n".join(f"{record.getMessage()} {record.__dict__}" for record in caplog.records)
+
+
+async def test_a_device_that_names_another_registration_is_held_for_its_home(cloud, caplog) -> None:
+    tokens, home, device = await registered(cloud)
+    bound = device.registered
+    issued(await asks(cloud, device))
+    before = await viewed(cloud, tokens, home, device)
+    assert "held" not in before
+    await given_away(cloud, device)
+    assert device.registered != bound
+    for _ in range(2):
+        assert oauth_error(await asks(cloud, device), "authorization_pending") == HELD
+    # Its home's people read it held, which changes no ETag.
+    assert await viewed(cloud, tokens, home, device) == before | {"held": True}
+    assert await cloud.devices(tokens, home) == [before | {"held": True}]
+    [held] = [r for r in caplog.records if r.getMessage() == "a device is held for its home"]
+    assert (held.home, held.device) == (home["id"], str(device.id))
+    # The other home's registration changed nothing: the one that bound it still passes.
+    issued(await asks(cloud, device, claims={"registration": bound}))
+    assert await viewed(cloud, tokens, home, device) == before
+    # Neither registration reaches the logs, as no assertion does (SEC-5).
+    for jti in (bound, device.registered):
+        assert jti not in logged(caplog)
+
+
+async def test_a_device_that_has_named_its_registration_is_held_when_it_names_none(
+    cloud,
+) -> None:
+    _, _, device = await registered(cloud)
+    # A device of 3.16 names none, which passes until it names its registration.
+    for _ in range(2):
+        issued(await asks(cloud, device, without=("registration",)))
+    issued(await asks(cloud, device))
+    # Then none is what older software flashed on its card would send.
+    held = await asks(cloud, device, without=("registration",))
+    assert oauth_error(held, "authorization_pending") == HELD
+    issued(await asks(cloud, device))
+
+
+async def test_a_set_up_by_a_person_of_its_home_lifts_the_hold(cloud) -> None:
+    tokens, home, device = await registered(cloud)
+    first = device.registered
+    issued(await asks(cloud, device))
+    await given_away(cloud, device)
+    oauth_error(await asks(cloud, device), "authorization_pending")
+    challenge = await cloud.challenge(tokens, home)
+    signed = device.registration(challenge["challenge"], challenge["server"])
+    again = await cloud.register(tokens, home, signed)
+    assert again.status_code == 200, again.text
+    assert "held" not in conforms(again, "device")
+    # That registration binds it, as one that it has not named yet: none passes, as from a
+    # device of 3.16 set up again, until it names it.
+    issued(await asks(cloud, device, without=("registration",)))
+    issued(await asks(cloud, device))
+    held = await asks(cloud, device, claims={"registration": first})
+    oauth_error(held, "authorization_pending")
+    oauth_error(await asks(cloud, device, without=("registration",)), "authorization_pending")
+
+
+async def test_a_confirmation_binds_the_registration_that_the_device_named(cloud, caplog) -> None:
+    family = await cloud.family()
+    device = Device()
+    await cloud.add_device(family.owner, family.home, device)
+    bound = device.registered
+    await given_away(cloud, device)
+    oauth_error(await asks(cloud, device), "authorization_pending")
+    held = await viewed(cloud, family.owner, family.home, device)
+    assert held["held"] is True
+    path = f"{family.path}/devices/{device.id}:confirm"
+    # A member confirms it; another, with the answer lost, asks again, and finds the same.
+    for tokens in (family.member, family.second):
+        confirmed = await cloud.http.post(path, headers=bearer(tokens))
+        assert confirmed.status_code == 200, confirmed.text
+        assert confirmed.headers["cache-control"] == "no-store"
+        assert conforms(confirmed, "device") == {k: v for k, v in held.items() if k != "held"}
+    [confirmation] = [r for r in caplog.records if r.getMessage() == "a held device was confirmed"]
+    assert (confirmation.home, confirmation.device) == (family.home["id"], str(device.id))
+    # It has named that one, so none is held, as after any registration that it named.
+    oauth_error(await asks(cloud, device, without=("registration",)), "authorization_pending")
+    issued(await asks(cloud, device))
+    # The registration before, or none, is held again.
+    held_again = await asks(cloud, device, claims={"registration": bound})
+    oauth_error(held_again, "authorization_pending")
+    oauth_error(await asks(cloud, device, without=("registration",)), "authorization_pending")
+    for jti in (bound, device.registered):
+        assert jti not in logged(caplog)
+
+
+async def test_a_confirmation_of_a_device_that_named_none_takes_it_as_one_that_never_named(
+    cloud,
+) -> None:
+    family = await cloud.family()
+    device = Device()
+    await cloud.add_device(family.owner, family.home, device)
+    issued(await asks(cloud, device))
+    oauth_error(await asks(cloud, device, without=("registration",)), "authorization_pending")
+    path = f"{family.path}/devices/{device.id}:confirm"
+    assert (await cloud.http.post(path, headers=bearer(family.owner))).status_code == 200
+    # Fallen back to older software: held once, and not again.
+    for _ in range(2):
+        issued(await asks(cloud, device, without=("registration",)))
+    # The registration that bound it still binds it.
+    issued(await asks(cloud, device))
+    oauth_error(await asks(cloud, device, without=("registration",)), "authorization_pending")
+
+
+@pytest.mark.parametrize("changes", [{"without": ("jti",)}, {"claims": {"jti": ""}}])
+async def test_a_binding_with_no_jti_recorded_is_never_held(cloud, changes) -> None:
+    """As a cloud of 3.16 or before made every binding (the cloud link 3.17, Held for its
+    home): a registration's jti is none of what the server checks."""
+    tokens = await cloud.sign_in()
+    home = await cloud.create_home(tokens)
+    device = Device()
+    challenge = await cloud.challenge(tokens, home)
+    signed = device.registration(challenge["challenge"], challenge["server"], **changes)
+    assert (await cloud.register(tokens, home, signed)).status_code == 201
+    for named in (secrets.token_urlsafe(16), None, secrets.token_urlsafe(16)):
+        device.registered = named
+        issued(await asks(cloud, device))
+    assert "held" not in await viewed(cloud, tokens, home, device)
+
+
+async def test_the_owner_and_the_members_confirm_only_their_home_s_devices(cloud) -> None:
+    """With no body, and no Idempotency-Key; its only problems are the roles' (the app API
+    1.21, Confirming a held device)."""
+    family = await cloud.family()
+    device = Device()
+    await cloud.add_device(family.owner, family.home, device)
+    path = f"{family.path}/devices/{device.id}:confirm"
+    problem(await cloud.http.post(path, headers=bearer(family.outsider)), 404)
+    nowhere = f"{family.path}/devices/{uuid.uuid7()}:confirm"
+    problem(await cloud.http.post(nowhere, headers=bearer(family.owner)), 404)
+    theirs = await cloud.create_home(family.outsider, name="Nhà Bảo")
+    elsewhere = Device()
+    await cloud.add_device(family.outsider, theirs, elsewhere)
+    await given_away(cloud, elsewhere)
+    oauth_error(await asks(cloud, elsewhere), "authorization_pending")
+    another = f"{family.path}/devices/{elsewhere.id}:confirm"
+    problem(await cloud.http.post(another, headers=bearer(family.owner)), 404)
+    assert (await viewed(cloud, family.outsider, theirs, elsewhere))["held"] is True
+    # Not held, it is confirmed ahead of nothing.
+    shown = await viewed(cloud, family.owner, family.home, device)
+    for tokens in (family.owner, family.member):
+        answer = await cloud.http.post(path, headers=bearer(tokens))
+        assert answer.status_code == 200, answer.text
+        assert conforms(answer, "device") == shown
+    await given_away(cloud, device)
+    oauth_error(await asks(cloud, device), "authorization_pending")
+
+
+async def waiting(engine: AsyncEngine) -> bool:
+    """Whether the api waits for a lock that a connection of ``engine`` holds."""
+    async with engine.connect() as connection:
+        found = await connection.exec_driver_sql(
+            "SELECT count(*) FROM pg_stat_activity "
+            "WHERE datname = current_database() AND wait_event_type = 'Lock' "
+            f"AND application_name <> '{REMOVING}'"
+        )
+        return found.scalar_one() > 0
+
+
+async def test_a_device_removed_while_its_request_is_judged_gets_invalid_client(cloud) -> None:
+    _, _, device = await registered(cloud)
+    engine = create_engine(cloud.database, cloud.settings.database, REMOVING)
+    try:
+        async with engine.begin() as removing:
+            # A removal in flight holds the device.
+            await removing.execute(
+                text("DELETE FROM devices.devices WHERE id = :id"), {"id": device.id}
+            )
+            asking = asyncio.create_task(asks(cloud, device))
+            async with asyncio.timeout(5):
+                while not await waiting(engine):
+                    await asyncio.sleep(0.02)
+        response = await asking
+    finally:
+        await engine.dispose()
+    assert oauth_error(response, "invalid_client", 401) == "no device holds this key"
