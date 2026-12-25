@@ -17,6 +17,7 @@ from uuid import UUID
 import jwt
 
 from ai_cloud.devices.domain.errors import AssertionInvalid, AssertionMalformed
+from ai_cloud.devices.domain.holds import hashed
 from ai_cloud.devices.domain.model import identifier
 from ai_cloud.shared.jose import ALGORITHM, JWT, failure, p256_public_key
 
@@ -33,12 +34,14 @@ _THUMBPRINT = re.compile(r"[A-Za-z0-9_-]{43}")
 
 @dataclass(frozen=True)
 class Asserted:
-    """What an assertion that verified says: the device it speaks for, its identifier, and
-    when it expires."""
+    """What an assertion that verified says: the device it speaks for, its identifier, when
+    it expires, and the SHA-256 of the registration that it names, if it names one (the cloud
+    link 3.17, Held for its home), which is all that the cloud keeps of it (SEC-5)."""
 
     device_id: UUID
     jti: str
     expire_time: datetime
+    registration: bytes | None = None
 
 
 def key_of(assertion: str) -> str:
@@ -86,7 +89,15 @@ def verify(
     jti = claims["jti"]
     if not jti:
         raise AssertionInvalid("its jti is empty")
-    return Asserted(device_id, jti, datetime.fromtimestamp(expires, UTC))
+    # The registration that the device signed last, from the cloud link 3.17: a jti, as set-up
+    # draws one. A device that keeps none sends none.
+    named = None
+    if "registration" in claims:
+        registration = claims["registration"]
+        if not isinstance(registration, str) or not registration:
+            raise AssertionInvalid("its registration is not a registration's jti")
+        named = hashed(registration)
+    return Asserted(device_id, jti, datetime.fromtimestamp(expires, UTC), named)
 
 
 def _instant(value: Any) -> float | None:

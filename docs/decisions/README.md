@@ -33,3 +33,4 @@ Each significant decision is a short file: context, decision, alternatives consi
 | [0025](0025-opening-set-up.md) | Opening set-up in the cloud: the device's `setup` in the registry as it last reported it, `setup.open` relayed as an update request | Accepted; amended by 0026 and [ai-platform ADR-0034](https://github.com/trungnguyen278/ai-platform/blob/main/docs/decisions/0034-limits-on-relayed-requests.md) (decision 3) | 2026-12-25 |
 | [0026](0026-setup-in-an-older-session.md) | A session of 3.15 that a `hello` of 3.16 resumes: the registry forgets the `hello`'s `setup` | Accepted; revised for the review of #82 | 2026-12-25 |
 | [0027](0027-rates-without-redis.md) | Rates without Redis: every rate refuses, with 503 and no Retry-After | Accepted | 2026-12-25 |
+| [0028](0028-held-devices.md) | Held devices in the cloud: the registration's `jti` kept as a hash on the device's row, the hold judged last at the token endpoint | Accepted | 2026-12-25 |

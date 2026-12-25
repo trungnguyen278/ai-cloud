@@ -66,7 +66,7 @@ from ai_cloud.shared.protocols import Schema, Unreadable, read_json
 
 # Fixed by the cloud link (platform/protocols/cloud/README.md).
 PROTOCOL = "cloud"  # its schema, platform/protocols/cloud/schema.json
-MAJOR, MINOR = 3, 16  # the version the cloud speaks
+MAJOR, MINOR = 3, 18  # the version the cloud speaks
 # Update required: the handshake of a major that the cloud no longer speaks gets 410 Gone.
 GONE = "This version of the cloud link is no longer spoken: update the device."
 
@@ -538,11 +538,21 @@ def given_by(device: Device, required: bool) -> tuple[int, int] | None:
     return device.link if required else device.session_link
 
 
-def gives_update(link: tuple[int, int] | None) -> bool:
-    """Whether the app API gives a device's update fields, of those that it reports, by
-    ``link`` (``given_by``): one of the cloud link 3.8 or later (the app API 1.23, Reading a
-    home's devices: update)."""
-    return link is not None and link >= (MAJOR, UPDATE_MINOR)
+def given_update(
+    report: UpdateReport | None, link: tuple[int, int] | None
+) -> dict[str, Any] | None:
+    """The fields of a device's ``report`` of its updates that the app API gives by ``link``
+    (``given_by``), or None when it gives none: those of the cloud link 3.8 by one of 3.8 or
+    later, and its ``channels`` and an install's ``waiting_for`` only by one of 3.9 or later,
+    which added them. A device of 3.9 that resumes a session of 3.8 reports them all the same
+    (the app API 1.23, Reading a home's devices: update, "given as those above, from the
+    cloud link 3.9")."""
+    if report is None or link is None or link < (MAJOR, UPDATE_MINOR):
+        return None
+    if link < (MAJOR, CHANNELS_MINOR):
+        install = None if report.install is None else replace(report.install, waiting_for=None)
+        report = replace(report, channels=None, install=install)
+    return report.fields()
 
 
 def takes_requests(device: Device, link: tuple[int, int] | None) -> bool:

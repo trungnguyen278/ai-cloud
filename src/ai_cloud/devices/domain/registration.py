@@ -11,6 +11,7 @@ import re
 import jwt
 
 from ai_cloud.devices.domain.errors import RegistrationInvalid
+from ai_cloud.devices.domain.holds import hashed
 from ai_cloud.devices.domain.model import DeviceKey, Registration, identifier
 from ai_cloud.shared.jose import ALGORITHM, JWT, failure, p256_public_key, thumbprint
 
@@ -18,7 +19,9 @@ from ai_cloud.shared.jose import ALGORITHM, JWT, failure, p256_public_key, thumb
 REGISTRATION_TYPE = "device-registration+jwt"
 _CHALLENGE = re.compile(r"[A-Za-z0-9_-]{16,128}")  # Limits: challenge
 # The registration's claims: iss and sub, the device's identifier; aud, the server; nonce,
-# the challenge.
+# the challenge. Its jti, which the device names in its assertions from the cloud link 3.17, is
+# none of what the server checks: a registration without one binds a device that is never held
+# (the cloud link, Held for its home).
 _REQUIRED = ("iss", "sub", "aud", "nonce")
 
 
@@ -35,8 +38,9 @@ def challenge_of(registration: str) -> str | None:
 
 def verify(registration: str, *, audience: str) -> Registration:
     """Who the device is, and its key, once the registration's type, its key, its signature,
-    its audience and its identifiers are checked. ``RegistrationInvalid`` otherwise. Its
-    challenge is the caller's to check, as ``challenge_of`` reads it."""
+    its audience and its identifiers are checked, with the SHA-256 of its jti if it has one.
+    ``RegistrationInvalid`` otherwise. Its challenge is the caller's to check, as
+    ``challenge_of`` reads it."""
     try:
         header = jwt.get_unverified_header(registration)
     except jwt.PyJWTError:
@@ -71,4 +75,6 @@ def verify(registration: str, *, audience: str) -> Registration:
         raise RegistrationInvalid("iss and sub are not identifiers")
     if issuer != subject:
         raise RegistrationInvalid("iss and sub differ")
-    return Registration(subject, DeviceKey(thumbprint(jwk), jwk))
+    jti = claims.get("jti")
+    kept = hashed(jti) if isinstance(jti, str) and jti else None
+    return Registration(subject, DeviceKey(thumbprint(jwk), jwk), kept)

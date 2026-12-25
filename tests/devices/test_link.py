@@ -1529,16 +1529,30 @@ async def test_a_device_below_the_lowest_is_told_to_update_and_the_app_sees_it(
             await link.open(**said)
 
 
-@pytest.mark.parametrize("minor", [7, 8])
-async def test_the_app_gives_a_device_s_update_by_its_latest_session(cloud, minor: int) -> None:
+# What a device of 3.9 reports of its updates, and what a session of 3.8 gives of it: no
+# channels, and no install's waiting_for, which 3.9 added (the app API 1.23, Reading a home's
+# devices: update).
+WAITS = {
+    "channel": "stable",
+    "channels": ["stable", "beta"],
+    "install": {"version": "0.8.0", "state": "waiting", "waiting_for": "idle"},
+}
+WAITS_OF_3_8 = {"channel": "stable", "install": {"version": "0.8.0", "state": "waiting"}}
+
+
+@pytest.mark.parametrize(("minor", "given"), [(7, {}), (8, WAITS_OF_3_8)])
+async def test_the_app_gives_a_device_s_update_by_its_latest_session(
+    cloud, minor: int, given: dict[str, Any]
+) -> None:
     """A device of 3.9 that resumes a session of before, which a cloud of before began: its
-    update fields from a session of 3.8, and its actions from one of 3.9, so that the app
-    asks it nothing that its session cannot carry, until its new session (the app API 1.23,
-    Reading a home's devices; the cloud link 3.18)."""
+    update fields from a session of 3.8, with its channels and an install's waiting_for from
+    one of 3.9, as its actions, so that the app shows and asks it nothing that its session
+    cannot carry, until its new session (the app API 1.23, Reading a home's devices; the
+    cloud link 3.18)."""
     tokens, home, device = await registered(cloud)
     path = f"/app/v1/homes/{home['id']}/devices/{device.id}"
     record = f"{SESSION_PREFIX}{device.id}"
-    said = {"protocol": "3.9", "update": STABLE_ONLY}
+    said = {"protocol": "3.9", "update": WAITS}
 
     async def parked() -> bool:
         return await cloud.redis("HGET", record, "owner") == b""
@@ -1553,7 +1567,6 @@ async def test_the_app_gives_a_device_s_update_by_its_latest_session(cloud, mino
             await link.say(resuming(answer, 0, **said))
             resumed = await link.hear()
             assert (resumed["resumed"], resumed["protocol"]) == (True, f"3.{minor}")
-            given = STABLE_ONLY if minor >= 8 else {}
             assert (await shown(cloud, tokens, home, device))["update"] == {
                 "required": False,
                 **given,
@@ -1577,15 +1590,18 @@ async def test_the_app_gives_a_device_s_update_by_its_latest_session(cloud, mino
             await link.open(**said)
             assert (await shown(cloud, tokens, home, device))["update"] == {
                 "required": False,
-                **STABLE_ONLY,
+                **WAITS,
                 "actions": ACTIONS,
             }
 
 
 async def test_while_required_a_device_s_update_is_given_by_its_latest_hello(cloud) -> None:
     """A required device has no session: its update fields and actions follow its latest
-    hello, which the cloud refused and keeps (the app API 1.23, Reading a home's devices)."""
+    hello, which the cloud refused and keeps (the app API 1.23, Reading a home's devices). An
+    update request is judged by the actions that the app reads: the device takes it, and is
+    not connected, for it installs that update by itself (1.11, Updating a device)."""
     tokens, home, device = await registered(cloud)
+    path = f"/app/v1/homes/{home['id']}/devices/{device.id}"
     async with served(cloud) as url:
         async with linked(url, await token(cloud, device)) as link:
             await link.open(protocol="3.8", update=STABLE_ONLY)
@@ -1597,6 +1613,8 @@ async def test_while_required_a_device_s_update_is_given_by_its_latest_hello(clo
             assert await link.hear() == {"type": "bye", "reason": "update_required"}
         seen = await shown(cloud, tokens, home, device)
         assert seen["update"] == {"required": True, **STABLE_ONLY, "actions": ACTIONS}
+        installing = asked(cloud, tokens, path, "installUpdate", {"version": "0.8.0"})
+        problem(await installing, 409, "device_not_connected")
 
 
 async def test_a_raised_lowest_ends_the_sessions_it_refuses(make_cloud) -> None:

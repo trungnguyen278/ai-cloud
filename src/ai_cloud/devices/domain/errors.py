@@ -77,6 +77,13 @@ class AssertionInvalid(DevicesError):
     key: the device tries again later."""
 
 
+class DeviceHeld(DevicesError):
+    """A device's assertion passes every check, but names another registration than the one
+    that bound it into its home, or none from a device that has named it: the cloud holds the
+    device until a person of its home sets it up again or confirms it (the cloud link 3.17,
+    Held for its home)."""
+
+
 class DeviceNotConnected(DevicesError):
     """The device's control channel is not open, so it cannot take an update request now, nor
     a change of its Drop In setting."""

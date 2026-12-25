@@ -20,6 +20,7 @@ from enum import Enum
 from typing import Any, Protocol
 from uuid import UUID
 
+from ai_cloud.devices.domain.holds import UNRECORDED, Bond
 from ai_cloud.shared.etags import weak_etag
 
 # Random bytes in a challenge (the app API's $defs/challenge).
@@ -271,10 +272,20 @@ class Device:
     # while it reports none, as a device that does not open set-up on request does (the cloud
     # link 3.16, Opening set-up).
     setup: bool | None = None
+    # What the cloud keeps of the registration that bound it into its home, and whether it
+    # holds it for its home (the cloud link 3.17, Held for its home): none recorded for one
+    # bound before.
+    bond: Bond = UNRECORDED
 
     @property
     def etag(self) -> str:
         return weak_etag(self.version)
+
+    @property
+    def held(self) -> bool:
+        """Whether the cloud holds it for its home, which its people confirm (the app API 1.21,
+        Confirming a held device). It changes no ETag."""
+        return self.bond.held
 
     @property
     def privacy_allowed(self) -> bool:
@@ -365,10 +376,13 @@ class Opening:
 
 @dataclass(frozen=True)
 class Registration:
-    """What a device's registration says, once verified: who the device is, and its key."""
+    """What a device's registration says, once verified: who the device is, its key, and the
+    SHA-256 of its jti, if it has one (set-up's The registration; the cloud link 3.17, Held for
+    its home)."""
 
     device_id: UUID
     key: DeviceKey
+    jti: bytes | None = None
 
 
 @dataclass(frozen=True)
