@@ -123,8 +123,9 @@ class Store:
     more, and ``reporting`` as a device's updates are kept, which ``reports`` has, and
     ``described`` those of its hellos; ``drop_ins`` has what each report or hello gives of the
     Drop In setting, ``allowed`` of the allowed classes and ``setups`` of whether set-up is
-    open. ``chosen`` has each device's owner's choices of its updates, as the reports give
-    them, and ``chosen_drop_in`` its owner's Drop In setting."""
+    open, with None for each time that it is forgotten. ``chosen`` has each device's owner's
+    choices of its updates, as the reports give them, and ``chosen_drop_in`` its owner's Drop
+    In setting."""
 
     def __init__(self) -> None:
         self.held: dict[UUID, datetime] = {}
@@ -183,6 +184,10 @@ class Store:
             self.setups.append(reported.setup)
         self._choose(device_id, reported)
         return self.held.get(device_id) == registered
+
+    async def forget_setup(self, device_id: UUID, registered: datetime) -> None:
+        if self.held.get(device_id) == registered:
+            self.setups.append(None)
 
     async def registrations(self, device_ids: Collection[UUID]) -> dict[UUID, datetime]:
         return {each: self.held[each] for each in device_ids if each in self.held}
@@ -4103,18 +4108,21 @@ async def test_a_device_changed_that_carries_setup_replaces_the_session_s() -> N
 
 
 @pytest.mark.parametrize(
-    ("minor", "setup"),
+    ("minor", "setup", "kept", "takes"),
     [
-        pytest.param(SETUP_MINOR - 1, True, id="a session of 3.15"),
-        pytest.param(MINOR, None, id="a hello without setup"),
+        pytest.param(SETUP_MINOR - 1, True, [True, None], False, id="a session of 3.15"),
+        pytest.param(SETUP_MINOR - 1, None, [None], False, id="3.15, a hello without setup"),
+        pytest.param(MINOR, None, [None], False, id="a hello without setup"),
+        pytest.param(MINOR, True, [True], True, id="a session of 3.16"),
     ],
 )
 async def test_a_resumed_session_takes_setup_open_by_its_minor_and_its_latest_hello(
-    minor: int, setup: bool | None
+    minor: int, setup: bool | None, kept: list[bool | None], takes: bool
 ) -> None:
     """A session keeps the minor that it began with (Resuming a session): one of 3.15 that a
     device of 3.16 resumes is sent no setup.open, which goes only in a session of 3.16 or
-    later, though the registry keeps the hello's setup, read by the hello's own minor. And a
+    later, and the registry forgets the setup that the hello gave, which no device.changed
+    of the session would change (docs/decisions/0026-setup-in-an-older-session.md). And a
     resuming hello's setup replaces the session's: one without it takes no setup.open."""
     store, bus, records = Store(), Bus(), Records()
     replica = links(store, hints=bus, records=records)
@@ -4130,8 +4138,9 @@ async def test_a_resumed_session_takes_setup_open_by_its_minor_and_its_latest_he
     async with running(replica, heard=bus):
         serving, said = await opened(replica, opening, channel, resuming(session, 0, **again))
         assert (said["resumed"], said["protocol"]) == (True, f"3.{minor}")
-        assert store.setups[-1] is setup
-        assert await asked(replica, channel, SETUP_OPEN) is Reply.UNSUPPORTED
+        assert store.setups == [False, *kept]
+        if not takes:
+            assert await asked(replica, channel, SETUP_OPEN) is Reply.UNSUPPORTED
         channel.gone()
         await serving
     assert channel.sent.empty()

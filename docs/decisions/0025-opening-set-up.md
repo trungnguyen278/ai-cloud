@@ -2,6 +2,7 @@
 
 - **Status:** Accepted, 2026-12-25: technical decisions delegated to the assistant by the coordinator's brief on the app API 1.19 and the cloud link 3.16, within ai-platform's [ADR-0029](https://github.com/trungnguyen278/ai-platform/blob/main/docs/decisions/0029-opening-set-up-again.md), which decides what each side does.
 - **Date:** 2026-12-25
+- **Amended by:** [ADR-0026](0026-setup-in-an-older-session.md): in decision 1, a `hello` that resumes a session of 3.15 leaves no `setup` in the registry, since nothing in that session can update it.
 
 ## Context
 

@@ -279,6 +279,16 @@ class Links:
             # A newer connection of the device claimed the session meanwhile: it goes on there.
             session.end(TAKEN_OVER)
             return None
+        if (
+            isinstance(resumed, Record)
+            and resumed.minor < link.SETUP_MINOR
+            and hello.setup is not None
+        ):
+            # The session keeps the minor that it began with: one before 3.16, which this
+            # hello resumes, reads no setup in a device.changed and takes no setup.open, so the
+            # registry shows none until a session of 3.16 (ADR-0026).
+            async with self._store.transaction() as store:
+                await store.forget_setup(session.device_id, session.registered)
         record = resumed or Record(
             uuid.uuid7(), session.device_id, session.registered, hello.terms, hello.session_minor
         )

@@ -198,6 +198,22 @@ class DropInsService:
                 raise NotFound("no such Drop In among the person's")
         log.info("a Drop In's record was deleted", extra={"drop_in": str(drop_in_id)})
 
+    async def delete_ended(self, principal: Principal, home_id: UUID) -> None:
+        """Delete the records of all the home's Drop Ins that have ended, for its owner alone,
+        also when there is none, and return once they are deleted (the app API 1.20, Dropping
+        in; ai-platform's ADR-0030). A Drop In under way goes on, and keeps its record; one
+        that waits for its device has none. A member is refused, with records of their own
+        too, whatever the service's switch."""
+        person = await self._person(principal, home_id)
+        if not person.owns:
+            raise RoleRequired("only the home's owner deletes a home's Drop In records")
+        async with self._store.transaction() as store:
+            deleted = await store.delete_ended(home_id)
+        log.info(
+            "a home's Drop In records were deleted",
+            extra={"home": str(home_id), "drop_ins": deleted},
+        )
+
     # Helpers.
 
     async def _person(self, principal: Principal, home_id: UUID) -> Person:

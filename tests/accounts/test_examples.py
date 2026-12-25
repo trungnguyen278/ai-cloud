@@ -44,12 +44,14 @@ REPLAYED = {
     ),
     "drop-in.json": "drop_ins/test_drop_ins.py::test_the_drop_in_examples_run_as_they_say",
     "setup-open.json": "devices/test_example.py::test_the_setup_open_example_runs_as_it_says",
+    "drop-in-records.json": (
+        "drop_ins/test_drop_ins.py::test_the_example_of_deleting_the_ended_records_runs_as_it_says"
+    ),
 }
 # The examples that no test replays, and why: those of minor versions above the one that the
 # cloud serves (README).
 LEFT_OUT = {
-    "drop-in-records.json": "The app API 1.20's deleteEnded, above the 1.19 that it serves.",
-    "held.json": "The app API 1.21's held devices, above the 1.19 that it serves.",
+    "held.json": "The app API 1.21's held devices, above the 1.20 that it serves.",
 }
 
 

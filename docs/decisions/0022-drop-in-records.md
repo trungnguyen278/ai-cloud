@@ -3,6 +3,7 @@
 - **Status:** Accepted, 2026-12-24: technical decisions delegated to the assistant by the coordinator's brief on Drop In, part B, within ai-platform's [ADR-0027](https://github.com/trungnguyen278/ai-platform/blob/main/docs/decisions/0027-drop-in.md) and the app API 1.17.
 - **Date:** 2026-12-24
 - **Amended by:** ai-platform's [ADR-0028](https://github.com/trungnguyen278/ai-platform/blob/main/docs/decisions/0028-a-home-without-admins.md), 2026-12-25: in decision 2, the owner alone reads all the records and ends anyone's Drop In; a member reads and ends their own, and another's answers `404`. `Person.manages` is gone: `owns` decides.
+- **Amended by:** ai-platform's [ADR-0030](https://github.com/trungnguyen278/ai-platform/blob/main/docs/decisions/0030-deleting-drop-in-records-at-once.md), 2026-12-25: with the app API 1.20, decision 2's records gain `POST …/drop-ins:deleteEnded`, the owner's alone, which deletes at once the records of the home's Drop Ins that have ended: one transaction holds them in the order of their ids, waiting for any that another request holds, and leaves each row no record, as `DELETE` leaves one. Nothing ends, so no event is written.
 - **Amends:**
   - [ADR-0021](0021-livekit-rooms.md): part B's last decisions, which its context and its consequences left to later pull requests: the Drop Ins that the accounts end, the records' API, `drop_in_retention`, and the announcement of the app API 1.17.
   - [ADR-0009](0009-domain-events.md), decision 8: the accounts tell one event more, `accounts.session.ended.v1`.

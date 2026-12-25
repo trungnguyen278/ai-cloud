@@ -12,7 +12,7 @@ import socket
 import time
 import uuid
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from random import Random
 from string import ascii_letters
 from typing import Any
@@ -55,7 +55,7 @@ from ai_cloud.devices.adapters.redis import (
     _relayed,
 )
 from ai_cloud.devices.api import CONNECTION_RATE_PREFIX, LINK_VERSION, MAX_MESSAGE, consumers
-from ai_cloud.devices.domain.link import DROP_IN_MINOR
+from ai_cloud.devices.domain.link import DROP_IN_MINOR, SETUP_MINOR
 from ai_cloud.devices.domain.requests import CONFIGURE, Answered, DeviceRequest, Relayed, Reply
 from ai_cloud.devices.service.links import Links
 from ai_cloud.drop_ins.api import DropIns
@@ -1561,9 +1561,10 @@ NOTES = "https://github.com/trungnguyen278/ai-robot/releases/tag/v0.8.0"
 
 
 def asked(
-    cloud: Cloud, tokens: dict[str, Any], path: str, action: str, body: dict[str, Any]
+    cloud: Cloud, tokens: dict[str, Any], path: str, action: str, body: dict[str, Any] | None
 ) -> asyncio.Task[httpx2.Response]:
-    """The app's request ``action``, of the device at ``path``, under way."""
+    """The app's request ``action``, of the device at ``path``, under way; with no body for
+    ``None``."""
     request = cloud.http.post(f"{path}:{action}", json=body, headers=bearer(tokens))
     return asyncio.create_task(request)
 
@@ -1698,31 +1699,67 @@ REPLIES = [
     (Reply.NOT_CONNECTED, 409, "device_not_connected"),
     (Reply.FAILED, 502, None),
 ]
+# Those that a request to open set-up can get (the app API 1.19, Opening set-up).
+SETUP_REPLIES = [
+    (Reply.UNSUPPORTED, 409, "device_unsupported"),
+    (Reply.NOT_CONNECTED, 409, "device_not_connected"),
+    (Reply.FAILED, 502, None),
+]
+# Each request that the cloud relays as an update request, its body, a hello whose device it
+# asks, and the replies that it can get: NOT_CONNECTED when the session that the presence
+# names stops sending before the request reaches it (the review of #81).
+RELAYED = [
+    pytest.param(
+        "installUpdate",
+        {"version": "0.8.0"},
+        {"protocol": "3.9", "update": FOLLOWS},
+        REPLIES,
+        id="installUpdate",
+    ),
+    pytest.param(
+        "openSetup",
+        None,
+        {"protocol": "3.16", "setup": {"open": False}},
+        SETUP_REPLIES,
+        id="openSetup",
+    ),
+]
 
 
+@pytest.mark.parametrize(("action", "body", "said", "replies"), RELAYED)
 async def test_each_reply_reaches_the_app_as_the_app_api_names_it(
-    cloud, monkeypatch: pytest.MonkeyPatch
+    cloud,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    body: dict[str, Any] | None,
+    said: dict[str, Any],
+    replies: list[tuple[Reply, int, str | None]],
 ) -> None:
     tokens, home, device = await registered(cloud)
     path = f"/app/v1/homes/{home['id']}/devices/{device.id}"
     async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
-        await link.open(protocol="3.9", device=ROBOT, update=FOLLOWS)
-        for reply, status, code in REPLIES:
+        await link.open(device=ROBOT, **said)
+        for reply, status, code in replies:
 
             async def replied(*_: Any, reply: Reply = reply) -> Reply:
                 return reply
 
             monkeypatch.setattr(Links, "ask", replied)
-            response = await asked(cloud, tokens, path, "installUpdate", {"version": "0.8.0"})
-            problem(response, status, code)
+            problem(await asked(cloud, tokens, path, action, body), status, code)
 
 
+@pytest.mark.parametrize(("action", "body", "said", "replies"), RELAYED)
 async def test_a_device_that_leaves_its_home_before_it_is_read_back_is_not_found(
-    cloud, monkeypatch: pytest.MonkeyPatch
+    cloud,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    body: dict[str, Any] | None,
+    said: dict[str, Any],
+    replies: list[tuple[Reply, int, str | None]],
 ) -> None:
     """Once the cloud has sent a request, it answers with the device's answer or a 5xx, but
     for 404 when the device left the home before the cloud read it back, never
-    device_not_connected (the app API 1.13, Updating a device)."""
+    device_not_connected (the app API 1.13, Updating a device; 1.19, Opening set-up)."""
     tokens, home, device = await registered(cloud)
     path = f"/app/v1/homes/{home['id']}/devices/{device.id}"
 
@@ -1731,10 +1768,9 @@ async def test_a_device_that_leaves_its_home_before_it_is_read_back_is_not_found
         return Reply.CHANGED
 
     async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
-        await link.open(protocol="3.9", device=ROBOT, update=FOLLOWS)
+        await link.open(device=ROBOT, **said)
         monkeypatch.setattr(Links, "ask", answered_then_removed)
-        response = await asked(cloud, tokens, path, "installUpdate", {"version": "0.8.0"})
-        problem(response, 404)
+        problem(await asked(cloud, tokens, path, action, body), 404)
 
 
 async def test_update_requests_and_their_answers_cross_redis(cloud) -> None:
@@ -2194,3 +2230,52 @@ async def test_a_device_opens_set_up_as_the_app_api_allows(make_cloud) -> None:
             await link.open(protocol="3.16", device=ROBOT)
         await until(disconnected)
         problem(await open_setup(family.owner), 409, "device_unsupported")
+
+
+async def test_a_session_of_3_15_resumed_at_3_16_shows_no_setup(cloud) -> None:
+    """A device of 3.16 whose session a cloud of 3.15 began resumes it with the same hello,
+    which says that set-up is closed: the session keeps its minor (Resuming a session), so it
+    reports no setup and takes no setup.open, and the app sees none until a session of 3.16
+    (ADR-0026)."""
+    tokens, home, device = await registered(cloud)
+    path = f"/app/v1/homes/{home['id']}/devices/{device.id}"
+    record = f"{SESSION_PREFIX}{device.id}"
+    said = {"protocol": "3.16", "device": ROBOT, "setup": {"open": False}}
+
+    async def parked() -> bool:
+        return await cloud.redis("HGET", record, "owner") == b""
+
+    async with served(cloud) as url:
+        async with linked(url, await token(cloud, device)) as link:
+            answer = await link.open(**said)
+            assert (await shown(cloud, tokens, home, device))["setup"] == {"open": False}
+        await until(parked)
+        # As a cloud of 3.15 kept it.
+        await cloud.redis("HSET", record, "minor", str(SETUP_MINOR - 1))
+        async with linked(url, await token(cloud, device)) as link:
+            await link.say(resuming(answer, 0, **said))
+            resumed = await link.hear()
+            assert (resumed["resumed"], resumed["protocol"]) == (True, f"3.{SETUP_MINOR - 1}")
+            assert "setup" not in await shown(cloud, tokens, home, device)
+            problem(await asked(cloud, tokens, path, "openSetup", None), 409, "device_unsupported")
+            # A change that would say set-up is open is not read at 3.15.
+            await link.say({"type": "device.changed", "seq": 1, "setup": {"open": True}})
+            await handled(link, 1)
+            assert "setup" not in await shown(cloud, tokens, home, device)
+
+
+async def test_setup_is_forgotten_under_the_registration_that_the_session_holds(cloud) -> None:
+    """Never under another of the same device, which a session of its own describes, as each
+    write of a session is (ADR-0026)."""
+    _, _, device = await registered(cloud)
+    reads = "SELECT create_time, setup_open FROM devices.devices WHERE id = :id"
+    await cloud.sql("UPDATE devices.devices SET setup_open = true WHERE id = :id", id=device.id)
+    [[made, _]] = await cloud.sql(reads, id=device.id)
+    engine = create_engine(cloud.database, cloud.settings.database, "ai-cloud tests")
+    try:
+        for registration, kept in ((made - timedelta(seconds=1), True), (made, None)):
+            async with PostgresStore(engine).transaction() as store:
+                await store.forget_setup(device.id, registration)
+            assert (await cloud.sql(reads, id=device.id))[0].setup_open is kept
+    finally:
+        await engine.dispose()

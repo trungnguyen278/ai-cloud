@@ -104,6 +104,12 @@ class Transaction(Protocol):
         session to read why it ended, until ``unstarted_retention``."""
         ...
 
+    async def delete_ended(self, home_id: UUID) -> int:
+        """Delete the records of the home's Drop Ins that have ended, as ``delete_record``
+        deletes one: how many. Those under way keep theirs, and those that wait for their
+        device stay as they are."""
+        ...
+
     async def hold_unended(self, drop_in_ids: Collection[UUID]) -> set[UUID]:
         """Hold those of ``drop_in_ids`` that have not ended, and that no other transaction
         holds, until this one ends: those held."""

@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
-"""Drop In's endpoints in the app API 1.17 (platform/protocols/app/README.md, Dropping in). Each
-body is read and checked here (SEC-14); the service does the rest. An answer that carries a
-token is never stored by a cache (RFC 9111, 5.2.2.5), and no side logs it."""
+"""Drop In's endpoints in the app API 1.17, and 1.20's deletion of the records at once
+(platform/protocols/app/README.md, Dropping in). Each body is read and checked here (SEC-14);
+the service does the rest. An answer that carries a token is never stored by a cache (RFC
+9111, 5.2.2.5), and no side logs it."""
 
 from collections.abc import Awaitable
 from typing import Any
@@ -98,6 +99,13 @@ def router(service: DropInsService) -> APIRouter:
     async def delete_record(home_id: str, drop_in_id: str, request: Request) -> Response:
         principal = await call(service.authenticate(bearer_token(request)))
         await call(service.delete(principal, item_id(home_id), item_id(drop_in_id)))
+        return Response(status_code=204)
+
+    # It has no body, as sessions:deleteOthers has none: one sent is not read.
+    @routes.post(API + "/homes/{home_id}/drop-ins:deleteEnded")
+    async def delete_ended_records(home_id: str, request: Request) -> Response:
+        principal = await call(service.authenticate(bearer_token(request)))
+        await call(service.delete_ended(principal, item_id(home_id)))
         return Response(status_code=204)
 
     return routes

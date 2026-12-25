@@ -188,6 +188,13 @@ class PostgresTransaction:
         )
         return done.rowcount == 1
 
+    async def forget_setup(self, device_id: UUID, registered: datetime) -> None:
+        await self._db.execute(
+            _update(devices)
+            .where(devices.c.id == device_id, devices.c.create_time == registered)
+            .values(setup_open=None)
+        )
+
     async def registrations(self, device_ids: Collection[UUID]) -> dict[UUID, datetime]:
         # One array, however many devices a replica holds: IN would take a parameter for each,
         # and asyncpg takes 32,767 at most.

@@ -15,9 +15,9 @@ import pytest
 from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
-from sqlalchemy import Column, Connection, Text, inspect, text
+from sqlalchemy import CheckConstraint, Column, Connection, Text, inspect, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.schema import CreateIndex
+from sqlalchemy.schema import AddConstraint, CreateIndex
 
 from ai_cloud.accounts.db.tables import MIGRATIONS as ACCOUNTS
 from ai_cloud.devices.db.tables import MIGRATIONS as DEVICES
@@ -113,14 +113,14 @@ NEWEST = {
             "refresh_tokens",
             "sessions",
         ],
-        "accounts_0008",
+        "accounts_0009",
     ),
     DEVICES.schema: (
         ["alembic_version", "challenges", "devices", "idempotency_keys", "keys"],
         "devices_0010",
     ),
     UPDATES.schema: (["alembic_version", "link_lowests", "software_lowests"], "updates_0001"),
-    DROP_INS.schema: (["alembic_version", "drop_ins", "outbox", "switch"], "drop_ins_0003"),
+    DROP_INS.schema: (["alembic_version", "drop_ins", "outbox", "switch"], "drop_ins_0004"),
 }
 
 
@@ -193,6 +193,75 @@ def test_each_partial_index_keeps_the_predicate_that_its_tables_declare(
     for module in MODULES:
         migrated, declared = _on(fresh, settings, _predicates(module))
         assert migrated == declared, module.schema
+
+
+Checks = dict[tuple[str, str], str]
+
+
+def _checks(module: Migrations) -> Callable[[Connection], tuple[Checks, Checks]]:
+    """What reads the CHECKs of a module's tables, by table and name, as PostgreSQL writes
+    them: as migrated, and as its tables declare them, each added anew as a twin to be read."""
+
+    def checks(connection: Connection) -> Checks:
+        rows = connection.execute(
+            text(
+                "SELECT t.relname, c.conname, pg_get_constraintdef(c.oid) FROM pg_constraint c"
+                " JOIN pg_class t ON t.oid = c.conrelid"
+                " JOIN pg_namespace n ON n.oid = t.relnamespace"
+                " WHERE n.nspname = :schema AND c.contype = 'c'"
+            ),
+            {"schema": module.schema},
+        )
+        return {(table, name): definition for table, name, definition in rows}
+
+    def read(connection: Connection) -> tuple[Checks, Checks]:
+        migrated, declared = checks(connection), {}
+        for table in module.metadata.tables.values():
+            for check in table.constraints:
+                if not isinstance(check, CheckConstraint):
+                    continue
+                statement = str(AddConstraint(check).compile(dialect=connection.dialect))
+                twin = statement.replace(f" CONSTRAINT {check.name} ", " CONSTRAINT twin ", 1)
+                connection.execute(text(twin))
+                declared[(table.name, str(check.name))] = checks(connection)[(table.name, "twin")]
+                connection.execute(text(f"ALTER TABLE {table.fullname} DROP CONSTRAINT twin"))
+        return migrated, declared
+
+    return read
+
+
+# The revision before the renames of each module's CHECKs that the naming convention named
+# twice, and the names that they had there, by the names that their tables declare.
+DOUBLED = {
+    ACCOUNTS: (
+        "accounts_0008",
+        {"ck_members_role_with_account": "ck_members_ck_members_role_with_account"},
+    ),
+    DROP_INS: (
+        "drop_ins_0003",
+        {
+            "ck_switch_one_row": "ck_switch_ck_switch_one_row",
+            "ck_drop_ins_ended_with_reason": "ck_drop_ins_ck_drop_ins_ended_with_reason",
+        },
+    ),
+}
+
+
+def test_each_check_keeps_the_name_and_the_condition_that_its_tables_declare(
+    fresh: str, settings: DatabaseSettings
+) -> None:
+    """Alembic's comparison leaves CHECKs out: a migration whose CHECK the naming convention
+    named twice passed the test above (the review of #80). accounts_0009 and drop_ins_0004
+    rename those, and their downgrades give the names back."""
+    asyncio.run(migrate(fresh, settings))
+    for module in MODULES:
+        migrated, declared = _on(fresh, settings, _checks(module))
+        assert migrated == declared, module.schema
+    for module, (before, doubled) in DOUBLED.items():
+        _downgraded(fresh, settings, module, before)
+        migrated, declared = _on(fresh, settings, _checks(module))
+        then = {(table, doubled.get(name, name)): kept for (table, name), kept in declared.items()}
+        assert migrated == then, module.schema
 
 
 def test_a_device_registered_before_names_has_no_name(
@@ -835,9 +904,9 @@ def test_a_revision_is_written_from_what_the_tables_lack(
     module = replace(ACCOUNTS, metadata=tables, directory=directory)
     written = asyncio.run(revise(fresh, settings, module, "Add pronouns", modules=[module]))
     assert written.parent == directory
-    assert written.name.startswith("accounts_0009_")
+    assert written.name.startswith("accounts_0010_")
     source = written.read_text(encoding="utf-8")
     assert source.startswith("# SPDX-License-Identifier: MIT\n")
-    assert "revision = 'accounts_0009'" in source
-    assert "down_revision = 'accounts_0008'" in source
+    assert "revision = 'accounts_0010'" in source
+    assert "down_revision = 'accounts_0009'" in source
     assert "op.add_column('accounts', sa.Column('pronouns'" in source
