@@ -28,7 +28,29 @@ async def added(
     """A Drop In on ``device_id``, a new device if none, in ``home_id``, a new home if none,
     by ``member_id`` from ``session_id``, new ones if none, under way if ``started``, pending
     otherwise."""
-    moment = datetime.now(UTC)
+    drop_in, asked = asking(
+        device_id,
+        home_id=home_id,
+        drop_in_id=drop_in_id,
+        member_id=member_id,
+        session_id=session_id,
+    )
+    async with store.transaction() as transaction:
+        assert await transaction.add(drop_in, asked)
+        if started:
+            assert await transaction.start(drop_in.id, drop_in.create_time)
+    return drop_in
+
+
+def asking(
+    device_id: UUID | None = None,
+    *,
+    home_id: UUID | None = None,
+    drop_in_id: UUID | None = None,
+    member_id: UUID | None = None,
+    session_id: UUID | None = None,
+) -> tuple[DropIn, Asked]:
+    """A Drop In that has yet to be added, as ``added`` names it, and the request for it."""
     drop_in = DropIn(
         id=drop_in_id or uuid.uuid7(),
         home_id=home_id or uuid.uuid7(),
@@ -36,17 +58,12 @@ async def added(
         device_name="Bi",
         member_id=member_id or uuid.uuid7(),
         display_name="Linh",
-        create_time=moment,
+        create_time=datetime.now(UTC),
         start_time=None,
         end_time=None,
         end_reason=None,
     )
-    asked = Asked(uuid.uuid7(), session_id or uuid.uuid7(), uuid.uuid7(), b"a request")
-    async with store.transaction() as transaction:
-        assert await transaction.add(drop_in, asked)
-        if started:
-            assert await transaction.start(drop_in.id, moment)
-    return drop_in
+    return drop_in, Asked(uuid.uuid7(), session_id or uuid.uuid7(), uuid.uuid7(), b"a request")
 
 
 async def why(cloud: Cloud, drop_in: DropIn) -> Any:

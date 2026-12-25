@@ -26,12 +26,12 @@ class SwitchService:
     async def allowed(self) -> bool:
         """Whether the service allows Drop In now."""
         async with self._store.transaction() as store:
-            return allowed(await store.switch(), served=self._served)
+            return allowed(await store.switch(lock=False), served=self._served)
 
     async def on(self) -> bool:
         """Whether the switch is on, whatever the server."""
         async with self._store.transaction() as store:
-            return turned_on(await store.switch())
+            return turned_on(await store.switch(lock=False))
 
     async def turn(self, on: bool) -> None:
         """Allow Drop In, or stop allowing it, which ends every Drop In."""

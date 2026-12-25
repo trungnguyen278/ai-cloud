@@ -70,8 +70,15 @@ class PostgresTransaction:
 
     # The switch.
 
-    async def switch(self) -> bool | None:
-        found = await self._db.execute(select(switch.c.allowed).where(switch.c.id == SWITCH))
+    async def switch(self, *, lock: bool) -> bool | None:
+        read = select(switch.c.allowed).where(switch.c.id == SWITCH)
+        if lock:
+            # FOR SHARE, which a turn's upsert waits for, since it locks the row to update it,
+            # and which waits for that upsert, then reads the row that it wrote (PostgreSQL
+            # 18, 13.2.1 and 13.3.2, read 2026-12-26). FOR KEY SHARE would let the upsert
+            # through, and FOR UPDATE would have every start wait for every other.
+            read = read.with_for_update(read=True)
+        found = await self._db.execute(read)
         return found.scalar_one_or_none()
 
     async def turn(self, on: bool, now: datetime) -> None:
