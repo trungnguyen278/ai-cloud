@@ -17,7 +17,14 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from ai_cloud.devices.api import ConversationStart, DeviceTimedOut, EndReason, Reply, Target
+from ai_cloud.devices.api import (
+    ConversationStart,
+    DeviceTimedOut,
+    EndReason,
+    Replied,
+    Reply,
+    Target,
+)
 from ai_cloud.drop_ins.domain.errors import (
     DeviceBusy,
     DeviceFailed,
@@ -27,6 +34,7 @@ from ai_cloud.drop_ins.domain.errors import (
     IdempotencyKeyBusy,
     IdempotencyKeyReused,
     NotFound,
+    RateLimited,
     RoleRequired,
     Unauthenticated,
 )
@@ -46,6 +54,8 @@ from ai_cloud.drop_ins.domain.switch import allowed
 from ai_cloud.drop_ins.ports import Devices, People, Rooms, Store, Transaction
 from ai_cloud.drop_ins.settings import DropInsSettings
 from ai_cloud.shared.app_api import AppApiSettings, IdempotencyKey, Page, page_of
+from ai_cloud.shared.rates import RatesUnavailable
+from ai_cloud.shared.redis import UNREACHABLE
 
 log = logging.getLogger(__name__)
 
@@ -63,6 +73,8 @@ class _Joined(enum.Enum):
 # not take the request; the Drop In ended, or went, before the cloud saw it join; or nothing
 # came in time, None.
 type _Waited = _Joined | Reply | DropIn | None
+# The same, with whether the device was asked, as the request's answer says.
+type _Heard = _Joined | Replied | DropIn | None
 
 
 class DropInsService:
@@ -140,7 +152,8 @@ class DropInsService:
                 raise DeviceNotConnected("the device's control channel is not open")
         try:
             await self._still_theirs(access_token, drop_in)
-            return await self._open(drop_in, target.connection, access_token)
+            await self._counted(principal.account_id, drop_in)
+            return await self._open(drop_in, principal.account_id, target.connection, access_token)
         except BaseException:
             # A request that fails, or is cancelled, leaves no Drop In waiting for it.
             await asyncio.shield(self._end_pending(drop_in.id))
@@ -250,13 +263,40 @@ class DropInsService:
                 await store.forget_unstarted(drop_in.id)
             raise
 
-    async def _open(self, drop_in: DropIn, connection: UUID, access_token: str) -> Started:
+    async def _counted(self, account_id: UUID, drop_in: DropIn) -> None:
+        """Count the request against the rates of the requests relayed to the devices, once
+        nothing else refuses it and before the device is asked. Past either, or while they
+        cannot count, the cloud forgets ``drop_in``: the request leaves no Drop In, and its
+        Idempotency-Key keeps no answer, so that the same request after Retry-After is a new
+        one (the app API 1.22, How often a device is asked; ADR-0027)."""
+        try:
+            wait = await self._devices.count_relay(account_id, drop_in.device_id)
+            if wait > 0:
+                raise RateLimited(wait)
+        except RateLimited, RatesUnavailable:
+            async with self._store.transaction() as store:
+                await store.forget_unstarted(drop_in.id)
+            raise
+
+    async def _open(
+        self, drop_in: DropIn, account_id: UUID, connection: UUID, access_token: str
+    ) -> Started:
         """Open ``drop_in``'s room, ask its device to join it, and answer as the wait ends,
         within ``device_answer_timeout`` from now: every call of LiveKit's counts, the room's
-        opening too, which LiveKit's client tries again in other regions of LiveKit Cloud."""
+        opening too, which LiveKit's client tries again in other regions of LiveKit Cloud.
+        While Redis cannot carry the request to the device, the cloud answers as while the
+        rates cannot count: the request counts nothing and leaves no Drop In, and its
+        Idempotency-Key keeps no answer (docs/decisions/0027-rates-without-redis.md)."""
         rooms = self._served()
         deadline = asyncio.get_running_loop().time() + self._answer_timeout
-        match await self._ask(rooms, drop_in, connection, deadline):
+        try:
+            waited = await self._ask(rooms, drop_in, account_id, connection, deadline)
+        except UNREACHABLE:
+            await self._devices.give_back_relay(account_id, drop_in.device_id)
+            async with self._store.transaction() as store:
+                await store.forget_unstarted(drop_in.id)
+            raise
+        match waited:
             case _Joined.JOINED:
                 async with self._store.transaction() as store:
                     started = await store.start(drop_in.id, now())
@@ -288,18 +328,25 @@ class DropInsService:
                 return await self._gone(drop_in, ended, access_token)
 
     async def _ask(
-        self, rooms: Rooms, drop_in: DropIn, connection: UUID, deadline: float
+        self, rooms: Rooms, drop_in: DropIn, account_id: UUID, connection: UUID, deadline: float
     ) -> _Waited:
         """Open the room, ask the device to join it, and wait, until ``deadline``: what the
         cloud saw first, or None when neither LiveKit nor the device answered in time, which
-        the cloud answers as a gateway that timed out (RFC 9110, 15.6.5)."""
+        the cloud answers as a gateway that timed out (RFC 9110, 15.6.5). What the device was
+        not asked, since the room did not open or its session could not take the request,
+        does not count for ``account_id`` (the app API 1.22, How often a device is asked)."""
         room = str(drop_in.id)
+        opened = False
         try:
             async with asyncio.timeout_at(deadline):
                 await rooms.open_room(room)
+            opened = True
         except TimeoutError:
             log.warning("LiveKit did not open a Drop In's room in time", extra={"drop_in": room})
             return None
+        finally:
+            if not opened:
+                await asyncio.shield(self._devices.give_back_relay(account_id, drop_in.device_id))
         start = ConversationStart(
             conversation=drop_in.id,
             url=rooms.url,
@@ -311,11 +358,18 @@ class DropInsService:
             self._devices.start(drop_in.device_id, connection, start, by=deadline)
         )
         try:
-            return await self._wait(drop_in, asking, deadline)
+            heard = await self._wait(drop_in, asking, deadline)
         finally:
             asking.cancel()
+        if not isinstance(heard, Replied):
+            return heard
+        if not heard.sent:
+            await self._devices.give_back_relay(account_id, drop_in.device_id)
+        return heard.reply
 
-    async def _wait(self, drop_in: DropIn, asking: asyncio.Task[Reply], deadline: float) -> _Waited:
+    async def _wait(
+        self, drop_in: DropIn, asking: asyncio.Task[Replied], deadline: float
+    ) -> _Heard:
         """Wait for the device to join the room, until ``deadline``: what the cloud saw
         first."""
         rooms = self._served()

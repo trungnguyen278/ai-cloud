@@ -5,6 +5,7 @@ RFC 7523)."""
 
 import asyncio
 import hashlib
+import logging
 import time
 import uuid
 from collections.abc import Callable
@@ -17,6 +18,7 @@ import redis.asyncio
 from app_api import Cloud, bearer
 from device import Device
 from forge import hs256, public_pem
+from outage import Outage
 from records import Records
 
 from ai_cloud.accounts.api import HomeDeleted
@@ -27,6 +29,7 @@ from ai_cloud.shared.database import create_engine
 from ai_cloud.shared.events import Event
 from ai_cloud.shared.jose import TokenError
 from ai_cloud.shared.protocols import protocol_schema
+from ai_cloud.shared.rates import RatesUnavailable, RedisRateLimiter
 
 pytestmark = pytest.mark.anyio
 
@@ -392,6 +395,60 @@ async def test_tokens_are_limited_for_each_address(make_cloud, caplog) -> None:
     # A flood would fill the logs: what goes over the rate is not logged.
     refused = "a device's token request was refused"
     assert not [record for record in caplog.records if record.getMessage() == refused]
+
+
+async def test_while_its_rate_cannot_count_a_device_waits_for_its_backoff(
+    cloud, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """503 temporarily_unavailable with no Retry-After, after which the device tries again
+    after its backoff (the cloud link, Tokens from the server); not logged, and before the
+    assertion is used (docs/decisions/0027-rates-without-redis.md)."""
+    _, _, device = await registered(cloud)
+    assertion = device.assertion(cloud.token_endpoint)
+
+    async def uncounted(*_: Any) -> float:
+        raise RatesUnavailable("the rates cannot be counted now")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(RedisRateLimiter, "wait", uncounted)
+        refused = await cloud.device_token(assertion)
+    oauth_error(refused, "temporarily_unavailable", 503)
+    assert "retry-after" not in refused.headers
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+    issued(await cloud.device_token(assertion))
+
+
+async def test_while_redis_cannot_be_reached_a_device_waits_for_its_backoff(
+    make_cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Redis really gone, before the rate counts, or after it, at the assertions' store: 503
+    temporarily_unavailable with no Retry-After, as while the rate cannot count, and the
+    assertion is not used up (docs/decisions/0027-rates-without-redis.md)."""
+    outage = Outage(monkeypatch)
+    cloud = await make_cloud()
+    _, _, device = await registered(cloud)
+    assertion = device.assertion(cloud.token_endpoint)
+    counting = RedisRateLimiter.wait
+
+    async def counted_then_cut(limiter: RedisRateLimiter, *subjects: str) -> float:
+        waited = await counting(limiter, *subjects)
+        await outage.cut()
+        return waited
+
+    async def refused() -> None:
+        try:
+            answer = await cloud.device_token(assertion)
+        finally:
+            await outage.mend()
+        oauth_error(answer, "temporarily_unavailable", 503)
+        assert "retry-after" not in answer.headers
+
+    await outage.cut()
+    await refused()
+    with monkeypatch.context() as patched:
+        patched.setattr(RedisRateLimiter, "wait", counted_then_cut)
+        await refused()
+    issued(await cloud.device_token(assertion))
 
 
 async def test_no_assertion_or_token_reaches_the_logs(cloud, caplog) -> None:

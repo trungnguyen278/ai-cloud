@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from ai_cloud.devices.adapters.postgres import home_lock, idempotency_lock
 from ai_cloud.shared.database import create_engine
+from ai_cloud.shared.rates import RatesUnavailable, RedisRateLimiter
 
 pytestmark = pytest.mark.anyio
 
@@ -108,6 +109,25 @@ async def test_challenges_are_limited_for_each_account(make_cloud) -> None:
     assert 0 < int(over.headers["retry-after"]) <= 60
     # Each account counts on its own.
     await cloud.challenge(family.second, family.home)
+
+
+async def test_while_its_rate_cannot_count_no_challenge_is_issued(
+    cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """503 with no Retry-After, as the app API answers a request that the cloud cannot serve
+    now (docs/decisions/0027-rates-without-redis.md)."""
+    family = await cloud.family()
+
+    async def uncounted(*_: Any) -> float:
+        raise RatesUnavailable("the rates cannot be counted now")
+
+    monkeypatch.setattr(RedisRateLimiter, "wait", uncounted)
+    refused = await cloud.http.post(
+        f"{family.path}/device-challenges", headers=bearer(family.owner)
+    )
+    problem(refused, 503)
+    assert "retry-after" not in refused.headers
+    assert await cloud.sql("SELECT hash FROM devices.challenges") == []
 
 
 # The registration.

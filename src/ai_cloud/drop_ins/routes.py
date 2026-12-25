@@ -24,6 +24,7 @@ from ai_cloud.shared.app_api import (
     instant,
     item_id,
     json_body,
+    over_the_rate,
     page_request,
     problem_of,
 )
@@ -120,6 +121,8 @@ async def call[T](work: Awaitable[T]) -> T:
 
 
 def _problem(error: errors.DropInsError) -> Problem:
+    if isinstance(error, errors.RateLimited):
+        return over_the_rate(error.retry_after, str(error))
     return problem_of(error, _TYPED, _STATUSES)
 
 

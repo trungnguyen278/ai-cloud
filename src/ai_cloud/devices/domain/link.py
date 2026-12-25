@@ -536,7 +536,9 @@ def takes_drop_ins(device: Device) -> bool:
 def opens_setup(device: Device) -> bool:
     """Whether ``device`` opens set-up on request: its latest hello is of the cloud link 3.16
     or later, and carries ``setup`` (Opening set-up; the app API 1.19, Reading a home's
-    devices: setup)."""
+    devices: setup), but in a session of 3.15 that such a hello resumes, where the registry
+    forgets the hello's ``setup``, since nothing in that session can update it, and the
+    session refuses setup.open (docs/decisions/0026-setup-in-an-older-session.md)."""
     return (
         device.link is not None and device.link >= (MAJOR, SETUP_MINOR) and device.setup is not None
     )

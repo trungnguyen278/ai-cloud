@@ -19,12 +19,12 @@ from drop_in_rows import added, ends_written, why
 from events_module import EVENTS, until
 from rooms import KEYS as LIVEKIT_KEYS
 from rooms import Rooms
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from ai_cloud.accounts.api import HomeDeleted
-from ai_cloud.devices.api import ConversationStart, EndReason, Reply, Target
+from ai_cloud.devices.api import ConversationStart, EndReason, Replied, Target
 from ai_cloud.drop_ins.adapters.postgres import PostgresStore
 from ai_cloud.drop_ins.api import DropIns
 from ai_cloud.drop_ins.domain.errors import NotFound, Unauthenticated
@@ -166,25 +166,49 @@ async def end_session(store: PostgresStore, _home_id: UUID) -> None:
         await transaction.end_session(SESSION, EndReason.NOT_ALLOWED, datetime.now(UTC))
 
 
+async def delete_ended(store: PostgresStore, home_id: UUID) -> None:
+    async with store.transaction() as transaction:
+        await transaction.delete_ended(home_id)
+
+
+def reading_rows_as_stored(engine: AsyncEngine) -> None:
+    """Have each connection of ``engine`` read a table's rows in the order that they are
+    stored, as PostgreSQL may for a large table, and through no index, whose order may be
+    the ids' own: a statement that does not hold its Drop Ins by id first then meets the
+    largest first (PostgreSQL 18, Planner Method Configuration, read 2026-12-25)."""
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def stored_order(connection: Any, _record: Any) -> None:
+        connection.run_async(lambda driver: driver.execute("SET enable_indexscan = off"))
+        connection.run_async(lambda driver: driver.execute("SET enable_bitmapscan = off"))
+
+
 @pytest.mark.parametrize(
     "holding",
-    [forget_home, end_all, end_member, end_session],
-    ids=["home", "switch", "person", "session"],
+    [forget_home, end_all, end_member, end_session, delete_ended],
+    ids=["home", "switch", "person", "session", "records"],
 )
 async def test_a_statement_holds_its_drop_ins_in_the_order_of_their_ids(
     cloud, engine, holding
 ) -> None:
-    """A home's deletion, the switch's turn off, a person's leaving and a session's end;
-    written in the reverse order, so that a scan finds the largest first."""
+    """A home's deletion, the switch's turn off, a person's leaving, a session's end and the
+    deletion of a home's records; written in the reverse order, so that a scan finds the
+    largest first. Its connection reads through no index, which may give the ids' order by
+    chance of the plan: through one, a plain UPDATE of the records went unseen."""
     store = PostgresStore(engine)
     home_id = uuid.uuid7()
     ids = sorted(uuid.uuid7() for _ in range(3))
     for drop_in_id in reversed(ids):
-        await added(
+        drop_in = await added(
             store, home_id=home_id, drop_in_id=drop_in_id, member_id=MEMBER, session_id=SESSION
         )
+        if holding is delete_ended:
+            # Records, which alone it deletes.
+            async with store.transaction() as transaction:
+                assert await transaction.end(drop_in.id, EndReason.USER, datetime.now(UTC))
     smallest, largest = ids[0], ids[-1]
     elsewhere = create_engine(cloud.database, cloud.settings.database, FORGETTING)
+    reading_rows_as_stored(elsewhere)
     try:
         async with engine.connect() as holder:
             await holder.begin()
@@ -202,10 +226,11 @@ async def test_a_statement_holds_its_drop_ins_in_the_order_of_their_ids(
         await asyncio.wait_for(forgetting, 5)
     finally:
         await elsewhere.dispose()
-    reasons = await cloud.sql("SELECT end_reason FROM drop_ins.drop_ins")
-    assert [row.end_reason for row in reasons] == (
-        [] if holding is forget_home else ["not_allowed"] * 3
-    )
+    rows = await cloud.sql("SELECT start_time, end_reason FROM drop_ins.drop_ins")
+    reasons = {forget_home: [], delete_ended: ["user"] * 3}.get(holding, ["not_allowed"] * 3)
+    assert [row.end_reason for row in rows] == reasons
+    # Deleted records stay as no record, which the sweep removes (ADR-0022).
+    assert all((row.start_time is None) == (holding is delete_ended) for row in rows)
 
 
 # A request in flight as its home, or the session of the person's app, goes.
@@ -243,9 +268,15 @@ class Devices:
     async def target(self, home_id: UUID, device_id: UUID) -> Target | None:
         return self.target_of
 
+    async def count_relay(self, account_id: UUID, device_id: UUID) -> float:
+        raise AssertionError("a request that its home's going refuses counts for no rate")
+
+    async def give_back_relay(self, account_id: UUID, device_id: UUID) -> None:
+        raise AssertionError("what counted nothing gives nothing back")
+
     async def start(
         self, device_id: UUID, connection: UUID, start: ConversationStart, *, by: float
-    ) -> Reply:
+    ) -> Replied:
         self.sent.append(start)
         raise AssertionError("the device is asked nothing")
 

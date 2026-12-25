@@ -44,6 +44,7 @@ REPLAYED = {
     ),
     "drop-in.json": "drop_ins/test_drop_ins.py::test_the_drop_in_examples_run_as_they_say",
     "setup-open.json": "devices/test_example.py::test_the_setup_open_example_runs_as_it_says",
+    "relay-rates.json": "devices/test_example.py::test_the_relay_rates_example_runs_as_it_says",
     "drop-in-records.json": (
         "drop_ins/test_drop_ins.py::test_the_example_of_deleting_the_ended_records_runs_as_it_says"
     ),

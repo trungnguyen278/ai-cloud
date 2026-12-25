@@ -3,6 +3,7 @@
 - **Status:** Accepted, 2026-12-25: technical decisions delegated to the assistant by the coordinator's brief on the app API 1.19 and the cloud link 3.16, within ai-platform's [ADR-0029](https://github.com/trungnguyen278/ai-platform/blob/main/docs/decisions/0029-opening-set-up-again.md), which decides what each side does.
 - **Date:** 2026-12-25
 - **Amended by:** [ADR-0026](0026-setup-in-an-older-session.md): in decision 1, a `hello` that resumes a session of 3.15 leaves no `setup` in the registry, since nothing in that session can update it.
+- **Amended by:** ai-platform's [ADR-0034](https://github.com/trungnguyen278/ai-platform/blob/main/docs/decisions/0034-limits-on-relayed-requests.md), decision 3, 2026-12-25: with the app API 1.22, decision 3's request has a limit, the requests relayed to a device: it counts against `relay_rate`, for the account, and `device_relay_rate`, for the device, whose most bounds the set-up codes that someone in its radio range can try (SEC-16); past either it gets `429` with `Retry-After`, before the device is asked. It still has no `Idempotency-Key`.
 
 ## Context
 

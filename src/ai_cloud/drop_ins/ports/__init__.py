@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import Protocol
 from uuid import UUID
 
-from ai_cloud.devices.api import ConversationStart, Reply, Target
+from ai_cloud.devices.api import ConversationStart, Replied, Target
 from ai_cloud.drop_ins.domain.model import Asked, DropIn, Person, Principal, Retried
 
 
@@ -176,12 +176,23 @@ class Devices(Protocol):
         the home holds no such device."""
         ...
 
+    async def count_relay(self, account_id: UUID, device_id: UUID) -> float:
+        """0 if the rates of the requests relayed to the devices take one more from the account
+        to the device, which counts against both; otherwise the seconds until both would, and
+        nothing counts. ``RatesUnavailable``, shared's, if they cannot be counted now."""
+        ...
+
+    async def give_back_relay(self, account_id: UUID, device_id: UUID) -> None:
+        """Give back what ``count_relay`` counted, for a request that the device was not asked
+        after all; while the rates cannot count, it stays counted."""
+        ...
+
     async def start(
         self, device_id: UUID, connection: UUID, start: ConversationStart, *, by: float
-    ) -> Reply:
-        """Send ``start`` in the session that ``connection`` holds; why it could not, or the
-        device's refusal. ``DeviceTimedOut``, the devices', if none came by the loop's time
-        ``by``: a device that joins the room answers nothing."""
+    ) -> Replied:
+        """Send ``start`` in the session that ``connection`` holds; why it could not, unsent,
+        or the device's refusal. ``DeviceTimedOut``, the devices', if none came by the loop's
+        time ``by``: a device that joins the room answers nothing."""
         ...
 
 

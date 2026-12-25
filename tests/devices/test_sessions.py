@@ -51,7 +51,14 @@ from ai_cloud.devices.domain.model import (
     TokenHolder,
     UpdateReport,
 )
-from ai_cloud.devices.domain.requests import INSTALL, Answered, DeviceRequest, Relayed, Reply
+from ai_cloud.devices.domain.requests import (
+    INSTALL,
+    Answered,
+    DeviceRequest,
+    Relayed,
+    Replied,
+    Reply,
+)
 from ai_cloud.devices.service.links import RECONNECT, TAKEN_OVER, Links
 from ai_cloud.devices.settings import LinkSettings
 from ai_cloud.shared import rates
@@ -3017,24 +3024,24 @@ class Relay:
         self._wire = [] if wire is None else wire
         self._wire.append(self)
         self.heard: asyncio.Queue[Relayed | Answered] = asyncio.Queue()
-        self.answered: list[Reply] = []
+        self.answered: list[Replied] = []
 
     async def ask(self, relayed: Relayed) -> None:
         for relay in self._wire:
             relay.heard.put_nowait(relayed)
 
-    async def answer(self, relayed: Relayed, reply: Reply) -> None:
-        self.answered.append(reply)
+    async def answer(self, relayed: Relayed, replied: Replied) -> None:
+        self.answered.append(replied)
         for relay in self._wire:
             if relay.address == relayed.asker:
-                relay.heard.put_nowait(Answered(relayed.id, reply))
+                relay.heard.put_nowait(Answered(relayed.id, replied))
 
     async def listen(self) -> AsyncIterator[Relayed | Answered]:
         while True:
             yield await self.heard.get()
 
 
-async def timed_out(asking: Awaitable[Reply]) -> None:
+async def timed_out(asking: Awaitable[Replied]) -> None:
     """Await ``asking``, which times out, within a bound of the test's own: a wait that
     never timed out would hang the test instead of failing it."""
     async with asyncio.timeout(5):
@@ -3042,7 +3049,7 @@ async def timed_out(asking: Awaitable[Reply]) -> None:
             await asking
 
 
-def asked(replica: Links, channel: Channel, request: dict[str, Any]) -> asyncio.Task[Reply]:
+def asked(replica: Links, channel: Channel, request: dict[str, Any]) -> asyncio.Task[Replied]:
     """Ask ``replica``, as the app would, to relay ``request`` to the device whose session
     ``channel`` holds."""
     session = session_of(replica, channel)
@@ -3067,7 +3074,7 @@ async def test_the_update_requests_example_runs_as_it_says() -> None:
         asking = asked(replica, channel, run.cloud(request))
         run.check(await channel.hear(), request)
         channel.say(run.device(answer))
-        assert await asking is reply
+        assert await asking == Replied(reply, sent=True)
         if reply is Reply.CHANGED:
             # Kept before the app reads the device again.
             assert store.reports[-1] == UpdateReport.read(run.device(answer)["update"])
@@ -3128,7 +3135,7 @@ async def test_a_device_s_error_is_the_reply(code: str, reply: Reply) -> None:
         asking = asked(replica, channel, INSTALL_0_8)
         assert await channel.hear() == INSTALL_0_8 | {"seq": 1}
         channel.say({"type": "error", "seq": 1, "reply_to": 1, "code": code, "message": "no"})
-        assert await asking is reply
+        assert await asking == Replied(reply, sent=True)
         channel.gone()
         await serving
 
@@ -3147,7 +3154,7 @@ async def test_updates_that_answer_a_request_and_cannot_be_kept_fail_it() -> Non
         asking = asked(replica, channel, INSTALL_0_8)
         await channel.hear()
         channel.say({"type": "device.changed", "seq": 1, "reply_to": 1, "update": STABLE})
-        assert await asking is Reply.FAILED
+        assert await asking == Replied(Reply.FAILED, sent=True)
         answer = await channel.hear()
         assert (answer["type"], answer["reply_to"], answer["code"]) == ("error", 1, "internal")
         channel.gone()
@@ -3165,7 +3172,7 @@ async def test_a_session_that_takes_no_request_is_not_sent_one(first: dict[str, 
     channel = Channel()
     async with running(replica, heard=bus):
         serving, _ = await opened(replica, held(store), channel, first)
-        assert await asked(replica, channel, INSTALL_0_8) is Reply.UNSUPPORTED
+        assert await asked(replica, channel, INSTALL_0_8) == Replied(Reply.UNSUPPORTED, sent=False)
         channel.say({"type": "ping", "received": 0})
         assert await channel.hear() == {"type": "pong", "received": 0}
         channel.gone()
@@ -3242,12 +3249,12 @@ async def test_a_request_goes_to_the_replica_that_holds_the_session() -> None:
         asking = asyncio.create_task(there.ask(session.device_id, session.connection, request))
         assert await channel.hear() == INSTALL_0_8 | {"seq": 1}
         channel.say({"type": "device.changed", "seq": 1, "reply_to": 1, "update": STABLE})
-        assert await asking is Reply.CHANGED
+        assert await asking == Replied(Reply.CHANGED, sent=True)
         assert there._replies == {}
         # Its own answered once, as it came.
         channel.say({"type": "device.changed", "seq": 2, "reply_to": 1, "update": STABLE})
         await handled(channel, 2)
-        assert wire[0].answered == [Reply.CHANGED]
+        assert wire[0].answered == [Replied(Reply.CHANGED, sent=True)]
         assert wire[1].answered == []
         channel.gone()
         await serving
@@ -3283,9 +3290,9 @@ async def test_requests_in_flight_are_each_answered_by_their_own_reply() -> None
         assert await channel.hear() == INSTALL_0_8 | {"seq": 2}
         busy = {"type": "error", "seq": 1, "reply_to": 2, "code": "update_in_progress"}
         channel.say(busy | {"message": "an install is in progress"})
-        assert await second is Reply.UPDATE_IN_PROGRESS
+        assert await second == Replied(Reply.UPDATE_IN_PROGRESS, sent=True)
         channel.say({"type": "device.changed", "seq": 2, "reply_to": 1, "update": STABLE})
-        assert await first is Reply.CHANGED
+        assert await first == Replied(Reply.CHANGED, sent=True)
         channel.gone()
         await serving
 
@@ -3305,14 +3312,14 @@ async def test_an_answer_heard_as_its_asker_stops_waiting_is_dropped(
         [waiting] = replica._replies
         # Cancelling the asker cancels its wait at once, and the asker lets go of it at its
         # next step, which comes after the replica's, which hears the answer.
-        relay.heard.put_nowait(Answered(waiting, Reply.CHANGED))
+        relay.heard.put_nowait(Answered(waiting, Replied(Reply.CHANGED, sent=True)))
         asking.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asking
         later = asked(replica, channel, INSTALL_0_8)
         assert await channel.hear() == INSTALL_0_8 | {"seq": 2}
         channel.say({"type": "device.changed", "seq": 1, "reply_to": 2, "update": STABLE})
-        assert await later is Reply.CHANGED
+        assert await later == Replied(Reply.CHANGED, sent=True)
         channel.gone()
         await serving
     assert not [
@@ -3392,7 +3399,7 @@ async def test_a_replica_listens_again_for_the_requests_after_a_failure(
         asking = asked(replica, channel, INSTALL_0_8)
         assert await channel.hear() == INSTALL_0_8 | {"seq": 1}
         channel.say({"type": "device.changed", "seq": 1, "reply_to": 1, "update": STABLE})
-        assert await asking is Reply.CHANGED
+        assert await asking == Replied(Reply.CHANGED, sent=True)
         channel.gone()
         await serving
     [record] = [
@@ -3462,7 +3469,7 @@ async def test_the_fallback_example_runs_as_it_says() -> None:
         asking = asked(replica, channel, run.cloud(2))
         run.check(await channel.hear(), 2)
         channel.say(run.device(3))
-        assert await asking is Reply.CHANGED
+        assert await asking == Replied(Reply.CHANGED, sent=True)
         [report] = store.reports
         assert report.fields() == {
             name: value
@@ -3804,7 +3811,7 @@ async def test_the_drop_in_example_s_setting_runs_as_it_says() -> None:
         asking = asked(replica, channel, run.cloud(2))
         run.check(await channel.hear(), 2)
         channel.say(run.device(3))
-        assert await asking is Reply.CHANGED
+        assert await asking == Replied(Reply.CHANGED, sent=True)
         # Kept before the app reads the device again.
         assert store.drop_ins[-1] == DropIn(on=True)
         assert store.chosen_drop_in == {opening.device_id: True}
@@ -3908,7 +3915,7 @@ async def test_drop_in_configure_reaches_only_a_device_that_takes_drop_ins(
     channel = Channel()
     async with running(replica, heard=bus):
         serving, _ = await opened(replica, held(store), channel, first)
-        assert await asked(replica, channel, DROP_IN_ON) is Reply.UNSUPPORTED
+        assert await asked(replica, channel, DROP_IN_ON) == Replied(Reply.UNSUPPORTED, sent=False)
         channel.gone()
         await serving
     assert channel.sent.empty()
@@ -3920,7 +3927,7 @@ async def test_a_drop_in_device_that_reports_no_updates_takes_no_update_request(
     channel = Channel()
     async with running(replica, heard=bus):
         serving, _ = await opened(replica, held(store), channel, hello_3_15(OFF_BY_DEFAULT))
-        assert await asked(replica, channel, INSTALL_0_8) is Reply.UNSUPPORTED
+        assert await asked(replica, channel, INSTALL_0_8) == Replied(Reply.UNSUPPORTED, sent=False)
         channel.gone()
         await serving
     assert channel.sent.empty()
@@ -3940,16 +3947,16 @@ async def test_an_answer_needs_the_part_that_its_request_asked_of() -> None:
         asking = asked(replica, channel, DROP_IN_ON)
         assert await channel.hear() == DROP_IN_ON | {"seq": 1}
         channel.say({"type": "device.changed", "seq": 1, "reply_to": 1, "update": DEFAULTS})
-        assert await asking is Reply.FAILED
+        assert await asking == Replied(Reply.FAILED, sent=True)
         asking = asked(replica, channel, {"type": "update.configure", "automatic": False})
         assert (await channel.hear())["seq"] == 2
         channel.say({"type": "device.changed", "seq": 2, "reply_to": 2, "drop_in": {"on": True}})
-        assert await asking is Reply.FAILED
+        assert await asking == Replied(Reply.FAILED, sent=True)
         asking = asked(replica, channel, DROP_IN_ON)
         assert (await channel.hear())["seq"] == 3
         refusal = {"type": "error", "seq": 3, "reply_to": 3, "code": "not_supported"}
         channel.say(refusal | {"message": "no Drop In here"})
-        assert await asking is Reply.UNSUPPORTED
+        assert await asking == Replied(Reply.UNSUPPORTED, sent=True)
         channel.gone()
         await serving
 
@@ -3972,7 +3979,7 @@ async def test_a_session_of_3_14_resumed_by_a_hello_of_3_15_takes_no_drop_in_con
         assert (said["resumed"], said["protocol"]) == (True, f"3.{DROP_IN_MINOR - 1}")
         # The registry keeps the hello's drop_in, read by the hello's own minor.
         assert store.drop_ins[-1] == DropIn(on=False, default=True)
-        assert await asked(replica, channel, DROP_IN_ON) is Reply.UNSUPPORTED
+        assert await asked(replica, channel, DROP_IN_ON) == Replied(Reply.UNSUPPORTED, sent=False)
         channel.gone()
         await serving
     assert channel.sent.empty()
@@ -4005,7 +4012,7 @@ async def test_the_setup_open_example_runs_as_it_says() -> None:
             asking = asked(replica, channel, run.cloud(request))
             run.check(await channel.hear(), request)
             channel.say(run.device(answer))
-            assert await asking is Reply.CHANGED
+            assert await asking == Replied(Reply.CHANGED, sent=True)
             # Kept before the app reads the device again.
             assert store.setups[-1] is True
         channel.say(run.device(6))
@@ -4051,7 +4058,7 @@ async def test_setup_open_reaches_only_a_device_that_opens_set_up_on_request(
     channel = Channel()
     async with running(replica, heard=bus):
         serving, _ = await opened(replica, held(store), channel, first)
-        assert await asked(replica, channel, SETUP_OPEN) is Reply.UNSUPPORTED
+        assert await asked(replica, channel, SETUP_OPEN) == Replied(Reply.UNSUPPORTED, sent=False)
         channel.gone()
         await serving
     assert channel.sent.empty()
@@ -4071,18 +4078,18 @@ async def test_a_setup_open_answer_needs_setup_and_a_refusal_is_told_apart() -> 
         asking = asked(replica, channel, SETUP_OPEN)
         assert await channel.hear() == SETUP_OPEN | {"seq": 1}
         channel.say({"type": "device.changed", "seq": 1, "reply_to": 1, "update": DEFAULTS})
-        assert await asking is Reply.FAILED
+        assert await asking == Replied(Reply.FAILED, sent=True)
         asking = asked(replica, channel, {"type": "update.configure", "automatic": False})
         assert (await channel.hear())["seq"] == 2
         channel.say({"type": "device.changed", "seq": 2, "reply_to": 2, "setup": {"open": True}})
-        assert await asking is Reply.FAILED
+        assert await asking == Replied(Reply.FAILED, sent=True)
         refusals = ((3, "not_supported", Reply.UNSUPPORTED), (4, "busy", Reply.FAILED))
         for seq, code, reply in refusals:
             asking = asked(replica, channel, SETUP_OPEN)
             assert (await channel.hear())["seq"] == seq
             refusal = {"type": "error", "seq": seq, "reply_to": seq, "code": code}
             channel.say(refusal | {"message": "no set-up on request here"})
-            assert await asking is reply
+            assert await asking == Replied(reply, sent=True)
         channel.gone()
         await serving
 
@@ -4102,7 +4109,7 @@ async def test_a_device_changed_that_carries_setup_replaces_the_session_s() -> N
         asking = asked(replica, channel, SETUP_OPEN)
         assert await channel.hear() == SETUP_OPEN | {"seq": 1}
         channel.say({"type": "device.changed", "seq": 2, "reply_to": 1, "setup": {"open": True}})
-        assert await asking is Reply.CHANGED
+        assert await asking == Replied(Reply.CHANGED, sent=True)
         channel.gone()
         await serving
 
@@ -4140,7 +4147,9 @@ async def test_a_resumed_session_takes_setup_open_by_its_minor_and_its_latest_he
         assert (said["resumed"], said["protocol"]) == (True, f"3.{minor}")
         assert store.setups == [False, *kept]
         if not takes:
-            assert await asked(replica, channel, SETUP_OPEN) is Reply.UNSUPPORTED
+            assert await asked(replica, channel, SETUP_OPEN) == Replied(
+                Reply.UNSUPPORTED, sent=False
+            )
         channel.gone()
         await serving
     assert channel.sent.empty()

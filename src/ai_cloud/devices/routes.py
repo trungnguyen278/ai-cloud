@@ -46,6 +46,8 @@ from ai_cloud.shared.names import trimmed
 from ai_cloud.shared.oauth import CHALLENGE, OAuthError, bearer, form
 from ai_cloud.shared.problems import MEDIA_TYPE, Problem
 from ai_cloud.shared.protocols import protocol_schema
+from ai_cloud.shared.rates import RatesUnavailable
+from ai_cloud.shared.redis import UNREACHABLE, UNREACHABLE_DETAIL
 
 log = logging.getLogger(__name__)
 
@@ -233,6 +235,15 @@ def router(service: DevicesService, tokens: DeviceTokens, links: Links) -> APIRo
             return error.response()
         except errors.DevicesError as error:
             return _refused(error).response()
+        except RatesUnavailable as error:
+            # Refused while its rate cannot count, with no Retry-After, so the device waits for
+            # its backoff, and logged by the rates alone (docs/decisions/0027-rates-without-
+            # redis.md).
+            return OAuthError("temporarily_unavailable", str(error), 503).response()
+        except UNREACHABLE:
+            # Redis away after the rates have counted, at the assertions' store, answers alike:
+            # one cause, one answer.
+            return OAuthError("temporarily_unavailable", UNREACHABLE_DETAIL, 503).response()
         body = {
             "access_token": issued.access_token,
             "token_type": "Bearer",
@@ -368,7 +379,8 @@ def _device(shown: Shown) -> dict[str, Any]:
         body["drop_in"] = {"on": device.drop_in, "allowed": device.privacy_allowed}
     if link.opens_setup(device):
         # The app API 1.19: from a device whose latest hello is of the cloud link 3.16 or
-        # later and carries setup, as it last reported it.
+        # later and carries setup, as it last reported it, but in a session of 3.15 that such
+        # a hello resumes, where the registry forgets it (docs/decisions/0026).
         body["setup"] = {"open": device.setup}
     body["connected"] = shown.connected
     body["create_time"] = instant(device.create_time)

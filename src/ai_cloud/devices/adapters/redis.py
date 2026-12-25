@@ -20,6 +20,7 @@ from ai_cloud.devices.domain.requests import (
     ConversationStart,
     DeviceRequest,
     Relayed,
+    Replied,
     Reply,
 )
 
@@ -422,8 +423,8 @@ class RedisRelay:
         }
         await self._redis.publish(REQUESTS, json.dumps(said))
 
-    async def answer(self, relayed: Relayed, reply: Reply) -> None:
-        said = {"id": str(relayed.id), "reply": reply.value}
+    async def answer(self, relayed: Relayed, replied: Replied) -> None:
+        said = {"id": str(relayed.id), "reply": replied.reply.value, "sent": replied.sent}
         await self._redis.publish(_answers(relayed.asker), json.dumps(said))
 
     async def listen(self) -> AsyncIterator[Relayed | Answered]:
@@ -438,7 +439,7 @@ class RedisRelay:
                 try:
                     said = json.loads(message["data"])
                     if message["channel"] == answers:
-                        heard: Relayed | Answered = Answered(UUID(said["id"]), Reply(said["reply"]))
+                        heard: Relayed | Answered = Answered(UUID(said["id"]), _replied(said))
                     else:
                         heard = _relayed(said)
                 except AttributeError, KeyError, TypeError, ValueError:
@@ -448,6 +449,15 @@ class RedisRelay:
 
 def _answers(address: UUID) -> str:
     return f"{ANSWERS_PREFIX}{address}"
+
+
+def _replied(said: dict[str, object]) -> Replied:
+    """The answer that ``said`` carries. A replica of an older version says nothing of whether
+    its session sent the request: the request counts, as it did there."""
+    sent = said.get("sent", True)
+    if not isinstance(sent, bool):
+        raise TypeError("sent is no boolean")
+    return Replied(Reply(said["reply"]), sent)
 
 
 def _relayed(said: dict[str, object]) -> Relayed:

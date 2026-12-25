@@ -21,6 +21,7 @@ a device's name, and an event's data holds no personal data
 (docs/decisions/0009-domain-events.md).
 """
 
+import contextlib
 import logging
 import uuid
 from collections.abc import Callable, Collection, Sequence
@@ -74,6 +75,7 @@ from ai_cloud.devices.domain.requests import (
     SETUP_OPEN,
     ConversationStart,
     DeviceRequest,
+    Replied,
     Reply,
 )
 from ai_cloud.devices.ports import (
@@ -94,7 +96,8 @@ from ai_cloud.shared.app_api import AppApiSettings, IdempotencyKey, Page, page_o
 from ai_cloud.shared.etags import Broken, Condition
 from ai_cloud.shared.events import Event
 from ai_cloud.shared.jose import SigningKeys, TokenError, TokenSettings
-from ai_cloud.shared.rates import RateLimiter, address_subject
+from ai_cloud.shared.rates import RateLimiter, RatesUnavailable, address_subject
+from ai_cloud.shared.redis import UNREACHABLE
 
 log = logging.getLogger(__name__)
 
@@ -152,14 +155,16 @@ class DevicesService:
         sessions: Sessions,
         hints: Hints,
         challenge_rate: RateLimiter,
+        relay_rate: RateLimiter,
         lowests: Lowests,
         releases: Releases,
         requests: Requests,
         drop_ins: DropInSwitch,
     ) -> None:
-        """``releases`` are those that the channels offer, whose notes the app reads;
-        ``requests`` carries the owner's requests to the devices; ``drop_ins`` says whether the
-        service allows Drop In, at each decision."""
+        """``relay_rate`` counts the requests relayed to the devices, for each account and for
+        each device, in that order; ``releases`` are those that the channels offer, whose notes
+        the app reads; ``requests`` carries the owner's requests to the devices; ``drop_ins``
+        says whether the service allows Drop In, at each decision."""
         self._settings = settings
         self._store = store
         self._people = people
@@ -167,6 +172,7 @@ class DevicesService:
         self._sessions = sessions
         self._hints = hints
         self._challenge_rate = challenge_rate
+        self._relay_rate = relay_rate
         self._lowests = lowests
         self._releases = releases
         self._requests = requests
@@ -308,12 +314,13 @@ class DevicesService:
         """Relay ``request`` to one of the home's devices, for the owner or a member; the
         device, as its answer leaves it (the app API 1.11, Updating a device). The cloud
         answers itself for a device that takes no such request, and for one whose control
-        channel is not open."""
+        channel is not open, and past the rates of the requests relayed (the app API 1.22, How
+        often a device is asked)."""
         await self._check_in_home(account_id, home_id)
         device = await self._device_in(home_id, device_id)
         if not link.takes_requests(device):
             raise DeviceUnsupported("the device takes no update request")
-        reply = await self._relay(device_id, request)
+        reply = await self._relay(account_id, device_id, request)
         log.info(
             "a device was asked to update",
             extra={
@@ -348,8 +355,10 @@ class DevicesService:
         """Turn the Drop In of one of the home's devices on or off, for the owner and the
         members, as an update request is relayed; the device, as its answer leaves it (the app
         API 1.18, Dropping in). The cloud answers itself while the service does not allow Drop
-        In, for a device that takes none, and for one whose control channel is not open, in
-        that order."""
+        In, for a device that takes none, for one whose control channel is not open, and past
+        the rates of the requests relayed when it turns Drop In on, in that order: turning it
+        off is never refused for them, so that a person of the home can stop at once anyone who
+        hears the room (the app API 1.22, How often a device is asked)."""
         if not await self._people.in_home(account_id, home_id):
             raise NotFound("no such home among the account's")
         device = await self._device_in(home_id, device_id)
@@ -357,7 +366,9 @@ class DevicesService:
             raise DropInUnavailable("the service does not allow Drop In")
         if not link.takes_drop_ins(device):
             raise DropInUnavailable("the device takes no Drop In")
-        reply = await self._relay(device_id, DeviceRequest(DROP_IN_CONFIGURE, on=on))
+        reply = await self._relay(
+            account_id, device_id, DeviceRequest(DROP_IN_CONFIGURE, on=on), counted=on
+        )
         log.info(
             "a device's Drop In was set",
             extra={"home": str(home_id), "device": str(device_id), "on": on, "reply": str(reply)},
@@ -379,14 +390,14 @@ class DevicesService:
         """Ask one of the home's devices to open set-up, for the owner and the members, as an
         update request is relayed; the device, as its answer leaves it (the app API 1.19,
         Opening set-up). The cloud answers itself for a device that does not open set-up on
-        request, and for one whose control channel is not open, in that order. A device whose
-        set-up is open already answers the same, so a request repeated finds what the first
-        did."""
+        request, for one whose control channel is not open, and past the rates of the requests
+        relayed (the app API 1.22), in that order. A device whose set-up is open already
+        answers the same, so a request repeated finds what the first did."""
         await self._check_in_home(account_id, home_id)
         device = await self._device_in(home_id, device_id)
         if not link.opens_setup(device):
             raise DeviceUnsupported("the device does not open set-up on request")
-        reply = await self._relay(device_id, DeviceRequest(SETUP_OPEN))
+        reply = await self._relay(account_id, device_id, DeviceRequest(SETUP_OPEN))
         log.info(
             "a device was asked to open set-up",
             extra={"home": str(home_id), "device": str(device_id), "reply": str(reply)},
@@ -422,26 +433,57 @@ class DevicesService:
             connection=await self._presence.connection(device_id),
         )
 
+    async def count_relay(self, account_id: UUID, device_id: UUID) -> float:
+        """0 if the rates of the requests relayed take one more from the account to the device,
+        which counts against both; otherwise the seconds until both would, and nothing counts
+        (the app API 1.22, How often a device is asked). ``RatesUnavailable`` if they cannot be
+        counted now."""
+        return await self._relay_rate.wait(str(account_id), str(device_id))
+
+    async def give_back_relay(self, account_id: UUID, device_id: UUID) -> None:
+        """Give back what ``count_relay`` counted, for a request that the device was not asked
+        after all (the app API 1.22, How often a device is asked). While the rates cannot
+        count, it stays counted, which errs toward the rates, and the rates log why."""
+        with contextlib.suppress(RatesUnavailable):
+            await self._relay_rate.give_back(str(account_id), str(device_id))
+
     async def start(
         self, device_id: UUID, connection: UUID, start: ConversationStart, *, by: float
-    ) -> Reply:
+    ) -> Replied:
         """Send a Drop In's conversation.start in the session that ``connection`` holds, as an
-        update request is relayed; why the session could not take it, or the device's refusal.
-        ``DeviceTimedOut`` if none came by the loop's time ``by``: a device that joins the room
-        answers nothing (the cloud link 3.15, Drop In)."""
+        update request is relayed; why the session could not take it, unsent, or the device's
+        refusal. ``DeviceTimedOut`` if none came by the loop's time ``by``: a device that joins
+        the room answers nothing (the cloud link 3.15, Drop In)."""
         request = DeviceRequest(link.CONVERSATION_START, start=start)
         return await self._requests.ask(device_id, connection, request, by=by)
 
     # Helpers.
 
-    async def _relay(self, device_id: UUID, request: DeviceRequest) -> Reply:
-        """The device's reply to ``request``, relayed to the connection that the presence
-        names, on whichever replica; ``DeviceNotConnected`` when none does, and
-        ``DeviceTimedOut`` when no reply comes within ``device_answer_timeout``."""
+    async def _relay(
+        self, account_id: UUID, device_id: UUID, request: DeviceRequest, *, counted: bool = True
+    ) -> Reply:
+        """The device's reply to ``request``, relayed for the account to the connection that the
+        presence names, on whichever replica; ``DeviceNotConnected`` when none does,
+        ``RateLimited`` past the rates of the requests relayed, unless the request is not
+        ``counted``, and ``DeviceTimedOut`` when no reply comes within
+        ``device_answer_timeout``. What the device was not asked, since its session could not
+        take it or Redis could not carry it, does not count."""
         connection = await self._presence.connection(device_id)
         if connection is None:
             raise DeviceNotConnected("the device's control channel is not open")
-        return await self._requests.ask(device_id, connection, request)
+        if counted:
+            wait = await self.count_relay(account_id, device_id)
+            if wait > 0:
+                raise RateLimited(wait)
+        try:
+            replied = await self._requests.ask(device_id, connection, request)
+        except UNREACHABLE:
+            if counted:
+                await self.give_back_relay(account_id, device_id)
+            raise
+        if counted and not replied.sent:
+            await self.give_back_relay(account_id, device_id)
+        return replied.reply
 
     async def _device_in(self, home_id: UUID, device_id: UUID) -> Device:
         async with self._store.transaction() as store:

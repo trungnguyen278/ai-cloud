@@ -7,36 +7,80 @@ API gateways apply it. A subject may act ``limit`` times in a ``period``, spread
 in one burst, and never more on average. Redis keeps one value for each subject, the
 time its next action is due at the steady rate, which expires once it is past. Redis's
 clock decides, so that every process agrees.
+
+An action may count against several rates at once, each for a subject of its own, such as
+a person's and a device's: it takes from every one, in one step, or from none. An action that
+did not happen after all, once counted, may be given back, as Bucket4j's ``addTokens`` returns
+what a failed operation took ("Returning tokens back to the bucket", read 2026-12-25).
+
+While Redis cannot count, ``RatesUnavailable`` says so, and every rate refuses the action
+(docs/decisions/0027-rates-without-redis.md).
 """
 
 import asyncio
 import ipaddress
+import logging
 import time
-from typing import Annotated, Protocol
+from typing import Annotated, Any, Protocol
 
 from pydantic import Field
 from redis.asyncio import Redis
+from redis.commands.core import AsyncScript
 from redis.exceptions import RedisError
 
 from ai_cloud.shared.config import Settings
 
+log = logging.getLogger(__name__)
+
 _MICROSECONDS = 1_000_000
 
-# KEYS[1]: the subject's key. ARGV[1]: the period and ARGV[2]: the interval between two
-# actions at the steady rate, both in microseconds. Answers 0 when the action may happen,
-# and counts it; otherwise the microseconds to wait, and counts nothing.
+# KEYS: a key for each rate, its subject's. ARGV: for each, in the same order, the period and
+# the interval between two actions at the steady rate, both in microseconds. Answers 0 when
+# every rate takes the action, and counts it in each; otherwise the microseconds until all of
+# them would, and counts it in none. One script, since "Redis guarantees the script's atomic
+# execution" (Redis, Scripting with Lua, read 2026-12-25): no other client reads or counts
+# between its reads and its writes.
 _GCRA = """
 local time = redis.call('TIME')
 local now = tonumber(time[1]) * 1000000 + tonumber(time[2])
-local period = tonumber(ARGV[1])
-local interval = tonumber(ARGV[2])
-local due = tonumber(redis.call('GET', KEYS[1]) or now)
-if due < now then due = now end
-local next_due = due + interval
-local wait = next_due - period - now
+local wait = 0
+local dues = {}
+for i = 1, #KEYS do
+  local period = tonumber(ARGV[2 * i - 1])
+  local interval = tonumber(ARGV[2 * i])
+  local due = tonumber(redis.call('GET', KEYS[i]) or now)
+  if due < now then due = now end
+  dues[i] = due + interval
+  wait = math.max(wait, dues[i] - period - now)
+end
 if wait > 0 then return math.ceil(wait) end
-local keep = math.ceil((next_due - now) / 1000)
-redis.call('SET', KEYS[1], string.format('%.0f', next_due), 'PX', keep)
+for i = 1, #KEYS do
+  local keep = math.ceil((dues[i] - now) / 1000)
+  redis.call('SET', KEYS[i], string.format('%.0f', dues[i]), 'PX', keep)
+end
+return 0
+"""
+
+# KEYS and ARGV as _GCRA's. Takes one action back from each rate, as if it had not been: the
+# next is due one interval sooner. One that is due by now is past, and expires, as Bucket4j's
+# addTokens never fills a bucket past its capacity (BucketState64BitsInteger, read 2026-12-25):
+# a give-back may make room for a later action instead, by as long as the rate, without the
+# action, would have stood full while it was in flight: at most that time, and one interval.
+_GIVE_BACK = """
+local time = redis.call('TIME')
+local now = tonumber(time[1]) * 1000000 + tonumber(time[2])
+for i = 1, #KEYS do
+  local due = tonumber(redis.call('GET', KEYS[i]))
+  if due then
+    due = due - tonumber(ARGV[2 * i])
+    if due > now then
+      local keep = math.ceil((due - now) / 1000)
+      redis.call('SET', KEYS[i], string.format('%.0f', due), 'PX', keep)
+    else
+      redis.call('DEL', KEYS[i])
+    end
+  end
+end
 return 0
 """
 
@@ -59,27 +103,64 @@ class RatesUnavailable(Exception):
 
 
 class RateLimiter(Protocol):
-    async def wait(self, subject: str) -> float:
-        """0 if ``subject`` may act now, which counts; otherwise the seconds it must
-        wait, and nothing counts. ``RatesUnavailable`` if nothing can be counted now."""
+    async def wait(self, *subjects: str) -> float:
+        """0 if each of ``subjects`` may act now under its rate, which counts in each;
+        otherwise the seconds until all of them may, and nothing counts.
+        ``RatesUnavailable`` if nothing can be counted now."""
+        ...
+
+    async def give_back(self, *subjects: str) -> None:
+        """Take back an action that ``wait`` counted for ``subjects``, which did not happen
+        after all. ``RatesUnavailable`` if it cannot be now: the action stays counted."""
         ...
 
 
 class RedisRateLimiter:
-    """A rate limit for each subject, in Redis, under keys that start with ``prefix``."""
+    """Rates in Redis, one for each of ``rates``: a prefix of its subjects' keys and its
+    settings. ``wait`` takes a subject for each, in the same order, and counts the action in
+    every rate, or in none.
 
-    def __init__(self, redis: Redis, prefix: str, settings: RateSettings) -> None:
+    A failure is logged as it starts, and each time its cause changes, until the rates count
+    again: what makes them refuse is not always seen elsewhere, such as an error of the
+    script, Redis's memory full, or a permission that it lacks."""
+
+    def __init__(self, redis: Redis, *rates: tuple[str, RateSettings]) -> None:
         self._script = redis.register_script(_GCRA)
-        self._prefix = prefix
-        period = settings.period * _MICROSECONDS
-        self._args = [f"{period:.3f}", f"{period / settings.limit:.3f}"]
+        self._giving_back = redis.register_script(_GIVE_BACK)
+        self._prefixes = [prefix for prefix, _ in rates]
+        self._args: list[str] = []
+        for _, settings in rates:
+            period = settings.period * _MICROSECONDS
+            self._args += [f"{period:.3f}", f"{period / settings.limit:.3f}"]
+        # The cause of the failure last logged, while the rates fail.
+        self._failing: str | None = None
 
-    async def wait(self, subject: str) -> float:
-        try:
-            waited = await self._script(keys=[self._prefix + subject], args=self._args)
-        except RedisError as error:
-            raise RatesUnavailable("the rates cannot be counted now") from error
+    async def wait(self, *subjects: str) -> float:
+        waited = await self._run(self._script, subjects)
         return int(waited) / _MICROSECONDS
+
+    async def give_back(self, *subjects: str) -> None:
+        await self._run(self._giving_back, subjects)
+
+    async def _run(self, script: AsyncScript, subjects: tuple[str, ...]) -> Any:
+        # ValueError unless there is a subject for each rate.
+        keys = [prefix + subject for prefix, subject in zip(self._prefixes, subjects, strict=True)]
+        try:
+            answer = await script(keys=keys, args=self._args)
+        except RedisError as error:
+            cause = type(error).__name__
+            if self._failing != cause:
+                self._failing = cause
+                log.warning(
+                    "the rates cannot count: each request that they rate is refused",
+                    exc_info=True,
+                    extra={"cause": cause},
+                )
+            raise RatesUnavailable("the rates cannot be counted now") from error
+        if self._failing is not None:
+            self._failing = None
+            log.info("the rates count again")
+        return answer
 
 
 class TokenBucket:

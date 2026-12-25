@@ -20,6 +20,12 @@ _PING_INTERVAL_MAX = 3600  # $defs/cloud_hello, ping_interval
 # And a limit of the app API (platform/protocols/app/README.md, Limits): the most seconds that
 # the cloud waits for a device's answer, which the app follows a request for at least.
 _DEVICE_ANSWER_TIMEOUT_MAX = 10  # device_answer_timeout, "10 s at most"
+# And the most requests that the cloud relays to a device (device_relay_rate, "30 at once, then
+# 100 an hour, at most: in any span of time, no more than 30 requests, and 100 more for each
+# hour of the span"), which SEC-16's bound on the codes that a device's set-up takes rests on.
+_DEVICE_RELAY_BURST_MAX = 30
+_DEVICE_RELAY_HOURLY_MAX = 100
+_HOUR = 3600  # seconds
 
 
 class LinkSettings(Settings):
@@ -88,6 +94,17 @@ class LinkSettings(Settings):
         return self
 
 
+def _within_device_relay_most(rate: RateSettings) -> RateSettings:
+    """``rate``, if it relays no more than the app API's most: a rate takes ``limit`` at once,
+    then ``limit`` each ``period``, so that in any span of T seconds it takes ``limit`` + T x
+    ``limit`` / ``period`` at most (shared/rates.py)."""
+    if rate.limit > _DEVICE_RELAY_BURST_MAX:
+        raise ValueError(f"device_relay_rate takes {_DEVICE_RELAY_BURST_MAX} at once at most")
+    if rate.limit * _HOUR > _DEVICE_RELAY_HOURLY_MAX * rate.period:
+        raise ValueError(f"device_relay_rate takes {_DEVICE_RELAY_HOURLY_MAX} an hour at most")
+    return rate
+
+
 def _server(value: str) -> str:
     """``value``, if it names a host that a request can give: a device appends its paths to it,
     after dropping a trailing slash (platform/protocols/cloud/README.md, Tokens), and the cloud
@@ -128,6 +145,12 @@ class DevicesSettings(Settings):
     token_rate: AddressRateSettings
     # How often one device may open its control channel (SEC-15).
     connection_rate: RateSettings
+    # How many requests the cloud relays to devices for one account (relay_rate), and to one
+    # device for every account (device_relay_rate): at most the app API's limit, and it may
+    # relay fewer. A request counts against both, or neither (the app API 1.22, How often a
+    # device is asked).
+    relay_rate: RateSettings
+    device_relay_rate: Annotated[RateSettings, AfterValidator(_within_device_relay_most)]
     # Their control channels.
     link: LinkSettings
     # What the worker sweeps away once it is past its time.
