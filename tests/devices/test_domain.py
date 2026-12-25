@@ -2,6 +2,7 @@
 """The devices' rules, without I/O: where a registration's device stands, and what a
 registration must be (platform/protocols/setup/README.md, The registration)."""
 
+import dataclasses
 import hashlib
 import json
 import time
@@ -17,6 +18,7 @@ from ai_cloud.devices.domain import assertion, link
 from ai_cloud.devices.domain.errors import AssertionInvalid, RegistrationInvalid
 from ai_cloud.devices.domain.model import (
     Binding,
+    Carried,
     Choices,
     Description,
     Kept,
@@ -365,41 +367,122 @@ def test_an_install_s_progress_is_kept_in_whole_percent() -> None:
     )
 
 
+# Its latest hello is of a later version than any session: the session's decides (the app
+# API 1.23, Reading a home's devices).
+LATER = (link.MAJOR + 1, 0)
+
+
 @pytest.mark.parametrize(
-    ("spoke", "drop_in", "takes"),
+    ("session", "drop_in", "takes"),
     [
         pytest.param((3, link.DROP_IN_MINOR), False, True, id="3.15"),
         pytest.param((link.MAJOR + 1, 0), True, True, id="a later major"),
         pytest.param((3, link.DROP_IN_MINOR), None, False, id="no drop_in"),
         pytest.param((3, link.DROP_IN_MINOR - 1), False, False, id="3.14"),
-        pytest.param(None, False, False, id="no hello"),
+        pytest.param(None, False, False, id="no session"),
     ],
 )
-def test_a_device_takes_drop_ins_once_a_hello_of_3_15_carries_its_setting(
-    spoke: tuple[int, int] | None, drop_in: bool | None, takes: bool
+def test_a_device_takes_drop_ins_once_a_session_of_3_15_carries_its_setting(
+    session: tuple[int, int] | None, drop_in: bool | None, takes: bool
 ) -> None:
     now = datetime.now(UTC)
-    device = Registered(uuid.uuid7(), uuid.uuid7(), now, None, None, 1, spoke, None, drop_in)
+    device = Registered(uuid.uuid7(), uuid.uuid7(), now, None, None, 1, LATER, session)
+    device = dataclasses.replace(device, drop_in=drop_in)
     assert link.takes_drop_ins(device) is takes
 
 
 @pytest.mark.parametrize(
-    ("spoke", "setup", "opens"),
+    ("session", "setup", "opens"),
     [
         pytest.param((3, link.SETUP_MINOR), False, True, id="3.16"),
         pytest.param((3, link.SETUP_MINOR), True, True, id="3.16, open"),
         pytest.param((link.MAJOR + 1, 0), False, True, id="a later major"),
         pytest.param((3, link.SETUP_MINOR), None, False, id="no setup"),
         pytest.param((3, link.SETUP_MINOR - 1), False, False, id="3.15"),
-        pytest.param(None, False, False, id="no hello"),
+        pytest.param(None, False, False, id="no session"),
     ],
 )
-def test_a_device_opens_set_up_on_request_once_a_hello_of_3_16_carries_its_setup(
-    spoke: tuple[int, int] | None, setup: bool | None, opens: bool
+def test_a_device_opens_set_up_on_request_once_a_session_of_3_16_carries_its_setup(
+    session: tuple[int, int] | None, setup: bool | None, opens: bool
 ) -> None:
     now = datetime.now(UTC)
-    device = Registered(uuid.uuid7(), uuid.uuid7(), now, None, None, 1, spoke, setup=setup)
+    device = Registered(uuid.uuid7(), uuid.uuid7(), now, None, None, 1, LATER, session)
+    device = dataclasses.replace(device, setup=setup)
     assert link.opens_setup(device) is opens
+
+
+@pytest.mark.parametrize(
+    ("minor", "carries"),
+    [
+        pytest.param(link.UPDATE_MINOR - 1, Carried(False, False, False), id="3.7"),
+        pytest.param(link.UPDATE_MINOR, Carried(True, False, False), id="3.8"),
+        pytest.param(link.DROP_IN_MINOR - 1, Carried(True, False, False), id="3.14"),
+        pytest.param(link.DROP_IN_MINOR, Carried(True, True, False), id="3.15"),
+        pytest.param(link.SETUP_MINOR, Carried(True, True, True), id="3.16"),
+    ],
+)
+def test_a_session_carries_each_report_from_the_minor_whose_device_changed_does(
+    minor: int, carries: Carried
+) -> None:
+    assert link.carried(minor) == carries
+
+
+@pytest.mark.parametrize(
+    ("required", "given"),
+    [
+        pytest.param(False, (3, link.UPDATE_MINOR), id="its session's"),
+        pytest.param(True, (3, link.SETUP_MINOR), id="while required, its hello's"),
+    ],
+)
+def test_the_app_api_gives_a_device_s_update_by_its_session_or_while_required_its_hello(
+    required: bool, given: tuple[int, int]
+) -> None:
+    now = datetime.now(UTC)
+    device = Registered(
+        uuid.uuid7(),
+        uuid.uuid7(),
+        now,
+        None,
+        None,
+        1,
+        (3, link.SETUP_MINOR),
+        (3, link.UPDATE_MINOR),
+    )
+    assert link.given_by(device, required) == given
+
+
+@pytest.mark.parametrize(
+    ("given", "gives"),
+    [
+        pytest.param((3, link.UPDATE_MINOR), True, id="3.8"),
+        pytest.param((link.MAJOR + 1, 0), True, id="a later major"),
+        pytest.param((3, link.UPDATE_MINOR - 1), False, id="3.7"),
+        pytest.param(None, False, id="none"),
+    ],
+)
+def test_the_app_api_gives_update_fields_by_a_version_of_3_8_or_later(
+    given: tuple[int, int] | None, gives: bool
+) -> None:
+    assert link.gives_update(given) is gives
+
+
+@pytest.mark.parametrize(
+    ("given", "reports", "takes"),
+    [
+        pytest.param((3, link.CHANNELS_MINOR), True, True, id="3.9"),
+        pytest.param((link.MAJOR + 1, 0), True, True, id="a later major"),
+        pytest.param((3, link.CHANNELS_MINOR), False, False, id="no update"),
+        pytest.param((3, link.CHANNELS_MINOR - 1), True, False, id="3.8"),
+        pytest.param(None, True, False, id="none"),
+    ],
+)
+def test_a_device_takes_update_requests_by_a_version_of_3_9_when_it_reports_its_updates(
+    given: tuple[int, int] | None, reports: bool, takes: bool
+) -> None:
+    now = datetime.now(UTC)
+    device = Registered(uuid.uuid7(), uuid.uuid7(), now, None, None, 1)
+    device = dataclasses.replace(device, update=UpdateReport.read({}) if reports else None)
+    assert link.takes_requests(device, given) is takes
 
 
 @pytest.mark.parametrize(
@@ -418,15 +501,9 @@ def test_a_device_s_privacy_class_is_allowed_as_it_last_reported(
     assert device.privacy_allowed is privacy
 
 
-@pytest.mark.parametrize(
-    ("minor", "given"),
-    [
-        pytest.param(link.DROP_IN_MINOR, {"drop_in": {"on": True}}, id="3.15"),
-        pytest.param(link.DROP_IN_MINOR - 1, None, id="3.14"),
-    ],
-)
-def test_the_cloud_gives_back_a_drop_in_setting_from_3_15(
-    minor: int, given: dict[str, Any] | None
-) -> None:
-    said = link.cloud_hello(uuid.uuid7(), minor, datetime.now(UTC), 20, choices=Kept(drop_in=True))
-    assert said.get("choices") == given
+@pytest.mark.parametrize("minor", [link.DROP_IN_MINOR, link.SETUP_MINOR])
+def test_the_cloud_gives_back_the_update_s_choices_and_no_drop_in_setting(minor: int) -> None:
+    # The cloud link 3.18 took it out: a device's Drop In is its own (ai-platform's ADR-0035).
+    kept = Kept(Choices("beta", None))
+    said = link.cloud_hello(uuid.uuid7(), minor, datetime.now(UTC), 20, choices=kept)
+    assert said["choices"] == {"update": {"channel": "beta"}}

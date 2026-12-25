@@ -46,12 +46,18 @@ devices = Table(
     # and for one kept before the cloud link 3.8, until its next.
     Column("link_major", SmallInteger),
     Column("link_minor", SmallInteger),
+    # The version of its latest session, major and minor, which a resume keeps, and by which
+    # the app API gives what it reports and what it can be asked (the app API 1.23, Reading a
+    # home's devices): none until its first session.
+    Column("session_major", SmallInteger),
+    Column("session_minor", SmallInteger),
     # Its updates, as its latest hello or device.changed reported them, with the fields that
     # the cloud knows only (the cloud link 3.8, Updates): none while it reports none.
     Column("update_report", JSON(none_as_null=True)),  # SQL NULL, not JSON null
     # Its owner's choices of its updates, each as the last report that did not name it in
-    # defaults gave it (the cloud link 3.12, A device that lost its data): none until one did.
-    # They are for the device alone, which gets them back when it lost its data.
+    # defaults gave it (the cloud link 3.12, A device that lost its data): none until one did,
+    # and none in a session of before 3.8, which cannot report them (since 3.18). They are for
+    # the device alone, which gets them back when it lost its data.
     Column("chosen_channel", Text),
     Column("chosen_automatic", Boolean),
     # The safety classes that its owner allows, as its latest hello or device.changed reported
@@ -61,9 +67,6 @@ devices = Table(
     # Its Drop In setting, as its latest hello or device.changed reported it: none while it
     # reports none, as a device that takes no Drop In does (the cloud link 3.15, Drop In).
     Column("drop_in", Boolean),
-    # Its owner's Drop In setting, as the last report that did not name it a default gave it,
-    # which the device alone gets back when it lost its data: none until one did.
-    Column("chosen_drop_in", Boolean),
     # Whether set-up is open on it, as its latest hello or device.changed reported it: none
     # while it reports none, as a device that does not open set-up on request does (the cloud
     # link 3.16, Opening set-up).

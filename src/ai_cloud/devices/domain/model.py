@@ -179,36 +179,16 @@ class UpdateReport:
 @dataclass(frozen=True)
 class Kept:
     """The owner's choices that the cloud keeps of a device, to give them back to it after it
-    lost its data: those of its updates, and its Drop In setting, None while there is none (the
-    cloud link 3.12, A device that lost its data, and 3.15, Drop In)."""
+    lost its data: those of its updates (the cloud link 3.12, A device that lost its data). It
+    keeps no Drop In setting to give back, since 3.18: a turn-off on the device may never have
+    reached the cloud (Drop In; ai-platform's ADR-0035, decision 2)."""
 
     update: Choices = Choices()
-    drop_in: bool | None = None
 
 
 # The safety class that a Drop In needs, besides the device's own setting, which the cloud
 # never sets (the cloud link 3.15, Drop In; Capabilities).
 PRIVACY = "privacy"
-
-
-@dataclass(frozen=True)
-class DropIn:
-    """A device's Drop In setting, as it reports it in ``drop_in`` (the cloud link 3.15, Drop
-    In): on or off, and whether it holds it only as its default, off, for it lost its data or
-    was never given it."""
-
-    on: bool
-    default: bool = False
-
-    @classmethod
-    def read(cls, drop_in: Mapping[str, Any]) -> DropIn:
-        """The setting from a valid ``drop_in``."""
-        return cls(drop_in["on"], drop_in.get("default", False))
-
-    @property
-    def chosen(self) -> bool | None:
-        """The setting as its owner's, which the cloud keeps: None while it is a default."""
-        return None if self.default else self.on
 
 
 @dataclass(frozen=True)
@@ -219,9 +199,24 @@ class Reported:
     device.changed, each None stays as it was."""
 
     update: UpdateReport | None = None
-    drop_in: DropIn | None = None
+    # Whether its Drop In is on: the cloud reads no default, since it gives none back (the
+    # cloud link 3.18, Drop In).
+    drop_in: bool | None = None
     allowed_classes: tuple[str, ...] | None = None
     setup: bool | None = None
+
+
+@dataclass(frozen=True)
+class Carried:
+    """What a session's version carries of a device's reports, which a device.changed of it
+    corrects: its updates from the cloud link 3.8, its Drop In setting from 3.15 and whether
+    set-up is open from 3.16. The cloud holds none of one that it does not carry, nor the
+    owner's choices of an update that it cannot report (The session, hello: A resuming hello;
+    ai-platform's ADR-0035, decision 1)."""
+
+    update: bool
+    drop_in: bool
+    setup: bool
 
 
 class Allowed(Protocol):
@@ -258,6 +253,11 @@ class Device:
     # The version of the cloud link that its latest hello spoke, as major and minor: None
     # until its first, and for one kept before the cloud link 3.8, until its next.
     link: tuple[int, int] | None = None
+    # The version of its latest session, as major and minor, which says what the device
+    # reports and what it can be asked: None until its first (the app API 1.23, Reading a
+    # home's devices). A hello that resumes a session keeps its version, which may be below
+    # the hello's.
+    session_link: tuple[int, int] | None = None
     # Its updates, as its latest hello or device.changed reported them: None while it
     # reports none.
     update: UpdateReport | None = None

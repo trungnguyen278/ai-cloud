@@ -30,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from ai_cloud.devices.db.tables import challenges, devices, idempotency_keys, keys
 from ai_cloud.devices.domain.model import (
     Answer,
+    Carried,
     Challenge,
     Choices,
     Description,
@@ -171,14 +172,12 @@ class PostgresTransaction:
             _update(devices)
             .where(devices.c.id == device_id, devices.c.create_time == registered)
             .values(said | _reported(reported))
-            .returning(
-                devices.c.chosen_channel, devices.c.chosen_automatic, devices.c.chosen_drop_in
-            )
+            .returning(devices.c.chosen_channel, devices.c.chosen_automatic)
         )
         row = described.one_or_none()
         if row is None:
             return None
-        return Kept(Choices(row.chosen_channel, row.chosen_automatic), row.chosen_drop_in)
+        return Kept(Choices(row.chosen_channel, row.chosen_automatic))
 
     async def report(self, device_id: UUID, registered: datetime, reported: Reported) -> bool:
         done = await self._db.execute(
@@ -188,11 +187,20 @@ class PostgresTransaction:
         )
         return done.rowcount == 1
 
-    async def forget_setup(self, device_id: UUID, registered: datetime) -> None:
+    async def keep_session(
+        self, device_id: UUID, registered: datetime, link: tuple[int, int], carried: Carried
+    ) -> None:
+        kept: dict[str, Any] = {"session_major": link[0], "session_minor": link[1]}
+        if not carried.update:
+            kept |= {"update_report": None, "chosen_channel": None, "chosen_automatic": None}
+        if not carried.drop_in:
+            kept["drop_in"] = None
+        if not carried.setup:
+            kept["setup_open"] = None
         await self._db.execute(
             _update(devices)
             .where(devices.c.id == device_id, devices.c.create_time == registered)
-            .values(setup_open=None)
+            .values(kept)
         )
 
     async def registrations(self, device_ids: Collection[UUID]) -> dict[UUID, datetime]:
@@ -363,6 +371,7 @@ def _lock(name: bytes, value: bytes) -> int:
 def _device(row: Row[Any]) -> Device:
     described = row.kind is not None and row.model is not None and row.software is not None
     spoken = row.link_major is not None and row.link_minor is not None
+    sessioned = row.session_major is not None and row.session_minor is not None
     return Device(
         id=row.id,
         home_id=row.home_id,
@@ -371,6 +380,7 @@ def _device(row: Row[Any]) -> Device:
         name=row.name,
         version=row.version,
         link=(row.link_major, row.link_minor) if spoken else None,
+        session_link=(row.session_major, row.session_minor) if sessioned else None,
         update=None if row.update_report is None else UpdateReport.read(row.update_report),
         drop_in=row.drop_in,
         allowed_classes=None if row.allowed_classes is None else tuple(row.allowed_classes),
@@ -385,10 +395,8 @@ def _reported(reported: Reported) -> dict[str, Any]:
     if (update := reported.update) is not None:
         columns["update_report"] = update.fields()
         columns |= {f"chosen_{name}": value for name, value in update.chosen().fields().items()}
-    if (drop_in := reported.drop_in) is not None:
-        columns["drop_in"] = drop_in.on
-        if drop_in.chosen is not None:
-            columns["chosen_drop_in"] = drop_in.chosen
+    if reported.drop_in is not None:
+        columns["drop_in"] = reported.drop_in
     if reported.allowed_classes is not None:
         columns["allowed_classes"] = list(reported.allowed_classes)
     if reported.setup is not None:

@@ -318,7 +318,7 @@ class DevicesService:
         often a device is asked)."""
         await self._check_in_home(account_id, home_id)
         device = await self._device_in(home_id, device_id)
-        if not link.takes_requests(device):
+        if not link.takes_requests(device, device.session_link):
             raise DeviceUnsupported("the device takes no update request")
         reply = await self._relay(account_id, device_id, request)
         log.info(

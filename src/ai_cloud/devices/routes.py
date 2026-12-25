@@ -367,20 +367,23 @@ def _device(shown: Shown) -> dict[str, Any]:
         body["software"] = device.description.software
         # The app API 1.10: what the device reports of its updates, from the cloud link 3.8,
         # and whether it must update, which the cloud says; from 1.11, the cloud's notes of
-        # the version available, and the requests that the device takes.
-        reported = {} if device.update is None else device.update.fields()
-        body["update"] = {"required": shown.required, **reported}
-        if shown.notes is not None:
-            body["update"]["notes"] = shown.notes
-        if link.takes_requests(device):
+        # the version available, and the requests that the device takes; from 1.23, by the
+        # version of its latest session, or of its latest hello while it is required.
+        given = link.given_by(device, shown.required)
+        body["update"] = {"required": shown.required}
+        if device.update is not None and link.gives_update(given):
+            body["update"] |= device.update.fields()
+            if shown.notes is not None:
+                body["update"]["notes"] = shown.notes
+        if link.takes_requests(device, given):
             body["update"]["actions"] = list(ACTIONS)
     if shown.drop_in and device.drop_in is not None:
-        # The app API 1.17: while the service allows Drop In, from a device that takes them.
+        # The app API 1.17: while the service allows Drop In, from a device that takes them,
+        # by the version of its latest session from 1.23.
         body["drop_in"] = {"on": device.drop_in, "allowed": device.privacy_allowed}
     if link.opens_setup(device):
-        # The app API 1.19: from a device whose latest hello is of the cloud link 3.16 or
-        # later and carries setup, as it last reported it, but in a session of 3.15 that such
-        # a hello resumes, where the registry forgets it (docs/decisions/0026).
+        # The app API 1.19: from a device that opens set-up on request, as it last reported
+        # it, by the version of its latest session from 1.23.
         body["setup"] = {"open": device.setup}
     body["connected"] = shown.connected
     body["create_time"] = instant(device.create_time)

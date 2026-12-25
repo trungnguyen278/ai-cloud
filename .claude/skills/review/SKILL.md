@@ -90,6 +90,7 @@ The linters and the tests the README lists, as CI runs them. A failing check is 
 - A test of a fallback's rule tells it from the rules that it could be mistaken for: the blank first answer of a home whose name was blank too took the same word under the app API 1.14's rule and 1.15's. Its fixture differs in each thing that a rule could read: the home was renamed since, and its languages are not the account's.
 - A parameter that takes a list of text refuses a bare `str`, which is a list of its characters, and passes the type checker: `Catalog(catalogs, "vi")` read `v` and `i`, and answered in English.
 - A message that steers a provider's model, such as one that stops it, sets every field that changes what the provider does, never the SDK's default: Google's `send_client_content` sends `turn_complete` true unless told otherwise, which starts a generation, and so would have restarted the answer that ADR-0017 meant to stop (#65's re-check).
+- What the app reads of a device's reports goes by the version of the session that carried them, which a resume keeps (`session_link`), not by its latest `hello`'s, but while the device is `required` and has no session: a `hello` that resumes an older session names fields that nothing in the session can correct (ai-platform's ADR-0035).
 
 ### Security and privacy
 
@@ -132,6 +133,7 @@ The linters and the tests the README lists, as CI runs them. A failing check is 
 - What is stored after a check of another module, such as a challenge after the person's role, is checked again once stored: a deletion between the two would leave it behind.
 - A module that forgets what another's deletion took locks none of that module's rows: it first deletes the rows that every change in flight holds, such as its challenges. Read Committed then makes it wait for those changes, and its next statement sees what they added. Tests run both orders: a change in flight, and one that comes after.
 - What two tasks of a replica both work through, such as the ends that a session and the check both keep, is taken an item at a time (`pop`) before the `await` that keeps it, and given back if that fails: both walked one copy of the ends, kept one twice, and the second `del` raised `KeyError`, which ended the check's loop for good (#75's CI). It is given back on any exception, and a cancel is raised again: `CancelledError` is no `Exception`, and a session's task, cancelled as its device left mid-write, lost the end (#75's review). A test cancels it mid-write.
+- A timer of the event loop, `call_at` or `call_later`, may run its callback up to the clock's resolution before its deadline: the callback acts on what it was set for, such as forgetting the request whose asker stops waiting, and never compares the clock with that deadline, which would find it not yet due and never look again.
 
 ### Domain events (docs/decisions/0009-domain-events.md)
 
@@ -177,6 +179,9 @@ The linters and the tests the README lists, as CI runs them. A failing check is 
 - Every example at the pin is in its protocol's inventory (`tests/examples.py`): replayed by the test that it names, or left out with the reason, beside the test that would replay it. A pin that brings an example fails the inventory until it is one or the other.
 - A replay sends what an example leaves out where it says "and so on", by the rule that the example gives, and each of a device's messages once the one before is handled: `update.json`'s progress, sent at once, overflowed the session's backlog.
 - A test calls the name that its paths are served at (`entry/hosts.py`): the api's for `/app/`, the devices' for `/device/`, the public pages' for the rest. Starlette's `TestClient` takes it as `base_url`, but its `websocket_connect` does not, and sends `testserver`, which the cloud refuses: a WebSocket test gives a whole `ws://<name>/...` address. A served cloud's connection goes to `127.0.0.1` with the name as its `Host` (websockets' `connect(..., host=...)`).
+- A test that a session goes on asks the session itself, its `ending` or a resume after it, never a reply alone: a pong already read crossed the `bye` `newer_version` that a session of the hello's version, taken as older, got at its first ping, and two pongs passed.
+- A check that the service makes before it relays, such as an update request by the session's version, is tested where nothing after it refuses the same: the session's own `unsupported` answered as the service did while the device was connected, so the test asks once it is gone, where only the service answers `device_unsupported`.
+- A test of a resumed session older than both sides pings once, then reads its pong and the `bye` `newer_version`: a helper that pings until all is handled, such as `handled()`, meets the `bye` and reads a message without `received`.
 
 ### The deployment (deploy/)
 

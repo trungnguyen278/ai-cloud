@@ -117,7 +117,7 @@ NEWEST = {
     ),
     DEVICES.schema: (
         ["alembic_version", "challenges", "devices", "idempotency_keys", "keys"],
-        "devices_0010",
+        "devices_0011",
     ),
     UPDATES.schema: (["alembic_version", "link_lowests", "software_lowests"], "updates_0001"),
     DROP_INS.schema: (["alembic_version", "drop_ins", "outbox", "switch"], "drop_ins_0004"),
@@ -890,6 +890,49 @@ def test_the_choices_that_the_kept_reports_hold_are_their_owners(
     )
     # The report stays the app's, and the ETag with it.
     assert kept == {ids[name]: (*chosen, report, 3) for name, (report, chosen) in reports.items()}
+
+
+def test_a_kept_device_s_session_is_its_link_as_far_as_the_cloud_speaks(
+    fresh: str, settings: DatabaseSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A device kept before its session had a column last spoke the version of its link, held
+    to the most the cloud spoke then: 3.16. Two rows a batch, so that they take several."""
+    monkeypatch.setattr(database, "MIGRATION_BATCH", 2)
+    links: dict[str, tuple[tuple[int, int] | None, tuple[int | None, int | None]]] = {
+        "spoken": ((3, 16), (3, 16)),
+        "newer": ((3, 18), (3, 16)),
+        "older": ((3, 14), (3, 14)),
+        "oldest": ((3, 0), (3, 0)),
+        "none": (None, (None, None)),
+    }
+    ids = {name: uuid.uuid4() for name in links}
+    moment = datetime.now(UTC)
+
+    def rows(connection: Connection) -> None:
+        for name, (link, _) in links.items():
+            _insert(
+                connection,
+                "devices.devices",
+                id=ids[name],
+                home_id=uuid.uuid4(),
+                create_time=moment,
+                version=3,
+                link_major=None if link is None else link[0],
+                link_minor=None if link is None else link[1],
+            )
+
+    _kept_at(fresh, settings, [(DEVICES, "devices_0010", rows)])
+    asyncio.run(migrate(fresh, settings))
+    kept = _rows(
+        fresh,
+        settings,
+        "SELECT id, session_major, session_minor, link_major, link_minor, version"
+        " FROM devices.devices",
+    )
+    # The link stays as it was, and the ETag with it.
+    assert kept == {
+        ids[name]: (*session, *(link or (None, None)), 3) for name, (link, session) in links.items()
+    }
 
 
 def test_a_revision_is_written_from_what_the_tables_lack(

@@ -63,7 +63,7 @@ from ai_cloud.devices.api import (
     RELAY_RATE_PREFIX,
     consumers,
 )
-from ai_cloud.devices.domain.link import DROP_IN_MINOR, SETUP_MINOR
+from ai_cloud.devices.domain.link import DROP_IN_MINOR, SETUP_MINOR, carried
 from ai_cloud.devices.domain.requests import (
     CONFIGURE,
     Answered,
@@ -1482,20 +1482,26 @@ async def test_a_session_before_3_8_keeps_no_updates_from_device_changed(cloud) 
         assert (await shown(cloud, tokens, home, device))["update"] == {"required": False}
 
 
+STABLE_ONLY = {"channel": "stable"}
+
+
 @pytest.mark.parametrize(
-    ("lowest", "said"),
+    ("lowest", "said", "given"),
     [
-        pytest.param(("set_software", "robot", "concept-v0", "0.5.0"), {}, id="software"),
-        pytest.param(("set_link", "3.8"), {"protocol": "3.7"}, id="link"),
+        pytest.param(
+            ("set_software", "robot", "concept-v0", "0.5.0"), {}, STABLE_ONLY, id="software"
+        ),
+        pytest.param(("set_link", "3.8"), {"protocol": "3.7"}, {}, id="link"),
         pytest.param(
             ("set_software", "robot", "concept-v0", "0.0.1"),
             {"device": {"kind": "robot", "model": "concept-v0", "software": "v0.4.0"}},
+            STABLE_ONLY,
             id="software that SemVer cannot read",
         ),
     ],
 )
 async def test_a_device_below_the_lowest_is_told_to_update_and_the_app_sees_it(
-    cloud, lowest: tuple[str, ...], said: dict[str, Any]
+    cloud, lowest: tuple[str, ...], said: dict[str, Any], given: dict[str, Any]
 ) -> None:
     tokens, home, device = await registered(cloud)
     method, *arguments = lowest
@@ -1506,10 +1512,11 @@ async def test_a_device_below_the_lowest_is_told_to_update_and_the_app_sees_it(
             await link.say(hello(update={"channel": "stable"}, **said))
             assert await link.hear() == {"type": "bye", "reason": "update_required"}
             assert await link.ended() == 1000
-        # What its hello said is kept, as any other's.
+        # What its hello said is kept, as any other's, and its update fields are given by
+        # it, from a hello of 3.8 or later (the app API 1.23, Reading a home's devices).
         seen = await shown(cloud, tokens, home, device)
         assert seen["connected"] is False
-        assert seen["update"] == {"required": True, "channel": "stable"}
+        assert seen["update"] == {"required": True, **given}
         assert seen["model"] == "concept-v0"
         # Lowered, it is no longer required, and the device connects.
         async with kept(cloud) as updates:
@@ -1520,6 +1527,76 @@ async def test_a_device_below_the_lowest_is_told_to_update_and_the_app_sees_it(
         assert (await shown(cloud, tokens, home, device))["update"]["required"] is False
         async with linked(url, await token(cloud, device)) as link:
             await link.open(**said)
+
+
+@pytest.mark.parametrize("minor", [7, 8])
+async def test_the_app_gives_a_device_s_update_by_its_latest_session(cloud, minor: int) -> None:
+    """A device of 3.9 that resumes a session of before, which a cloud of before began: its
+    update fields from a session of 3.8, and its actions from one of 3.9, so that the app
+    asks it nothing that its session cannot carry, until its new session (the app API 1.23,
+    Reading a home's devices; the cloud link 3.18)."""
+    tokens, home, device = await registered(cloud)
+    path = f"/app/v1/homes/{home['id']}/devices/{device.id}"
+    record = f"{SESSION_PREFIX}{device.id}"
+    said = {"protocol": "3.9", "update": STABLE_ONLY}
+
+    async def parked() -> bool:
+        return await cloud.redis("HGET", record, "owner") == b""
+
+    async with served(cloud) as url:
+        async with linked(url, await token(cloud, device)) as link:
+            answer = await link.open(**said)
+        await until(parked)
+        # As a cloud of before kept it.
+        await cloud.redis("HSET", record, "minor", str(minor))
+        async with linked(url, await token(cloud, device)) as link:
+            await link.say(resuming(answer, 0, **said))
+            resumed = await link.hear()
+            assert (resumed["resumed"], resumed["protocol"]) == (True, f"3.{minor}")
+            given = STABLE_ONLY if minor >= 8 else {}
+            assert (await shown(cloud, tokens, home, device))["update"] == {
+                "required": False,
+                **given,
+            }
+            configuring = asked(cloud, tokens, path, "configureUpdates", {"automatic": True})
+            problem(await configuring, 409, "device_unsupported")
+            await link.say({"type": "ping", "received": 0})
+            assert await link.hear() == {"type": "pong", "received": 0}
+            assert await link.hear() == {"type": "bye", "reason": "newer_version"}
+        presence = f"{PRESENCE_PREFIX}{device.id}"
+
+        async def gone() -> bool:
+            return await cloud.redis("EXISTS", presence) == 0
+
+        # Gone, it still takes none, by its latest session: the cloud says so before whether
+        # it is connected (Updating a device).
+        await until(gone)
+        configuring = asked(cloud, tokens, path, "configureUpdates", {"automatic": True})
+        problem(await configuring, 409, "device_unsupported")
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open(**said)
+            assert (await shown(cloud, tokens, home, device))["update"] == {
+                "required": False,
+                **STABLE_ONLY,
+                "actions": ACTIONS,
+            }
+
+
+async def test_while_required_a_device_s_update_is_given_by_its_latest_hello(cloud) -> None:
+    """A required device has no session: its update fields and actions follow its latest
+    hello, which the cloud refused and keeps (the app API 1.23, Reading a home's devices)."""
+    tokens, home, device = await registered(cloud)
+    async with served(cloud) as url:
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open(protocol="3.8", update=STABLE_ONLY)
+        assert "actions" not in (await shown(cloud, tokens, home, device))["update"]
+        async with kept(cloud) as updates:
+            await updates.set_software("robot", "concept-v0", "0.5.0")
+        async with linked(url, await token(cloud, device)) as link:
+            await link.say(hello(protocol="3.9", update=STABLE_ONLY))
+            assert await link.hear() == {"type": "bye", "reason": "update_required"}
+        seen = await shown(cloud, tokens, home, device)
+        assert seen["update"] == {"required": True, **STABLE_ONLY, "actions": ACTIONS}
 
 
 async def test_a_raised_lowest_ends_the_sessions_it_refuses(make_cloud) -> None:
@@ -2392,28 +2469,21 @@ async def given(cloud: Cloud, url: str, device: Device, drop_in: dict[str, Any])
     return answer.get("choices", {}).get("drop_in")
 
 
-async def test_a_device_gets_back_the_drop_in_that_the_registry_keeps(cloud) -> None:
-    """Whatever the switch: the device never learns of it (ADR-0027, decision 6)."""
+async def test_a_device_gets_back_no_drop_in_setting(cloud) -> None:
+    """The cloud keeps no Drop In setting to give back, and gives none, whatever the switch:
+    a device that loses its data starts from off (the cloud link 3.18, Drop In; PRIV-1). The
+    app sees the setting as the device last reported it, its default or not."""
     tokens, home, device = await registered(cloud)
+    await turned(cloud, True)
     async with served(cloud) as url:
-        # Nothing kept, and a default is never taken for the owner's.
-        assert await given(cloud, url, device, OFF_BY_DEFAULT) is None
         assert await given(cloud, url, device, {"on": True}) is None
-        assert await given(cloud, url, device, OFF_BY_DEFAULT) == {"on": True}
-        # A device.changed reports the owner's as well.
+        assert await given(cloud, url, device, OFF_BY_DEFAULT) is None
+        assert (await shown(cloud, tokens, home, device))["drop_in"]["on"] is False
         async with linked(url, await token(cloud, device)) as link:
-            await link.open(protocol="3.15", device=ROBOT, drop_in={"on": True})
-            await link.say({"type": "device.changed", "seq": 1, "drop_in": {"on": False}})
+            await link.open(protocol="3.15", device=ROBOT, drop_in={"on": False})
+            await link.say({"type": "device.changed", "seq": 1, "drop_in": {"on": True}})
             await handled(link, 1)
-        await turned(cloud, True)
-        assert await given(cloud, url, device, OFF_BY_DEFAULT) == {"on": False}
-        # Forgotten with the registration.
-        removed = await cloud.http.delete(
-            f"/app/v1/homes/{home['id']}/devices/{device.id}", headers=bearer(tokens)
-        )
-        assert removed.status_code == 204
-        await cloud.add_device(tokens, home, device)
-        assert "drop_in" not in await shown(cloud, tokens, home, device)
+        assert (await shown(cloud, tokens, home, device))["drop_in"]["on"] is True
         assert await given(cloud, url, device, OFF_BY_DEFAULT) is None
 
 
@@ -2441,11 +2511,21 @@ async def test_a_session_of_3_14_resumed_at_3_15_is_sent_no_drop_in_change(cloud
             await link.say(resuming(answer, 0, **said))
             resumed = await link.hear()
             assert (resumed["resumed"], resumed["protocol"]) == (True, f"3.{DROP_IN_MINOR - 1}")
+            # The registry holds none of the hello's drop_in, which nothing in the session
+            # could correct (the cloud link 3.18, A resuming hello).
+            assert "drop_in" not in await shown(cloud, tokens, home, device)
             turning = asked(cloud, tokens, path, "configureDropIn", {"on": True})
             problem(await turning, 409, "drop_in_unavailable")
-            # The next message that the device hears answers its own.
+            # The next message that the device hears answers its own; then the session, below
+            # both sides, ends once quiet (A session older than both sides).
             await link.say({"type": "ping", "received": 0})
             assert await link.hear() == {"type": "pong", "received": 0}
+            assert await link.hear() == {"type": "bye", "reason": "newer_version"}
+        # Its new session, of 3.15, takes it.
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open(**said)
+            seen = await shown(cloud, tokens, home, device)
+            assert seen["drop_in"] == {"on": False, "allowed": False}
 
 
 # Opening set-up (the app API 1.19, the cloud link 3.16).
@@ -2560,24 +2640,59 @@ async def test_a_session_of_3_15_resumed_at_3_16_shows_no_setup(cloud) -> None:
             assert (resumed["resumed"], resumed["protocol"]) == (True, f"3.{SETUP_MINOR - 1}")
             assert "setup" not in await shown(cloud, tokens, home, device)
             problem(await asked(cloud, tokens, path, "openSetup", None), 409, "device_unsupported")
-            # A change that would say set-up is open is not read at 3.15.
+            # A change that would say set-up is open is not read at 3.15. The device's first
+            # ping follows it, and the session, below both sides, ends once quiet (the cloud
+            # link 3.18, A session older than both sides).
             await link.say({"type": "device.changed", "seq": 1, "setup": {"open": True}})
-            await handled(link, 1)
+            await link.say({"type": "ping", "received": 0})
+            assert (await link.hear())["type"] == "pong"
+            assert await link.hear() == {"type": "bye", "reason": "newer_version"}
             assert "setup" not in await shown(cloud, tokens, home, device)
+        # Its new session, of 3.16, reports it.
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open(**said)
+            assert (await shown(cloud, tokens, home, device))["setup"] == {"open": False}
 
 
-async def test_setup_is_forgotten_under_the_registration_that_the_session_holds(cloud) -> None:
-    """Never under another of the same device, which a session of its own describes, as each
-    write of a session is (ADR-0026)."""
+@pytest.mark.parametrize(
+    ("minor", "kept"),
+    [
+        pytest.param(16, (True, "beta", False, True, True), id="3.16"),
+        pytest.param(15, (True, "beta", False, True, None), id="3.15"),
+        pytest.param(14, (True, "beta", False, None, None), id="3.14"),
+        pytest.param(7, (False, None, None, None, None), id="3.7"),
+    ],
+)
+async def test_a_session_is_kept_with_what_it_carries_of_the_reports(
+    cloud, minor: int, kept: tuple[Any, ...]
+) -> None:
+    """Its version, and none of the reports that a device.changed of it cannot carry: update
+    before 3.8, with the owner's update choices, drop_in before 3.15 and setup before 3.16
+    (the cloud link 3.18, A resuming hello; ai-platform's ADR-0035, decision 1). Never under
+    another registration of the same device, which a session of its own describes, as each
+    write of a session is."""
     _, _, device = await registered(cloud)
-    reads = "SELECT create_time, setup_open FROM devices.devices WHERE id = :id"
-    await cloud.sql("UPDATE devices.devices SET setup_open = true WHERE id = :id", id=device.id)
-    [[made, _]] = await cloud.sql(reads, id=device.id)
+    reads = (
+        "SELECT create_time, session_major, session_minor, update_report IS NOT NULL AS reported,"
+        " chosen_channel, chosen_automatic, drop_in, setup_open FROM devices.devices"
+        " WHERE id = :id"
+    )
+    reported = (
+        "UPDATE devices.devices SET update_report = '{}', chosen_channel = 'beta',"
+        " chosen_automatic = false, drop_in = true, setup_open = true WHERE id = :id"
+    )
+    await cloud.sql(reported, id=device.id)
+    [[made, *_]] = await cloud.sql(reads, id=device.id)
+    held = (True, "beta", False, True, True)
     engine = create_engine(cloud.database, cloud.settings.database, "ai-cloud tests")
     try:
-        for registration, kept in ((made - timedelta(seconds=1), True), (made, None)):
+        for registration, link, left in (
+            (made - timedelta(seconds=1), (None, None), held),
+            (made, (3, minor), kept),
+        ):
             async with PostgresStore(engine).transaction() as store:
-                await store.forget_setup(device.id, registration)
-            assert (await cloud.sql(reads, id=device.id))[0].setup_open is kept
+                await store.keep_session(device.id, registration, (3, minor), carried(minor))
+            [row] = await cloud.sql(reads, id=device.id)
+            assert tuple(row)[1:] == (*link, *left)
     finally:
         await engine.dispose()

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-"""The control channel's session, as the cloud link 3.16 has it, without I/O
+"""The control channel's session, as the cloud link 3.16 has it, with 3.18's rules for a
+resumed session of an older version and for the Drop In setting, without I/O
 (platform/protocols/cloud/README.md: The control channel, Staying connected, Resuming a
 session, Messages, The session, Errors, Updates, Update notices, Update requests, A device
 that lost its data, Update required, Drop In, Opening set-up).
@@ -13,7 +14,12 @@ A frame that has no number for an error to answer ends the session (Messages, Va
 
 A session outlives its connection: a hello that names it resumes it, under the terms that
 its first hello set, with what each side sent after the other's ``received`` sent again
-(Resuming a session; docs/decisions/0013-resuming-sessions.md).
+(Resuming a session; docs/decisions/0013-resuming-sessions.md). It keeps its version, which a
+cloud of before may have begun below the hello's: the cloud then holds none of a field that a
+device.changed of that version cannot carry, ``update`` before 3.8, ``drop_in`` before 3.15
+and ``setup`` before 3.16 (``carried``), and ends the session once quiet, from the device's
+first ping, with ``bye`` ``newer_version``, for one of the newer version (The session, hello:
+A resuming hello; ai-platform's ADR-0035, decisions 1 and 3).
 
 The cloud refuses a hello below the lowest version that it allows, of the link or of the
 device's software, with ``bye`` ``update_required``, and keeps what the device said it is and
@@ -28,9 +34,9 @@ the cloud's own (``CHANNELS_MINOR``, ``CHOICES_MINOR``).
 A device's report of its updates names the choices that it holds only as its defaults, since
 3.12. The cloud keeps those that it does not name, its owner's, apart from the report, and its
 hello gives them back to a device whose hello names them (A device that lost its data;
-ai-platform's ADR-0023). So it does with a device's Drop In setting, since 3.15, which the
-device reports in ``drop_in``, and which the cloud keeps as its owner's unless the device names
-it a ``default`` (Drop In; ai-platform's ADR-0027, decision 2).
+ai-platform's ADR-0023). It keeps no Drop In setting to give back, since 3.18: a device that
+loses its data starts from off, for a turn-off on it may never have reached the cloud (Drop
+In; ai-platform's ADR-0035, decision 2).
 
 A device that opens set-up on request says whether set-up is open on it in ``setup``, since
 3.16, which the cloud keeps as it last reported it, and relays the app's request to open it
@@ -49,9 +55,9 @@ from uuid import UUID
 
 from ai_cloud.devices.domain.model import (
     Allowed,
+    Carried,
     Description,
     Device,
-    DropIn,
     Kept,
     Reported,
     UpdateReport,
@@ -79,8 +85,8 @@ CHANNELS_MINOR = 9
 # An update's defaults, and the hello's choices: "a report of a session below 3.12 names
 # nothing", and the choices go "in a session of 3.12 or later" (A device that lost its data).
 CHOICES_MINOR = 12
-# A device's drop_in, drop_in.configure, and the hello's choices' drop_in: a hello "which a
-# cloud of before ignores", and the rest "only in a session of 3.15 or later" (Drop In).
+# A device's drop_in and drop_in.configure: a hello "which a cloud of before ignores", and the
+# rest "only in a session of 3.15 or later" (Drop In).
 DROP_IN_MINOR = 15
 # A device's setup and setup.open: a hello "which a cloud of before ignores", a device.changed
 # "in a session of 3.16 or later", and setup.open "only in a session of 3.16 or later, to a
@@ -144,6 +150,10 @@ class Bye(StrEnum):
     # The device needs an update: its version of the link, or its software, is below the
     # lowest that the cloud allows (Update required).
     UPDATE_REQUIRED = "update_required"
+    # The session, resumed, is of a version below both the cloud's and the device's: the cloud
+    # ends it once quiet, for a new session of the newer version (The session, hello: A
+    # session older than both sides). Since 3.18.
+    NEWER_VERSION = "newer_version"
 
 
 class EndReason(StrEnum):
@@ -262,8 +272,8 @@ class DeviceHello:
     allowed_classes: tuple[str, ...]
     # Its updates, if it updates itself: since 3.8.
     update: UpdateReport | None
-    # Its Drop In setting, if it takes Drop Ins: since 3.15.
-    drop_in: DropIn | None
+    # Whether its Drop In is on, if it takes Drop Ins: since 3.15.
+    drop_in: bool | None
     # Whether set-up is open on it, if it opens set-up on request: since 3.16.
     setup: bool | None
     # The conversation it is in, if it is in one.
@@ -485,7 +495,7 @@ def read_hello(first: Message, schema: Schema) -> DeviceHello | Bye | Unanswerab
         languages=tuple(message["languages"]),
         allowed_classes=tuple(message["allowed_classes"]),
         update=None if update is None else read_update(update, minor),
-        drop_in=None if drop_in is None else DropIn.read(drop_in),
+        drop_in=None if drop_in is None else drop_in["on"],
         setup=None if setup is None else setup["open"],
         conversation=None if conversation is None else UUID(conversation),
         conversations=message["conversations"] and LIVEKIT in message["media"],
@@ -511,36 +521,58 @@ def read_update(update: Mapping[str, Any], minor: int) -> UpdateReport:
     return report if minor >= CHOICES_MINOR else replace(report, defaults=frozenset())
 
 
-def takes_requests(device: Device) -> bool:
-    """Whether ``device`` takes its owner's update requests: its latest hello is of the cloud
-    link 3.9 or later, which carries them, and it updates itself, which its ``update`` says
-    (Update requests; the app API 1.11, Reading a home's devices: actions)."""
-    return (
-        device.link is not None
-        and device.link >= (MAJOR, CHANNELS_MINOR)
-        and device.update is not None
+def carried(minor: int) -> Carried:
+    """What a session of version ``minor`` carries of a device's reports: a field from the
+    minor whose device.changed carries it (The session, hello: A resuming hello; ai-platform's
+    ADR-0035, decision 1)."""
+    return Carried(
+        update=minor >= UPDATE_MINOR, drop_in=minor >= DROP_IN_MINOR, setup=minor >= SETUP_MINOR
     )
+
+
+def given_by(device: Device, required: bool) -> tuple[int, int] | None:
+    """The version of the cloud link by which the app API gives ``device``'s update fields and
+    ``actions``: that of its latest session, or, while it is ``required``, and so has no
+    session, that of its latest hello, which the cloud keeps when it refuses it (the app API
+    1.23, Reading a home's devices; ai-platform's ADR-0035, decision 4)."""
+    return device.link if required else device.session_link
+
+
+def gives_update(link: tuple[int, int] | None) -> bool:
+    """Whether the app API gives a device's update fields, of those that it reports, by
+    ``link`` (``given_by``): one of the cloud link 3.8 or later (the app API 1.23, Reading a
+    home's devices: update)."""
+    return link is not None and link >= (MAJOR, UPDATE_MINOR)
+
+
+def takes_requests(device: Device, link: tuple[int, int] | None) -> bool:
+    """Whether ``device`` takes its owner's update requests, by ``link``: that of its latest
+    session when the cloud relays one, or ``given_by``'s when the app API names them in
+    ``actions``. It is of the cloud link 3.9 or later, which carries them, and the device
+    updates itself, which its ``update`` says (Update requests; the app API 1.23, Reading a
+    home's devices: actions)."""
+    return link is not None and link >= (MAJOR, CHANNELS_MINOR) and device.update is not None
 
 
 def takes_drop_ins(device: Device) -> bool:
     """Whether ``device`` takes Drop Ins, and its owner's changes of their setting: its latest
-    hello is of the cloud link 3.15 or later, and carries ``drop_in`` (Drop In; the app API
-    1.17, Reading a home's devices: drop_in)."""
+    session is of the cloud link 3.15 or later, and its latest hello carries ``drop_in``
+    (Drop In; the app API 1.23, Reading a home's devices: drop_in)."""
     return (
-        device.link is not None
-        and device.link >= (MAJOR, DROP_IN_MINOR)
+        device.session_link is not None
+        and device.session_link >= (MAJOR, DROP_IN_MINOR)
         and device.drop_in is not None
     )
 
 
 def opens_setup(device: Device) -> bool:
-    """Whether ``device`` opens set-up on request: its latest hello is of the cloud link 3.16
-    or later, and carries ``setup`` (Opening set-up; the app API 1.19, Reading a home's
-    devices: setup), but in a session of 3.15 that such a hello resumes, where the registry
-    forgets the hello's ``setup``, since nothing in that session can update it, and the
-    session refuses setup.open (docs/decisions/0026-setup-in-an-older-session.md)."""
+    """Whether ``device`` opens set-up on request: its latest session is of the cloud link
+    3.16 or later, and its latest hello carries ``setup`` (Opening set-up; the app API 1.23,
+    Reading a home's devices: setup)."""
     return (
-        device.link is not None and device.link >= (MAJOR, SETUP_MINOR) and device.setup is not None
+        device.session_link is not None
+        and device.session_link >= (MAJOR, SETUP_MINOR)
+        and device.setup is not None
     )
 
 
@@ -567,16 +599,13 @@ def cloud_hello(
 ) -> dict[str, Any]:
     """The cloud's hello in the session ``session`` of version ``minor``: a new one, or one
     resumed after the device's message ``received``. It gives the device back its owner's
-    ``choices``, if there are any: those of its updates in a session of 3.12 or later, and its
-    Drop In setting in one of 3.15 or later. The cloud holds conversations in a session of
-    3.15 or later, where it opens Drop Ins, and subscribes to no event: a resumed session
-    keeps them as they were, as its version keeps them."""
+    ``choices`` of its updates, if there are any, in a session of 3.12 or later, and no Drop In
+    setting, since 3.18 (Drop In). The cloud holds conversations in a session of 3.15 or
+    later, where it opens Drop Ins, and subscribes to no event: a resumed session keeps them as
+    they were, as its version keeps them."""
     given: dict[str, Any] = {}
-    if choices is not None:
-        if minor >= CHOICES_MINOR and (update := choices.update.fields()):
-            given["update"] = update
-        if minor >= DROP_IN_MINOR and choices.drop_in is not None:
-            given["drop_in"] = {"on": choices.drop_in}
+    if choices is not None and minor >= CHOICES_MINOR and (update := choices.update.fields()):
+        given["update"] = update
     said: dict[str, Any] = {
         "type": "hello",
         "protocol": f"{MAJOR}.{minor}",
