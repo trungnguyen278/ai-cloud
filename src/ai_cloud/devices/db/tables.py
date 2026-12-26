@@ -26,6 +26,7 @@ from sqlalchemy import (
 )
 
 from ai_cloud.shared.database import Migrations, metadata
+from ai_cloud.shared.events import Outbox
 
 SCHEMA = "devices"
 
@@ -152,6 +153,9 @@ idempotency_keys = Table(
     # The worker's sweep forgets those older than idempotency_retention, by this index.
     Column("create_time", DateTime(timezone=True), nullable=False, index=True),
 )
+
+# What happened to them, for the worker (docs/decisions/0009-domain-events.md).
+OUTBOX = Outbox(tables)
 
 MIGRATIONS = Migrations(
     schema=SCHEMA, metadata=tables, directory=Path(__file__).parent / "migrations"

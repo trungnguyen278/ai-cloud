@@ -24,6 +24,7 @@ from lowests import Lowests
 from records import Held, Records
 from releases import Releases, example
 
+from ai_cloud.devices.domain.conversations import Opened, Refused, Requested
 from ai_cloud.devices.domain.errors import (
     DeviceTimedOut,
     RateLimited,
@@ -31,6 +32,7 @@ from ai_cloud.devices.domain.errors import (
     Unavailable,
 )
 from ai_cloud.devices.domain.link import (
+    CONVERSATION_START,
     DROP_IN_MINOR,
     MINOR,
     NOT_FIRST,
@@ -38,6 +40,7 @@ from ai_cloud.devices.domain.link import (
     SETUP_MINOR,
     Claim,
     Closed,
+    Code,
     Record,
 )
 from ai_cloud.devices.domain.model import (
@@ -51,9 +54,11 @@ from ai_cloud.devices.domain.model import (
     TokenHolder,
     UpdateReport,
 )
+from ai_cloud.devices.domain.model import Held as HeldConversation
 from ai_cloud.devices.domain.requests import (
     INSTALL,
     Answered,
+    ConversationStart,
     DeviceRequest,
     Relayed,
     Replied,
@@ -1583,6 +1588,11 @@ REPLAYED = {
     "leave.json": HERE + "test_the_leave_example_runs_as_it_says",
     "lost-data.json": HERE + "test_the_lost_data_example_runs_as_it_says",
     "resume.json": HERE + "test_the_resume_example_runs_as_it_says",
+    "conversation.json": HERE + "test_the_conversation_example_runs_as_it_says",
+    "resume-after-idle.json": HERE + "test_the_resume_after_idle_example_runs_as_it_says",
+    "resume-in-conversation.json": (
+        HERE + "test_the_resume_in_conversation_example_runs_as_it_says"
+    ),
     "resume-older-version.json": HERE + "test_the_resume_older_version_example_runs_as_it_says",
     "resume-older-drop-in.json": HERE + "test_the_resume_older_drop_in_example_runs_as_it_says",
     "takeover.json": HERE + "test_the_takeover_example_runs_as_it_says",
@@ -1595,16 +1605,12 @@ REPLAYED = {
     "drop-in.json": "drop_ins/test_drop_ins.py::test_the_drop_in_examples_run_as_they_say",
     "setup-open.json": HERE + "test_the_setup_open_example_runs_as_it_says",
 }
-CONVERSATIONS = (
-    "The cloud holds no conversations yet: it answers conversation.request with unavailable "
-    "(links.py), and this example's conversation comes with the module that holds them."
-)
 # The examples whose parts the cloud does not take, and why.
 LEFT_OUT = {
-    "conversation.json": CONVERSATIONS,
-    "reminder.json": CONVERSATIONS,
-    "resume-after-idle.json": CONVERSATIONS,
-    "resume-in-conversation.json": CONVERSATIONS,
+    "reminder.json": (
+        "The cloud opens no conversation of its own, and keeps no budget, yet: they come with "
+        "the reminders and the metering (docs/decisions/0003-conversation-pipeline.md)."
+    ),
     "session.json": (
         "The cloud makes no MCP calls and takes no events: they come with the modules that "
         "make and take them (links.py)."
@@ -3098,10 +3104,7 @@ async def test_the_update_requests_example_runs_as_it_says() -> None:
             assert store.reports[-1] == UpdateReport.read(run.device(answer)["update"])
 
     async def hello_on(channel: Channel, index: int) -> None:
-        # The example's cloud holds conversations, which this one does not: its hello says so.
-        said = await channel.hear()
-        assert said["conversations"] is False
-        run.check(said | {"conversations": True}, index)
+        run.check(await channel.hear(), index)
 
     async with running(replica, heard=bus):
         serving = asyncio.create_task(replica.serve(first, opening))  # type: ignore[arg-type]
@@ -3459,9 +3462,7 @@ async def test_the_lost_data_example_runs_as_it_says() -> None:
     assert "choices" not in await answered_hello(replica, opening, hello_3_12(chosen))
     channel = Channel()
     serving, said = await opened(replica, opening, channel, run.device(0))
-    # The example's cloud holds conversations, which this one does not.
-    assert said["conversations"] is False
-    run.check(said | {"conversations": True}, 1)
+    run.check(said, 1)
     channel.say(run.device(2))
     await handled(channel, 1)
     assert store.reports == [UpdateReport.read(run.device(2)["update"])]
@@ -3482,8 +3483,7 @@ async def test_the_fallback_example_runs_as_it_says() -> None:
     channel = Channel()
     async with running(replica, heard=bus):
         serving, said = await opened(replica, held(store), channel, run.device(0))
-        assert said["conversations"] is False
-        run.check(said | {"conversations": True}, 1)
+        run.check(said, 1)
         asking = asked(replica, channel, run.cloud(2))
         run.check(await channel.hear(), 2)
         channel.say(run.device(3))
@@ -3534,9 +3534,7 @@ async def test_the_update_example_runs_as_it_says() -> None:
     opening = held(store)
     channel = Channel()
     serving, said = await opened(replica, opening, channel, run.device(0))
-    # The example's cloud holds conversations, which this one does not.
-    assert said["conversations"] is False
-    run.check(said | {"conversations": True}, 1)
+    run.check(said, 1)
     changes = [index for index, step in enumerate(run.steps) if "seq" in step["message"]]
     for index in changes:
         # One at a time, as a device sends them over minutes.
@@ -3550,7 +3548,7 @@ async def test_the_update_example_runs_as_it_says() -> None:
     # Its next session names the new version, and no install.
     second = Channel()
     serving, said = await opened(replica, opening, second, run.device(bye + 1))
-    run.check(said | {"conversations": True}, bye + 2)
+    run.check(said, bye + 2)
     second.gone()
     await serving
 
@@ -3569,9 +3567,7 @@ async def test_the_update_hello_example_runs_as_it_says() -> None:
     run.sessions[run.steps[0]["message"]["resume"]["session"]] = str(uuid.uuid7())
     channel = Channel()
     serving, said = await opened(replica, opening, channel, run.device(0))
-    # The example's cloud holds conversations, which this one does not.
-    assert said["conversations"] is False
-    run.check(said | {"conversations": True}, 1)
+    run.check(said, 1)
     # As the registry keeps it and the app reads it: the download, without a percentage.
     [described] = store.described
     assert described is not None and described.fields() == run.device(0)["update"]
@@ -3789,9 +3785,7 @@ async def test_the_resume_older_version_example_runs_as_it_says() -> None:
     run.sessions[first["resume"]["session"]] = session
     channel = Channel()
     serving, said = await opened(replica, opening, channel, run.device(0))
-    # The example's cloud holds conversations, which this one does not.
-    assert said["conversations"] is False
-    run.check(said | {"conversations": True}, 1)
+    run.check(said, 1)
     assert store.chosen[opening.device_id] == Choices("stable", False)
     channel.say(run.device(2))
     # Its first ping, which the example leaves out, comes after: the session, of 3.11, is
@@ -3826,7 +3820,6 @@ async def test_the_drop_in_example_s_setting_runs_as_it_says() -> None:
     channel = Channel()
     async with running(replica, heard=bus):
         serving, said = await opened(replica, opening, channel, run.device(0))
-        # The cloud holds conversations from 3.15, as the example's does.
         run.check(said, 1)
         assert store.drop_ins == [False]
         assert store.allowed == [tuple(run.device(0)["allowed_classes"])]
@@ -4208,9 +4201,7 @@ async def test_the_resume_older_drop_in_example_runs_as_it_says() -> None:
     run.sessions[first["resume"]["session"]] = session
     channel = Channel()
     serving, said = await opened(replica, opening, channel, run.device(0))
-    # The example's cloud holds conversations, which this one does not before 3.15.
-    assert said["conversations"] is False
-    run.check(said | {"conversations": True}, 1)
+    run.check(said, 1)
     assert store.sessions[-1] == ((3, 14), Carried(True, False, False))
     channel.say(run.device(2))
     run.check(await channel.hear(), 3)
@@ -4373,7 +4364,7 @@ async def test_an_older_session_ends_once_its_conversation_ends(by: str) -> None
     serving, _ = await resumed_older(replica, records, opening, channel, first, SETUP_MINOR - 1)
     older = session_of(replica, channel)
     conversation = uuid.uuid7()
-    older.hold(conversation, None)
+    older.hold(conversation, None, drop_in=False)
     for _ in range(2):
         channel.say(PING)
         assert await channel.hear() == {"type": "pong", "received": 0}
@@ -4518,3 +4509,494 @@ async def test_an_end_whose_keeping_is_cancelled_is_kept_by_the_next_run() -> No
     assert conversations.kept == []
     await replica._record_ends()
     assert conversations.kept == [(session.device_id, conversation, "user")]
+
+
+# A device's conversation.request: the conversation that the cloud opens for it, and why
+# not (Conversations, Opening one).
+
+OPENED = Opened("wss://media.cloud.example", "a-token")
+
+
+def request(conversation: UUID, seq: int = 1, **changes: Any) -> dict[str, Any]:
+    """A device's conversation.request for ``conversation``."""
+    return {
+        "type": "conversation.request",
+        "seq": seq,
+        "conversation": str(conversation),
+        "trigger": "wake_word",
+        "context": {"battery": 82.0, "charging": False},
+        **changes,
+    }
+
+
+def opened_as(run: Example, index: int) -> Opened:
+    """The conversation that the example's conversation.start ``index`` gives."""
+    media = run.cloud(index)["media"]["livekit"]
+    return Opened(media["url"], media["token"])
+
+
+async def test_the_conversation_example_runs_as_it_says() -> None:
+    """The cloud link's example of a conversation: its control channel's part, which opens it,
+    carries a call of the cloud's during it, and keeps the device's end. The room's part is
+    the agent's."""
+    run = Example("conversation.json")
+    store, conversations = Store(), Conversations()
+    conversations.answer = opened_as(run, 3)
+    replica = links(store, conversations=conversations)
+    opening = held(store)
+    channel = Channel()
+    serving = asyncio.create_task(replica.serve(channel, opening))  # type: ignore[arg-type]
+    channel.say(run.device(0))
+    run.check(await channel.hear(), 1)
+    channel.say(run.device(2))
+    run.check(await channel.hear(), 3)
+    conversation = UUID(run.device(2)["conversation"])
+    assert conversations.requested == [
+        Requested(
+            conversation,
+            opening.device_id,
+            HOME,
+            opening.registered,
+            "wake_word",
+            82.0,
+            False,
+            "Asia/Ho_Chi_Minh",
+            ("vi", "en"),
+        )
+    ]
+    session = session_of(replica, channel)
+    assert session.conversation == conversation
+    # A call of the cloud's own, as its MCP client would send it.
+    session._send(run.cloud(11))
+    run.check(await channel.hear(), 11)
+    channel.say(run.device(12))
+    channel.say(run.device(24))
+    await until(lambda: conversations.kept == [(opening.device_id, conversation, "idle")])
+    assert session.conversation is None
+    channel.gone()
+    await serving
+    assert channel.sent.empty()
+
+
+async def test_the_resume_in_conversation_example_runs_as_it_says() -> None:
+    """The cloud link's example of a session that loses its connection in a conversation, and
+    that a newer connection resumes while the older holds it: the hello names the
+    conversation, which the session holds again (The session, hello: The conversation)."""
+    run = Example("resume-in-conversation.json")
+    store, bus, conversations = Store(), Bus(), Conversations()
+    conversations.answer = opened_as(run, 3)
+    replica = links(store, hints=bus, conversations=conversations)
+    opening = held(store)
+    first, second = Channel(), Channel()
+    async with running(replica, heard=bus):
+        older = asyncio.create_task(replica.serve(first, opening))  # type: ignore[arg-type]
+        first.say(run.device(0))
+        run.check(await first.hear(), 1)
+        first.say(run.device(2))
+        run.check(await first.hear(), 3)
+        conversation = UUID(run.device(2)["conversation"])
+        first.say(run.device(6))
+        run.check(await first.hear(), 7)
+        session = session_of(replica, first)
+        session._send(run.cloud(13))
+        run.check(await first.hear(), 13)
+        first.say(run.device(14))
+        await until(lambda: session.received == 2)
+        session._send(run.cloud(20))
+        run.check(await first.hear(), 20)
+        # The device's answer, 21, its ping, 27, and the cloud's call, 24, are lost on the way.
+        session._send(run.cloud(24))
+        newer = asyncio.create_task(replica.serve(second, opening))  # type: ignore[arg-type]
+        second.say(run.device(34))
+        run.check(await second.hear(), 35)
+        await older
+        assert first.closed == 4000
+        assert session_of(replica, second).conversation == conversation
+        run.check(await second.hear(), 36)
+        for index in (37, 38, 40):
+            second.say(run.device(index))
+        await until(lambda: conversations.kept == [(opening.device_id, conversation, "idle")])
+        second.say(run.device(42))
+        run.check(await second.hear(), 43)
+        second.gone()
+        await newer
+    assert second.sent.empty()
+
+
+async def test_the_resume_after_idle_example_runs_as_it_says() -> None:
+    """The cloud link's example of a session resumed after its device ended its conversation
+    while its control channel carried nothing: the hello leaves the conversation out, and
+    the cloud ends it with error, sending nothing for it (The session, hello: The
+    conversation)."""
+    run = Example("resume-after-idle.json")
+    store, records, conversations = Store(), Records(), Conversations()
+    conversations.answer = opened_as(run, 5)
+    replica = links(store, records=records, conversations=conversations)
+    opening = held(store)
+    first, second = Channel(), Channel()
+    serving = asyncio.create_task(replica.serve(first, opening))  # type: ignore[arg-type]
+    first.say(run.device(0))
+    run.check(await first.hear(), 1)
+    first.say(run.device(2))
+    run.check(await first.hear(), 3)
+    first.say(run.device(4))
+    run.check(await first.hear(), 5)
+    conversation = UUID(run.device(4)["conversation"])
+    # The device's ping, 18, is lost on the way; the cloud gives the connection up.
+    first.gone()
+    await serving
+    assert conversations.kept == []
+    serving = asyncio.create_task(replica.serve(second, opening))  # type: ignore[arg-type]
+    second.say(run.device(22))
+    run.check(await second.hear(), 23)
+    assert conversations.kept == [(opening.device_id, conversation, "error")]
+    assert session_of(replica, second).conversation is None
+    second.say(run.device(24))
+    run.check(await second.hear(), 25)
+    second.gone()
+    await serving
+    assert second.sent.empty()
+
+
+@pytest.mark.parametrize(
+    ("context", "battery", "charging"),
+    [({"battery": 82, "charging": True}, 82.0, True), ({}, None, None)],
+    ids=["told", "untold"],
+)
+async def test_a_request_asks_for_what_its_device_and_its_hello_say(
+    context: dict[str, Any], battery: float | None, charging: bool | None
+) -> None:
+    """The device's snapshot, its battery a number of either kind, and what its hello says of
+    its place and its languages (IO-4)."""
+    store, conversations = Store(), Conversations()
+    replica = links(store, conversations=conversations)
+    opening = held(store)
+    channel = Channel()
+    first = hello(time_zone="Europe/Paris", languages=["fr", "en"])
+    serving, _ = await opened(replica, opening, channel, first)
+    conversation = uuid.uuid7()
+    channel.say(request(conversation, trigger="touch", context=context))
+    answer = await channel.hear()
+    assert (answer["type"], answer["code"]) == ("error", "unavailable")
+    [requested] = conversations.requested
+    assert requested == Requested(
+        conversation,
+        opening.device_id,
+        HOME,
+        opening.registered,
+        "touch",
+        battery,
+        charging,
+        "Europe/Paris",
+        ("fr", "en"),
+    )
+    assert repr(requested.battery) == repr(battery)
+    channel.gone()
+    await serving
+
+
+@pytest.mark.parametrize(
+    ("refused", "told"),
+    [
+        (Refused(Code.LIMIT_REACHED, 3600), {"code": "limit_reached", "retry_after": 3600}),
+        (Refused(Code.UNAVAILABLE), {"code": "unavailable"}),
+    ],
+    ids=["limit_reached", "unavailable"],
+)
+async def test_a_refused_request_is_told_why_and_when_to_ask_again(
+    refused: Refused, told: dict[str, Any]
+) -> None:
+    store, conversations = Store(), Conversations()
+    conversations.answer = refused
+    replica = links(store, conversations=conversations)
+    opening = held(store)
+    channel = Channel()
+    serving = await started(replica, opening, channel)
+    channel.say(request(uuid.uuid7()))
+    answer = await channel.hear()
+    assert answer.pop("message")
+    assert answer == {"type": "error", "seq": 1, "reply_to": 1} | told
+    assert session_of(replica, channel).conversation is None
+    channel.gone()
+    await serving
+
+
+async def test_a_request_that_fails_is_told_unavailable(caplog: pytest.LogCaptureFixture) -> None:
+    store, conversations = Store(), Conversations()
+    conversations.answer = ConnectionError("the database is gone")
+    replica = links(store, conversations=conversations)
+    opening = held(store)
+    channel = Channel()
+    serving = await started(replica, opening, channel)
+    channel.say(request(uuid.uuid7()))
+    answer = await channel.hear()
+    assert (answer["type"], answer["code"]) == ("error", "unavailable")
+    assert "retry_after" not in answer
+    assert "a conversation could not be opened" in [r.getMessage() for r in caplog.records]
+    assert session_of(replica, channel).conversation is None
+    channel.gone()
+    await serving
+
+
+@pytest.mark.parametrize(
+    "first",
+    [hello(conversations=False), hello(media=["another"])],
+    ids=["no conversations", "no livekit"],
+)
+async def test_a_session_without_conversations_asks_for_none(first: dict[str, Any]) -> None:
+    """The cloud holds conversations with a device whose hello holds them, through LiveKit
+    (The session, hello)."""
+    store, conversations = Store(), Conversations()
+    conversations.answer = OPENED
+    replica = links(store, conversations=conversations)
+    opening = held(store)
+    channel = Channel()
+    serving, said = await opened(replica, opening, channel, first)
+    assert said["conversations"] is False
+    channel.say(request(uuid.uuid7()))
+    answer = await channel.hear()
+    assert (answer["type"], answer["code"]) == ("error", "unavailable")
+    assert conversations.requested == []
+    channel.gone()
+    await serving
+
+
+async def test_a_resumed_hello_says_the_conversations_that_its_session_began_with() -> None:
+    """The cloud's conversations is a term of the session, which its resumed hello says again
+    (The session, hello: A resuming hello): a session whose cloud said that it held none, as
+    the cloud of before did in a session of 3.14, holds none once resumed, though the device's
+    hello holds them; the device's next session does."""
+    store, records, conversations = Store(), Records(), Conversations()
+    conversations.answer = OPENED
+    replica = links(store, records=records, conversations=conversations)
+    opening = held(store)
+    session = (await answered_hello(replica, opening, hello()))["session"]
+    parked = records.held[opening.device_id]
+    parked.record = dataclasses.replace(parked.record, conversations=False)
+    channel = Channel()
+    serving, said = await opened(replica, opening, channel, resuming(session, 0))
+    assert (said["session"], said["conversations"]) == (session, False)
+    channel.say(request(uuid.uuid7()))
+    answer = await channel.hear()
+    assert (answer["type"], answer["code"]) == ("error", "unavailable")
+    assert conversations.requested == []
+    channel.gone()
+    await serving
+    channel = Channel()
+    serving, said = await opened(replica, opening, channel, hello())
+    assert said["session"] != session and said["conversations"] is True
+    channel.gone()
+    await serving
+
+
+@pytest.mark.parametrize("joined", [True, False], ids=["joined", "a drop in not taken yet"])
+async def test_a_request_in_a_conversation_leaves_it(joined: bool) -> None:
+    """The device asks for a conversation while the session holds another: the device left
+    it, which the cloud ends with error once the device has it; a Drop In that the device
+    has not taken yet, the module that opened it ends as its device refuses it
+    (Conversations, Opening one)."""
+    store, conversations = Store(), Conversations()
+    conversations.answer = OPENED
+    replica = links(store, conversations=conversations)
+    opening = held(store)
+    channel = Channel()
+    serving = await started(replica, opening, channel)
+    session = session_of(replica, channel)
+    left, asked = uuid.uuid7(), uuid.uuid7()
+    if joined:
+        channel.say(request(left))
+        assert (await channel.hear())["type"] == "conversation.start"
+    else:
+        conversations.holds[opening.device_id] = HeldConversation(left, False, drop_in=True)
+        session.hold(left, 7, drop_in=True)
+    channel.say(request(asked, seq=2 if joined else 1))
+    start = await channel.hear()
+    assert (start["type"], start["conversation"]) == ("conversation.start", str(asked))
+    assert conversations.kept == ([(opening.device_id, left, "error")] if joined else [])
+    assert (session.conversation, session.drop_in) == (asked, False)
+    channel.gone()
+    await serving
+
+
+async def test_a_refused_request_in_a_conversation_leaves_the_session_holding_none() -> None:
+    """The device left its conversation as it asked for another, which the cloud refused: the
+    session holds neither, so that its next check ends nothing, and a Drop In finds the device
+    free (the review of #89, M8)."""
+    store, conversations = Store(), Conversations()
+    conversations.answer = OPENED
+    replica = links(store, conversations=conversations)
+    opening = held(store)
+    channel = Channel()
+    takes = {"protocol": f"3.{MINOR}", "device": ROBOT, "drop_in": {"on": True}}
+    serving, _ = await opened(replica, opening, channel, hello(**takes))
+    session = session_of(replica, channel)
+    left = uuid.uuid7()
+    channel.say(request(left))
+    assert (await channel.hear())["type"] == "conversation.start"
+    conversations.answer = Refused(Code.UNAVAILABLE)
+    channel.say(request(uuid.uuid7(), seq=2))
+    answer = await channel.hear()
+    assert (answer["type"], answer["code"]) == ("error", "unavailable")
+    assert conversations.kept == [(opening.device_id, left, "error")]
+    assert session.conversation is None
+    await replica._check(replica._held())
+    assert channel.sent.empty()
+    dropping = uuid.uuid7()
+    conversations.holds[opening.device_id] = HeldConversation(dropping, True, drop_in=True)
+    assert session.ask(drop_in_start(session, dropping)) is None
+    start = await channel.hear()
+    assert (start["type"], start["conversation"]) == ("conversation.start", str(dropping))
+    channel.gone()
+    await serving
+
+
+class Reading(Conversations):
+    """Conversations whose ``held``, once ``slow``, waits until ``read`` is set, having set
+    ``reading``: a check that reads them while the session goes on."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.slow = False
+        self.reading = asyncio.Event()
+        self.read = asyncio.Event()
+
+    async def held(self, conversations: Collection[UUID]) -> dict[UUID, str | None]:
+        if self.slow:
+            self.reading.set()
+            await self.read.wait()
+        return await super().held(conversations)
+
+
+@pytest.mark.parametrize("removed", [False, True], ids=["in its home", "removed"])
+async def test_a_conversation_opened_as_a_check_reads_is_held_unless_its_device_left(
+    removed: bool,
+) -> None:
+    """The device asks for one while a check reads what the sessions hold (the review of #89):
+    the check leaves it to the next, which reads it, rather than ending it lost; but once the
+    check found the device gone from its home, the session holds it not, and the device hears
+    unavailable, then its bye, with no token to the room. The conversation then ends error."""
+    store, conversations = Store(), Reading()
+    conversations.answer = OPENED
+    replica = links(store, conversations=conversations)
+    opening = held(store)
+    channel = Channel()
+    serving = await started(replica, opening, channel)
+    session = session_of(replica, channel)
+    left, asked = uuid.uuid7(), uuid.uuid7()
+    channel.say(request(left))
+    assert (await channel.hear())["type"] == "conversation.start"
+    if removed:
+        del store.held[opening.device_id]
+    conversations.slow = True
+    checking = asyncio.create_task(replica._check(replica._held()))
+    await conversations.reading.wait()
+    channel.say(request(asked, seq=2))
+    answer = await channel.hear()
+    conversations.read.set()
+    await checking
+    if removed:
+        assert (answer["type"], answer["code"]) == ("error", "unavailable")
+        assert await channel.hear() == {"type": "bye", "reason": "revoked"}
+        await serving
+        assert conversations.kept == [
+            (opening.device_id, left, "error"),
+            (opening.device_id, asked, "error"),
+        ]
+        return
+    assert (answer["type"], answer["conversation"]) == ("conversation.start", str(asked))
+    assert channel.sent.empty()
+    assert session.conversation == asked
+    assert conversations.kept == [(opening.device_id, left, "error")]
+    channel.gone()
+    await serving
+
+
+def drop_in_start(session: Any, conversation: UUID) -> Relayed:
+    """A Drop In's conversation.start to ``session``'s device, as the drop_ins module relays
+    it."""
+    start = ConversationStart(conversation, OPENED.url, OPENED.token, "member-1", "Linh")
+    request = DeviceRequest(CONVERSATION_START, start=start)
+    return Relayed(uuid.uuid7(), session.device_id, session.connection, request, uuid.uuid7())
+
+
+@pytest.mark.parametrize(
+    ("how", "reason"),
+    [
+        pytest.param("asked", "error", id="asked"),
+        pytest.param("relayed", "not_allowed", id="a drop in relayed"),
+        pytest.param("named", "not_allowed", id="a drop in that its hello names"),
+        pytest.param("again", "not_allowed", id="a drop in sent again to a resume"),
+    ],
+)
+async def test_the_conversation_of_a_device_that_left_its_home_ends_before_its_bye(
+    how: str, reason: str
+) -> None:
+    """A Drop In ends not_allowed as its device leaves its home, another error: the cloud
+    link names no other reason for it (Drop In, Ending; Ending). The session knows a Drop In
+    however it holds it: relayed, named by the device's hello, or sent again to a resume."""
+    store, conversations = Store(), Conversations()
+    conversations.answer = OPENED
+    replica = links(store, conversations=conversations)
+    opening = held(store)
+    conversation = uuid.uuid7()
+    drop_in = HeldConversation(conversation, True, drop_in=True)
+    if how == "named":
+        conversations.holds[opening.device_id] = drop_in
+    # A robot that takes Drop Ins, as a session must for a Drop In's start (Drop In).
+    takes = {"protocol": f"3.{MINOR}", "device": ROBOT, "drop_in": {"on": True}}
+    named = {"conversation": str(conversation)} if how == "named" else {}
+    channel = Channel()
+    serving, answer = await opened(replica, opening, channel, hello(**takes, **named))
+    if how == "asked":
+        channel.say(request(conversation))
+        assert (await channel.hear())["type"] == "conversation.start"
+    elif how != "named":
+        # Kept before it is relayed, as the drop_ins module keeps it.
+        conversations.holds[opening.device_id] = drop_in
+        session = session_of(replica, channel)
+        assert session.ask(drop_in_start(session, conversation)) is None
+        assert (await channel.hear())["type"] == "conversation.start"
+    if how == "again":
+        channel.gone()
+        await serving
+        channel = Channel()
+        again = resuming(answer["session"], 0, **takes)
+        serving, resumed = await opened(replica, opening, channel, again)
+        assert resumed["resumed"] is True
+        assert (await channel.hear())["type"] == "conversation.start"
+    del store.held[opening.device_id]
+    await replica._check(replica._held())
+    end = await channel.hear()
+    assert (end["type"], end["conversation"], end["reason"]) == (
+        "conversation.end",
+        str(conversation),
+        reason,
+    )
+    assert await channel.hear() == {"type": "bye", "reason": "revoked"}
+    await serving
+    assert conversations.kept == [(opening.device_id, conversation, reason)]
+
+
+async def test_a_removed_device_s_conversation_that_the_cloud_forgot_ends_error() -> None:
+    """Not lost: the cloud forgets what it keeps of a device that left its home, its
+    conversations included, maybe before its session's check (the cloud link, leave)."""
+    store, conversations = Store(), Conversations()
+    conversations.answer = OPENED
+    replica = links(store, conversations=conversations)
+    opening = held(store)
+    channel = Channel()
+    serving = await started(replica, opening, channel)
+    conversation = uuid.uuid7()
+    channel.say(request(conversation))
+    assert (await channel.hear())["type"] == "conversation.start"
+    del store.held[opening.device_id]
+    del conversations.holds[opening.device_id]
+    await replica._check(replica._held())
+    end = await channel.hear()
+    assert (end["type"], end["conversation"], end["reason"]) == (
+        "conversation.end",
+        str(conversation),
+        "error",
+    )
+    assert await channel.hear() == {"type": "bye", "reason": "revoked"}
+    await serving

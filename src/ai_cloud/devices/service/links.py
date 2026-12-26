@@ -67,6 +67,7 @@ from typing import Any
 from uuid import UUID
 
 from ai_cloud.devices.domain import link
+from ai_cloud.devices.domain.conversations import Opened, Refused, Requested
 from ai_cloud.devices.domain.errors import (
     DeviceTimedOut,
     RateLimited,
@@ -287,7 +288,14 @@ class Links:
             session.end(TAKEN_OVER)
             return None
         record = resumed or Record(
-            uuid.uuid7(), session.device_id, session.registered, hello.terms, hello.session_minor
+            uuid.uuid7(),
+            session.device_id,
+            session.registered,
+            hello.terms,
+            hello.session_minor,
+            # The cloud holds conversations as the device does (ai-cloud's ADR-0031, decision
+            # 4): a term of the session, which a hello that resumes it keeps.
+            conversations=hello.conversations,
         )
         # The session's version, which a resume keeps: the app reads by it what the device
         # reports and what it can be asked, and the registry holds nothing of the hello that
@@ -342,14 +350,16 @@ class Links:
         named = hello.conversation
         if named is not None and named not in ended:
             if current is not None and current.conversation == named:
-                session.hold(named, started.get(named))
+                session.hold(named, started.get(named), drop_in=current.drop_in)
             else:
                 reason = (await self._conversations.held([named])).get(named)
                 session.end_after_hello(named, reason or EndReason.LOST)
         if current is None or current.conversation == named:
             return
         if current.conversation in started and current.conversation not in ended:
-            session.hold(current.conversation, started[current.conversation])
+            session.hold(
+                current.conversation, started[current.conversation], drop_in=current.drop_in
+            )
         elif current.started:
             await self._conversations.end(session.device_id, current.conversation, EndReason.ERROR)
 
@@ -358,42 +368,76 @@ class Links:
     ) -> None:
         """End on the cloud link the conversations that ``sessions`` hold and that the cloud
         ended meanwhile, each for the reason that it ended, or ``lost`` if the cloud no
-        longer knows it; and end ``not_allowed`` those of ``revoked``, whose device its home
-        no longer holds, which the cloud keeps so before the session sends it: a keep that
-        fails leaves the conversation to the module that opened it, which finds it so."""
-        holding = [session for session in sessions if session.conversation is not None]
+        longer knows it; and end those of ``revoked``, whose device its home no longer holds,
+        whatever the cloud knows of them: a Drop In ``not_allowed`` (Drop In, Ending) and
+        another ``error``, which the cloud keeps so before the session sends it. A keep that
+        fails leaves the conversation to the module that opened it, which finds it so. Each
+        is the one that its session held as the cloud read, while the session still holds
+        it: one that the session came to hold meanwhile, the next check reads, and a revoked
+        session holds none (``Session.revoked``)."""
+        holding = {
+            session: session.conversation
+            for session in sessions
+            if session.conversation is not None
+        }
         if not holding:
             return
-        held = await self._conversations.held(
-            [session.conversation for session in holding if session.conversation is not None]
-        )
-        for session in holding:
-            conversation = session.conversation
-            if conversation is None:
-                # Ended meanwhile, as held was read.
+        held = await self._conversations.held(list(holding.values()))
+        for session, conversation in holding.items():
+            if session.conversation != conversation:
+                # Ended, or left for another, as the cloud read: the next check reads what the
+                # session holds now.
                 continue
-            if conversation not in held:
-                session.end_conversation(conversation, EndReason.LOST)
-            elif (reason := held[conversation]) is not None:
-                session.end_conversation(conversation, reason)
-            elif session in revoked:
+            if session in revoked:
+                # Whatever the cloud knows of it, for it forgets what it keeps of a device that
+                # left its home (the cloud link, leave). not_allowed is a Drop In's: the cloud
+                # link names no other reason for another conversation whose device left its
+                # home than "anything else".
+                removed = EndReason.NOT_ALLOWED if session.drop_in else EndReason.ERROR
                 try:
-                    await self._conversations.end(
-                        session.device_id, conversation, EndReason.NOT_ALLOWED
-                    )
+                    await self._conversations.end(session.device_id, conversation, removed)
                 except Exception:
                     log.warning(
                         "the end of a removed device's conversation could not be kept",
                         exc_info=True,
                         extra={"device": str(session.device_id), **session.about()},
                     )
-                session.end_conversation(conversation, EndReason.NOT_ALLOWED)
+                session.end_conversation(conversation, removed)
+            elif conversation not in held:
+                session.end_conversation(conversation, EndReason.LOST)
+            elif (reason := held[conversation]) is not None:
+                session.end_conversation(conversation, reason)
 
     async def conversation_ended(self, session: Session, conversation: UUID, reason: str) -> None:
         """Keep that the device of ``session`` ended ``conversation``, which the session held,
         for ``reason``: an end that cannot be kept now, each check tries again."""
         self._unrecorded[session.device_id, conversation] = reason
         await self._record_ends()
+
+    async def open_conversation(self, requested: Requested) -> Opened | Refused:
+        """Open the conversation that a device's session asks for, or say why not."""
+        return await self._conversations.open(requested)
+
+    async def left(self, session: Session, conversation: UUID) -> None:
+        """End ``error`` the ``conversation`` that ``session`` held as its device asked for
+        another, if its device had it: one that it has not taken yet, it refuses, and the
+        module that opened it ends it then."""
+        current = await self._conversations.current(session.device_id)
+        if current is not None and current.conversation == conversation and current.started:
+            await self._conversations.end(session.device_id, conversation, EndReason.ERROR)
+
+    async def forsake(self, session: Session, conversation: UUID) -> None:
+        """End ``error`` the ``conversation`` that the cloud opened for ``session`` once a check
+        found its device gone from its home, which the session does not hold: a failure
+        leaves it to the module that opened it, which finds it so."""
+        try:
+            await self._conversations.end(session.device_id, conversation, EndReason.ERROR)
+        except Exception:
+            log.warning(
+                "the end of a removed device's conversation could not be kept",
+                exc_info=True,
+                extra={"device": str(session.device_id), **session.about()},
+            )
 
     async def settle_removed(self, session: Session) -> None:
         """End the conversation that ``session`` holds, whose device left its home, before its
@@ -653,17 +697,17 @@ class Links:
             return
         async with self._store.transaction() as store:
             registered = await store.registrations({session.device_id for session in sessions})
+        revoked = [
+            session
+            for session in sessions
+            if registered.get(session.device_id) != session.registered
+        ]
+        for session in revoked:
+            session.revoked = True
         # The conversations first, whose ends come before a bye: the next check tries again
         # what this one could not read.
         try:
-            await self._settle_conversations(
-                sessions,
-                revoked=[
-                    session
-                    for session in sessions
-                    if registered.get(session.device_id) != session.registered
-                ],
-            )
+            await self._settle_conversations(sessions, revoked=revoked)
         except Exception:
             log.warning("the devices' conversations could not be checked", exc_info=True)
         standing: list[Session] = []
@@ -859,6 +903,10 @@ class Session:
         self.finished = False
         # Set while the device's leave removes it: the session then ends as the leave says.
         self.leaving = False
+        # Set once a check finds that the device's home no longer holds it, before the
+        # conversations that the session holds end: a conversation opened since, the session
+        # does not hold.
+        self.revoked = False
         # Why the cloud ends the session, once it does: its bye's reason, or reconnect; and
         # what its bye says of it, if anything.
         self.ending: str | None = None
@@ -902,10 +950,11 @@ class Session:
         self._older = False
         self._pinged: int | None = None
         # The conversation that the session holds, if any: one that it started, or the one
-        # that the device's hello names, which the cloud holds; and the number of its
-        # conversation.start, while the device may refuse it.
+        # that the device's hello names, which the cloud holds; the number of its
+        # conversation.start, while the device may refuse it; and whether it is a Drop In.
         self.conversation: UUID | None = None
         self._starting: int | None = None
+        self.drop_in = False
         # The end that follows the cloud's hello, of the conversation that the device's hello
         # names and the cloud does not hold, if any.
         self._after_hello: tuple[UUID, str] | None = None
@@ -936,6 +985,18 @@ class Session:
         """Whether this connection holds its session, which it keeps until it gives it up."""
         return self._record is not None and not self._settled
 
+    @property
+    def has_conversations(self) -> bool:
+        """Whether the session has conversations: both hellos said so, the cloud's as the
+        session's first hello set it, and the device's, which a hello that resumes it keeps
+        (The session, hello)."""
+        return (
+            self._record is not None
+            and self._record.conversations
+            and self.hello is not None
+            and self.hello.conversations
+        )
+
     def begin(self, record: Record, hello: DeviceHello, choices: Kept, *, resumed: bool) -> None:
         """Hold ``record`` as the session that ``hello`` gets: the one it resumes, with what
         was kept of it, or a new one. What the device says it received, it needs no more. Of
@@ -963,10 +1024,11 @@ class Session:
         """What the session sends again after its hello: what the device did not receive."""
         return tuple(self._kept)
 
-    def hold(self, conversation: UUID, starting: int | None) -> None:
+    def hold(self, conversation: UUID, starting: int | None, *, drop_in: bool) -> None:
         """Hold ``conversation``, which the cloud holds with the device, and whose
-        conversation.start is ``starting``, if the device may still refuse it."""
-        self.conversation, self._starting = conversation, starting
+        conversation.start is ``starting``, if the device may still refuse it; ``drop_in`` if
+        it is a Drop In."""
+        self.conversation, self._starting, self.drop_in = conversation, starting, drop_in
 
     def end_after_hello(self, conversation: UUID, reason: str) -> None:
         """Follow the cloud's hello with the end of ``conversation``, for ``reason``: the
@@ -1090,7 +1152,7 @@ class Session:
             return await self._refuse(Bye.REPLACED)
         if self.ending is not None:
             return await self._refuse(Bye(self.ending))
-        assert self.id is not None
+        assert self.id is not None and self.hello is not None and self._record is not None
         log.info(
             "a device's control channel opened",
             extra={"device": str(self.device_id), **self.about(), "resumed": self.resumed},
@@ -1102,6 +1164,9 @@ class Session:
             self._settings.ping_interval,
             self.received if self.resumed else None,
             self._choices,
+            # The session's term, as its first hello set it (The session, hello: A
+            # resuming hello).
+            conversations=self._record.conversations,
         )
         self._outbox.put_nowait(link.encode(hello_back))
         # What the device did not receive, again, in order and with its numbers.
@@ -1165,7 +1230,8 @@ class Session:
             self._links.answer_timeout, self._stopped_waiting, self.sent
         )
         if request.start is not None:
-            self.hold(request.start.conversation, self.sent)
+            # A conversation.start that the cloud relays is a Drop In's.
+            self.hold(request.start.conversation, self.sent, drop_in=True)
         return None
 
     def _takes(self, request: DeviceRequest) -> bool:
@@ -1175,12 +1241,12 @@ class Session:
             return False
         if request.type == CONVERSATION_START:
             # A Drop In, in a session with conversations, which the cloud's hello offers in
-            # one of 3.15 or later: the hello that began it said whether the device holds
-            # them, as a hello that resumes it says again (The session, hello).
+            # one of 3.15 or later: the hellos that began it said whether it has them, as
+            # those that resume it say again (The session, hello).
             return (
                 self.minor >= link.DROP_IN_MINOR
                 and hello.drop_in is not None
-                and hello.conversations
+                and self.has_conversations
             )
         if request.answer == "drop_in":
             # A session keeps the minor that it began with, which a hello of 3.15 that resumes
@@ -1492,9 +1558,7 @@ class Session:
                 self, UUID(message["conversation"]), message["reason"]
             )
         elif kind == "conversation.request":
-            # The cloud opens Drop Ins, and no conversation with an agent yet (Conversations,
-            # Opening one: "unavailable when it cannot talk now").
-            self._error(seq, Code.UNAVAILABLE, "the cloud cannot talk now")
+            await self._request(seq, message)
         elif kind == "leave" and self.minor >= link.LEAVE_MINOR:
             await self._leave(seq)
         else:
@@ -1507,6 +1571,54 @@ class Session:
             self._note(
                 "type", "a device sent messages of a type the cloud does not take", type=kind
             )
+
+    async def _request(self, seq: int, message: dict[str, Any]) -> None:
+        """Open the conversation that the device's conversation.request ``seq`` asks for, and
+        answer with its conversation.start, which the device cannot refuse, so that the
+        session holds it once sent; or with an error: ``unavailable`` in a session without
+        conversations, and whenever the cloud cannot open one now, as when its store cannot be
+        reached (Conversations, Opening one). The device asks for one outside any: one that
+        the session still holds, the device refuses, as the device's wins when both sides
+        open one at once, or it left it, which the cloud then ends."""
+        hello = self.hello
+        if hello is None or not self.has_conversations:
+            self._error(seq, Code.UNAVAILABLE, "the session holds no conversations")
+            return
+        context = message["context"]
+        battery = context.get("battery")
+        requested = Requested(
+            conversation=UUID(message["conversation"]),
+            device_id=self.device_id,
+            home_id=self.home_id,
+            registered=self.registered,
+            trigger=message["trigger"],
+            battery=None if battery is None else float(battery),
+            charging=context.get("charging"),
+            time_zone=hello.time_zone,
+            languages=hello.languages,
+        )
+        left, self.conversation, self._starting = self.conversation, None, None
+        try:
+            if left is not None:
+                await self._links.left(self, left)
+            answer = await self._links.open_conversation(requested)
+        except Exception:
+            log.exception(
+                "a conversation could not be opened",
+                extra={"device": str(self.device_id), **self.about()},
+            )
+            answer = Refused(Code.UNAVAILABLE)
+        if isinstance(answer, Opened) and self.revoked:
+            # A check found the device gone from its home as the conversation opened: its
+            # session holds none, and its bye comes.
+            answer = Refused(Code.UNAVAILABLE)
+            await self._links.forsake(self, requested.conversation)
+        match answer:
+            case Opened(url=url, token=token):
+                self.hold(requested.conversation, None, drop_in=False)
+                self._send(link.conversation_start(seq, requested.conversation, url, token))
+            case Refused(code=code, retry_after=retry_after):
+                self._error(seq, code, "the cloud cannot open a conversation now", retry_after)
 
     def _reported(self, message: dict[str, Any]) -> Reported:
         """What a valid device.changed reports that the registry keeps, as the session reads
@@ -1547,8 +1659,8 @@ class Session:
         with ``bye`` ``left``; with ``bye`` ``revoked`` if a removal in the app came first. A
         removal that fails is answered with ``error`` ``internal``, and the session goes on:
         the device may ask again (leave). The device ended its conversation first: one that the
-        session still holds, the cloud ends ``not_allowed``, before the bye (leave: "It ends
-        any conversation the device still has")."""
+        session still holds, the cloud ends before the bye, a Drop In ``not_allowed`` and
+        another ``error`` (leave: "It ends any conversation the device still has")."""
         self.leaving = True
         try:
             left = await self._links.remove(self)
@@ -1573,8 +1685,10 @@ class Session:
         self._kept.append(text)
         self._outbox.put_nowait(text)
 
-    def _error(self, reply_to: int, code: Code, text: str) -> None:
-        self._send(link.error(reply_to, code, text))
+    def _error(
+        self, reply_to: int, code: Code, text: str, retry_after: float | None = None
+    ) -> None:
+        self._send(link.error(reply_to, code, text, retry_after))
 
     def _note(self, key: str, text: str, **about: str) -> None:
         """Log ``text``, with ``about``, once in the session for each ``key``. The keys are

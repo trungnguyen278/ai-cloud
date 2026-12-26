@@ -29,6 +29,10 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from ai_cloud.accounts.api import OUTBOX as ACCOUNTS
 from ai_cloud.accounts.api import sweeps as accounts_sweeps
+from ai_cloud.conversation.api import OUTBOX as CONVERSATION
+from ai_cloud.conversation.api import consumers as conversation_consumers
+from ai_cloud.conversation.api import sweeps as conversation_sweeps
+from ai_cloud.devices.api import OUTBOX as DEVICES
 from ai_cloud.devices.api import consumers as devices_consumers
 from ai_cloud.devices.api import sweeps as devices_sweeps
 from ai_cloud.drop_ins.api import OUTBOX as DROP_INS
@@ -49,7 +53,7 @@ from ai_cloud.shared.sweeps import Sweep, Sweeper
 APPLICATION_NAME = "ai-cloud worker"  # how its connections appear in PostgreSQL
 
 # Every module's outbox.
-OUTBOXES: tuple[Outbox, ...] = (ACCOUNTS, DROP_INS)
+OUTBOXES: tuple[Outbox, ...] = (ACCOUNTS, DEVICES, DROP_INS, CONVERSATION)
 
 type Consumers = Callable[[CloudSettings, AsyncEngine, Redis, LiveKit | None], Sequence[Consumer]]
 type Sweeps = Callable[[CloudSettings, AsyncEngine, Redis, LiveKit | None], Sequence[Sweep]]
@@ -63,6 +67,7 @@ def module_consumers(
     return [
         *devices_consumers(settings.devices, engine, redis),
         *drop_ins_consumers(engine, redis, livekit),
+        *conversation_consumers(engine, redis, livekit),
     ]
 
 
@@ -75,6 +80,7 @@ def module_sweeps(
         *accounts_sweeps(settings.accounts, settings.app_api, engine),
         *devices_sweeps(settings.devices, settings.app_api, engine),
         *drop_ins_sweeps(settings.drop_ins, engine, redis, livekit),
+        *conversation_sweeps(settings.conversation, engine, redis, livekit),
     ]
 
 

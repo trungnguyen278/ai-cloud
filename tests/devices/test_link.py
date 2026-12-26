@@ -233,8 +233,9 @@ async def test_the_hellos_open_a_session(cloud) -> None:
             assert answer["resumed"] is False
             assert uuid.UUID(answer["session"]).version == 7
             assert answer["ping_interval"] == cloud.settings.devices.link.ping_interval
-            # The cloud holds the Drop Ins from 3.15.
-            assert answer["conversations"] is (minor >= DROP_IN_MINOR)
+            # The cloud holds conversations with a device that holds them, in every minor
+            # version.
+            assert answer["conversations"] is True
             assert answer["events"] == []
             assert abs(datetime.fromisoformat(answer["time"]) - datetime.now(UTC)).seconds < 5
             seen = await shown(cloud, tokens, home, device)

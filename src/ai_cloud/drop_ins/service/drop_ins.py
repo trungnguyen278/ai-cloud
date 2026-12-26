@@ -24,6 +24,7 @@ from ai_cloud.devices.api import (
     Replied,
     Reply,
     Target,
+    device_identity,
 )
 from ai_cloud.drop_ins.domain.errors import (
     DeviceBusy,
@@ -47,7 +48,6 @@ from ai_cloud.drop_ins.domain.model import (
     Principal,
     Started,
     State,
-    device_identity,
     person_identity,
 )
 from ai_cloud.drop_ins.domain.switch import allowed

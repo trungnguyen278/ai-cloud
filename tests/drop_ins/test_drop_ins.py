@@ -783,19 +783,34 @@ async def test_a_device_ends_a_drop_in_for_its_own_reason(make_cloud) -> None:
     assert await records(cloud) == 2
 
 
-async def test_a_removed_device_ends_its_drop_in_not_allowed_before_its_bye(make_cloud) -> None:
-    """Its record stays with the home (the app API 1.17, Removing a device)."""
+@pytest.mark.parametrize("named", [False, True], ids=["relayed", "named by a new hello"])
+async def test_a_removed_device_ends_its_drop_in_not_allowed_before_its_bye(
+    make_cloud, named: bool
+) -> None:
+    """Its record stays with the home (the app API 1.17, Removing a device), however the
+    session holds it: relayed to it, or named by the hello of a new one, which the cloud
+    holds as a Drop In."""
     rooms = Rooms()
     cloud, family, device = await ready(make_cloud, rooms=rooms)
-    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
-        await link.open(**TAKES)
-        room = (await live(cloud, rooms, link, family, device))["id"]
-        removed = await cloud.http.delete(
+
+    async def removed(link: Link) -> None:
+        answer = await cloud.http.delete(
             f"{family.path}/devices/{device.id}", headers=bearer(family.owner)
         )
-        assert removed.status_code == 204
+        assert answer.status_code == 204
         await ended(link, room, "not_allowed")
         assert await link.hear() == {"type": "bye", "reason": "revoked"}
+
+    async with served(cloud) as url:
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open(**TAKES)
+            room = (await live(cloud, rooms, link, family, device))["id"]
+            if not named:
+                await removed(link)
+        if named:
+            async with linked(url, await token(cloud, device)) as link:
+                await link.open(**TAKES, conversation=room)
+                await removed(link)
     record = conforms(await end(cloud, family.owner, family, room), "drop_in")
     assert record["end_reason"] == "not_allowed"
 

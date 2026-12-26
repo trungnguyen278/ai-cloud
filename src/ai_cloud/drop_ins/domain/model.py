@@ -107,11 +107,6 @@ class Person:
     owns: bool
 
 
-def device_identity(device_id: UUID) -> str:
-    """The device's identity in a Drop In's room (docs/decisions/0021-livekit-rooms.md)."""
-    return f"device-{device_id}"
-
-
 def person_identity(member_id: UUID) -> str:
     """The person's identity in a Drop In's room, which the device lets alone hear it (the
     cloud link 3.15, Drop In: "person-01a1a592-…")."""

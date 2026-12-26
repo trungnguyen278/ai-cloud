@@ -7,14 +7,20 @@ channels it holds, and calls ``Devices.going_away`` before it stops. The worker 
 ``consumers``, by which a deleted home's devices are revoked, and ``sweeps``, which remove what
 is past its time; ``ai-cloud migrate`` runs ``MIGRATIONS``.
 
-The drop-ins module opens Drop Ins through ``Devices.target`` and ``Devices.start``, and keeps
-them: it gives the devices its ``Conversations``, which the sessions ask what they hold and
-tell how the devices ended it. In the worker it reaches the devices through ``Registry``.
+The drop-ins module opens Drop Ins through ``Devices.target`` and ``Devices.start``, and the
+conversation module the conversations that the devices ask for, which a session opens through
+``Conversations.open``. Both keep theirs, and the entry points give the devices one
+``Conversations`` for both, which the sessions ask what they hold and tell how the devices
+ended it; the conversation module checks through ``Registrations`` that a device is still in
+its home once it stored its conversation. In the worker, the modules reach the devices through
+``Registry``. The devices' ``OUTBOX`` carries ``DeviceRemoved``, by which the other modules
+forget what they keep of a device that left its home.
 """
 
 import asyncio
 import uuid
 from collections.abc import Collection
+from datetime import datetime
 from uuid import UUID
 
 from redis.asyncio import Redis
@@ -30,9 +36,11 @@ from ai_cloud.devices.adapters.redis import (
     RedisRelay,
     RedisSessions,
 )
-from ai_cloud.devices.db.tables import MIGRATIONS
+from ai_cloud.devices.db.tables import MIGRATIONS, OUTBOX
+from ai_cloud.devices.domain.conversations import Opened, Refused, Requested, device_identity
 from ai_cloud.devices.domain.errors import DeviceTimedOut
-from ai_cloud.devices.domain.link import MAJOR, MAX_MESSAGE, MINOR, EndReason
+from ai_cloud.devices.domain.events import DeviceRemoved
+from ai_cloud.devices.domain.link import MAJOR, MAX_MESSAGE, MINOR, Code, EndReason
 from ai_cloud.devices.domain.model import Held, Target
 from ai_cloud.devices.domain.requests import ConversationStart, Replied, Reply
 from ai_cloud.devices.ports import Conversations, DropInSwitch, Lowests, Releases
@@ -49,18 +57,26 @@ __all__ = [
     "LINK_VERSION",
     "MAX_MESSAGE",
     "MIGRATIONS",
+    "OUTBOX",
+    "Code",
     "ConversationStart",
     "Conversations",
+    "DeviceRemoved",
     "DeviceTimedOut",
     "Devices",
     "DevicesSettings",
     "EndReason",
     "Held",
+    "Opened",
+    "Refused",
+    "Registrations",
     "Registry",
     "Replied",
     "Reply",
+    "Requested",
     "Target",
     "consumers",
+    "device_identity",
     "sweeps",
 ]
 
@@ -95,7 +111,7 @@ class Devices:
         """``lowests`` are the lowest versions that the cloud allows, and ``releases`` those
         that the channels offer, which the updates module keeps; ``drop_ins`` is the service's
         switch of Drop In, and ``conversations`` the conversations that the cloud holds with
-        the devices, which the drop-ins module keeps."""
+        the devices, which the conversation and drop-ins modules keep."""
         store = PostgresStore(engine)
         presence = RedisPresence(redis, settings.link.presence_ttl)
         sessions = sessions_in(redis, settings)
@@ -200,6 +216,20 @@ class Registry:
         if the hint could not be sent. One lost on its way, their replica's next check finds
         what it would have said."""
         await self._hints.publish(device_ids)
+
+
+class Registrations:
+    """The devices' registrations, as the other modules check them."""
+
+    def __init__(self, engine: AsyncEngine) -> None:
+        self._store = PostgresStore(engine)
+
+    async def holds(self, device_id: UUID, registered: datetime) -> bool:
+        """Whether the home of ``device_id`` still holds it under the registration
+        ``registered``: not once it left, nor once it was registered again."""
+        async with self._store.transaction() as store:
+            found = await store.registrations([device_id])
+        return found.get(device_id) == registered
 
 
 def sessions_in(redis: Redis, settings: DevicesSettings) -> RedisSessions:

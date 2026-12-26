@@ -12,6 +12,7 @@ from typing import Annotated, Self
 from pydantic import AfterValidator, Field, model_validator
 
 from ai_cloud.accounts.api import AccountsSettings
+from ai_cloud.conversation.api import ConversationSettings
 from ai_cloud.devices.api import DevicesSettings
 from ai_cloud.drop_ins.api import DropInsSettings
 from ai_cloud.shared.app_api import AppApiSettings
@@ -96,6 +97,7 @@ class CloudSettings(Settings):
     accounts: AccountsSettings
     devices: DevicesSettings
     drop_ins: DropInsSettings
+    conversation: ConversationSettings
     updates: UpdatesSettings
 
     @model_validator(mode="after")

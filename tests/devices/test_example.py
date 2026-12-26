@@ -627,12 +627,9 @@ async def test_the_update_required_example_runs_as_it_says(make_cloud) -> None:
                     assert heard == expected
                     assert await link.ended() == 1000
                 else:
-                    # The example's cloud holds conversations, which this one does not yet
-                    # (the protocol's Implemented): its hello says so.
-                    assert heard["conversations"] is False
                     # The session and the time are the cloud's own.
                     ours = {name: heard[name] for name in ("session", "time")}
-                    assert heard | {"conversations": True} == expected | ours
+                    assert heard == expected | ours
             response = await cloud.http.get(target, headers=bearer(linh))
             assert response.status_code == 200, response.text
             read = response.json()

@@ -14,7 +14,7 @@ import redis.asyncio
 from records import Records
 
 from ai_cloud.devices.adapters.redis import SESSION_PREFIX, RedisSessions
-from ai_cloud.devices.domain.link import Claim, Handing, Keeping, Record
+from ai_cloud.devices.domain.link import DROP_IN_MINOR, Claim, Handing, Keeping, Record
 
 pytestmark = pytest.mark.anyio
 
@@ -35,8 +35,9 @@ async def records(request: pytest.FixtureRequest) -> AsyncIterator[Any]:
         await client.aclose()
 
 
-def new(minor: int = 7) -> Record:
-    return Record(uuid.uuid7(), uuid.uuid7(), REGISTERED, TERMS, minor)
+def new(minor: int = 7, *, conversations: bool = True) -> Record:
+    """A new session; with conversations, as no cloud of before held them at that minor."""
+    return Record(uuid.uuid7(), uuid.uuid7(), REGISTERED, TERMS, minor, conversations=conversations)
 
 
 def written(record: Record) -> Record:
@@ -233,6 +234,36 @@ async def test_a_session_written_before_3_9_told_of_no_release(redis_url: str) -
         await client.hdel(f"{SESSION_PREFIX}{record.device_id}", "noticed")
         assert await claim(records, record, newer) == dataclasses.replace(
             written(record), noticed=()
+        )
+    finally:
+        await client.aclose()
+
+
+async def test_a_session_keeps_the_conversations_its_cloud_said(records: Any) -> None:
+    """None, though its minor is 3.15 or later, as its device said none: a resume keeps what
+    the session began with (the cloud link, Resuming a session;
+    docs/decisions/0031-conversations.md, decision 4)."""
+    record, older, newer = new(DROP_IN_MINOR, conversations=False), uuid.uuid7(), uuid.uuid7()
+    await records.start(record, older)
+    assert await claim(records, record, newer, minor=DROP_IN_MINOR) is Claim.WAITING
+    assert await records.hand(written(record), older) is Handing.HANDED
+    assert await take(records, record, newer, last=False) == written(record)
+
+
+@pytest.mark.parametrize("minor", [DROP_IN_MINOR - 1, DROP_IN_MINOR])
+async def test_a_session_written_before_adr_0031_has_conversations_from_3_15(
+    redis_url: str, minor: int
+) -> None:
+    """As the cloud of before said them, in every session of 3.15 or later."""
+    client = redis.asyncio.Redis.from_url(redis_url)
+    try:
+        records = RedisSessions(client, LEASE, WINDOW)
+        record, older, newer = new(minor), uuid.uuid7(), uuid.uuid7()
+        await records.start(record, older)
+        await records.hand(written(record), older)
+        await client.hdel(f"{SESSION_PREFIX}{record.device_id}", "conversations")
+        assert await claim(records, record, newer, minor=minor) == dataclasses.replace(
+            written(record), conversations=minor >= DROP_IN_MINOR
         )
     finally:
         await client.aclose()

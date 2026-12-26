@@ -122,3 +122,15 @@ def test_a_drop_in_is_abandoned_only_after_its_request_ends(
         make_settings(drop_ins={"abandoned_after": seconds}, **changes)
     settings = make_settings(drop_ins={"abandoned_after": 3.5}, **changes)
     assert settings.drop_ins.abandoned_after == 3.5
+
+
+@pytest.mark.parametrize("seconds", [5, 4])
+def test_a_conversation_s_room_opens_within_its_opening_time(
+    make_settings: Any, seconds: float
+) -> None:
+    """An opening waits room_timeout for its room at most: the orphans sweep leaves a younger
+    conversation alone (config/base.toml, [conversation])."""
+    with pytest.raises(ConfigError, match="opening_time must be longer than room_timeout"):
+        make_settings(conversation={"room_timeout": 5, "opening_time": seconds})
+    settings = make_settings(conversation={"room_timeout": 5, "opening_time": 5.5})
+    assert settings.conversation.opening_time == 5.5

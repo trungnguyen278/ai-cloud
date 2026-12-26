@@ -169,7 +169,9 @@ class EndReason(StrEnum):
     # The cloud no longer knows the conversation.
     LOST = "lost"
     # Anything else: a Drop In that the device neither joined nor refused in time, one that a
-    # device's new session left out, or one whose room LiveKit closed.
+    # device's new session left out, or one whose room LiveKit closed; and another
+    # conversation whose device left its home, or asked for a new one, or whose room did not
+    # open.
     ERROR = "error"
 
 
@@ -177,6 +179,8 @@ class Code(StrEnum):
     """The errors the cloud answers a device's message with (Errors)."""
 
     INVALID_MESSAGE = "invalid_message"
+    # A budget or a quota is spent, for a conversation.request (Conversations, Opening one).
+    LIMIT_REACHED = "limit_reached"
     UNAVAILABLE = "unavailable"
     RATE_LIMITED = "rate_limited"
     INTERNAL = "internal"
@@ -325,7 +329,9 @@ class Record:
     handled from the device, the last one sent, and the text of each message sent that the
     device has not said it received, in order, up to ``replay`` of them; and the versions
     that the session's notices named, which the cloud sends at most once a session (Update
-    notices), up to ``NOTICED``."""
+    notices), up to ``NOTICED``; and whether the cloud's hello said that it holds
+    conversations with the device, a term of the session, which a resumed hello says again
+    (The session, hello: A resuming hello)."""
 
     session: UUID
     device_id: UUID
@@ -336,6 +342,7 @@ class Record:
     sent: int = 0
     kept: tuple[str, ...] = ()
     noticed: tuple[str, ...] = ()
+    conversations: bool = False
 
 
 class Claim(StrEnum):
@@ -606,13 +613,16 @@ def cloud_hello(
     ping_interval: float,
     received: int | None = None,
     choices: Kept | None = None,
+    *,
+    conversations: bool,
 ) -> dict[str, Any]:
     """The cloud's hello in the session ``session`` of version ``minor``: a new one, or one
     resumed after the device's message ``received``. It gives the device back its owner's
     ``choices`` of its updates, if there are any, in a session of 3.12 or later, and no Drop In
-    setting, since 3.18 (Drop In). The cloud holds conversations in a session of 3.15 or
-    later, where it opens Drop Ins, and subscribes to no event: a resumed session keeps them as
-    they were, as its version keeps them."""
+    setting, since 3.18 (Drop In). The cloud holds ``conversations`` with the device in a
+    session of any version if the device's hello holds them, and subscribes to no event: a
+    resumed session keeps them as they were, as a resuming hello that changes the device's
+    term gets a new session (The session, hello)."""
     given: dict[str, Any] = {}
     if choices is not None and minor >= CHOICES_MINOR and (update := choices.update.fields()):
         given["update"] = update
@@ -628,7 +638,9 @@ def cloud_hello(
         **said,
         "time": instant(now),
         "ping_interval": ping_interval,
-        "conversations": minor >= DROP_IN_MINOR,
+        # Those that a device asks for, since 3.0, and Drop Ins, since 3.15
+        # (docs/decisions/0031-conversations.md).
+        "conversations": conversations,
         "events": [],
         **({"choices": given} if given else {}),
     }
@@ -645,6 +657,21 @@ def bye(reason: Bye, message: str | None = None) -> dict[str, Any]:
     return said if message is None else {**said, "message": message[:MAX_BYE]}
 
 
-def error(reply_to: int, code: Code, text: str) -> dict[str, Any]:
-    """An error about the device's message ``reply_to``, to number and send."""
-    return {"type": "error", "reply_to": reply_to, "code": str(code), "message": text[:MAX_ERROR]}
+def error(reply_to: int, code: Code, text: str, retry_after: float | None = None) -> dict[str, Any]:
+    """An error about the device's message ``reply_to``, to number and send, with the seconds
+    before the device may try again, if the cloud knows them (Errors)."""
+    said = {"type": "error", "reply_to": reply_to, "code": str(code), "message": text[:MAX_ERROR]}
+    return said if retry_after is None else {**said, "retry_after": retry_after}
+
+
+def conversation_start(reply_to: int, conversation: UUID, url: str, token: str) -> dict[str, Any]:
+    """The cloud's answer to the device's conversation.request ``reply_to``, to number and
+    send: the conversation that it asked for, to which it listens, in the LiveKit room that
+    ``url`` and ``token`` reach (Conversations, Opening one)."""
+    return {
+        "type": CONVERSATION_START,
+        "reply_to": reply_to,
+        "conversation": str(conversation),
+        "listen": True,
+        "media": {LIVEKIT: {"url": url, "token": token}},
+    }

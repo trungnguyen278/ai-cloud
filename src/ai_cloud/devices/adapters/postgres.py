@@ -2,13 +2,14 @@
 """The devices' store, in PostgreSQL (docs/decisions/0008-data-and-tokens.md)."""
 
 import hashlib
-from collections.abc import AsyncIterator, Collection
+from collections.abc import AsyncIterator, Collection, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import (
+    Column,
     ColumnElement,
     Row,
     Table,
@@ -27,7 +28,8 @@ from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from ai_cloud.devices.db.tables import challenges, devices, idempotency_keys, keys
+from ai_cloud.devices.db.tables import OUTBOX, challenges, devices, idempotency_keys, keys
+from ai_cloud.devices.domain.events import DeviceRemoved
 from ai_cloud.devices.domain.holds import Bond
 from ai_cloud.devices.domain.model import (
     Answer,
@@ -254,10 +256,17 @@ class PostgresTransaction:
             idempotency_keys.c.device_id == device_id,
             idempotency_keys.c.home_id == home_id,
         )
-        removed = await self._db.execute(
-            delete(devices).where(devices.c.id == device_id, devices.c.home_id == home_id)
-        )
-        return removed.rowcount == 1
+        removed = (
+            await self._db.execute(
+                delete(devices)
+                .where(devices.c.id == device_id, devices.c.home_id == home_id)
+                .returning(devices.c.create_time)
+            )
+        ).first()
+        if removed is None:
+            return False
+        await OUTBOX.write(self._db, DeviceRemoved(device_id, home_id, removed.create_time))
+        return True
 
     # What goes with a home, a person's place in it, or an account. The challenges first: a
     # registration that used one holds it until it ends, so this waits for it, and what is read
@@ -268,8 +277,12 @@ class PostgresTransaction:
     async def forget_home(self, home_id: UUID) -> list[UUID]:
         await self._forget(challenges, challenges.c.home_id == home_id)
         await self._forget(idempotency_keys, idempotency_keys.c.home_id == home_id)
-        revoked = await self._forget(devices, devices.c.home_id == home_id)
-        return [device_id for (device_id,) in revoked]
+        revoked = await self._forget(
+            devices, devices.c.home_id == home_id, also=(devices.c.create_time,)
+        )
+        for device_id, registered in revoked:
+            await OUTBOX.write(self._db, DeviceRemoved(device_id, home_id, registered))
+        return [device_id for device_id, _ in revoked]
 
     async def forget_member(self, home_id: UUID, account_id: UUID) -> None:
         await self._forget(
@@ -285,17 +298,23 @@ class PostgresTransaction:
         await self._forget(challenges, challenges.c.account_id == account_id)
         await self._forget(idempotency_keys, idempotency_keys.c.account_id == account_id)
 
-    async def _forget(self, table: Table, *where: ColumnElement[bool]) -> list[tuple[Any, ...]]:
+    async def _forget(
+        self, table: Table, *where: ColumnElement[bool], also: Sequence[Column[Any]] = ()
+    ) -> list[tuple[Any, ...]]:
         """Delete the rows of ``table`` that match ``where``, holding them first in the order
-        of their primary key; the primary keys of those it deleted. Two transactions that
-        forget some of the same rows, as an owner's account and its home do at once, then take
-        them in one order, and never wait for each other in a circle. Deleting through an
-        index would take them in that index's order."""
+        of their primary key; the primary keys of those it deleted, each followed by its
+        columns ``also``. Two transactions that forget some of the same rows, as an owner's
+        account and its home do at once, then take them in one order, and never wait for each
+        other in a circle. Deleting through an index would take them in that index's order."""
         key = list(table.primary_key.columns)
-        held = await self._db.execute(select(*key).where(*where).order_by(*key).with_for_update())
+        held = await self._db.execute(
+            select(*key, *also).where(*where).order_by(*key).with_for_update()
+        )
         rows = [tuple(row) for row in held]
         if rows:
-            await self._db.execute(delete(table).where(tuple_(*key).in_(rows)))
+            await self._db.execute(
+                delete(table).where(tuple_(*key).in_([row[: len(key)] for row in rows]))
+            )
         return rows
 
     # The first answers to requests with an Idempotency-Key.
