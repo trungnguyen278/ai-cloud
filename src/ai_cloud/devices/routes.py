@@ -45,7 +45,7 @@ from ai_cloud.shared.app_api import (
 )
 from ai_cloud.shared.names import trimmed
 from ai_cloud.shared.oauth import CHALLENGE, OAuthError, bearer, form
-from ai_cloud.shared.problems import MEDIA_TYPE, UNAVAILABLE, Problem
+from ai_cloud.shared.problems import MEDIA_TYPE, Problem, cannot_serve
 from ai_cloud.shared.protocols import protocol_schema
 
 log = logging.getLogger(__name__)
@@ -279,12 +279,13 @@ def router(service: DevicesService, tokens: DeviceTokens, links: Links) -> APIRo
             # The device connects again after its backoff, to another replica.
             await websocket.send_denial_response(_unavailable(error).response())
             return
-        except UNAVAILABLE:
-            # A store that cannot serve now: 503, as the API answers it (shared.problems).
-            raise
-        except Exception:
-            # As the API answers a failure of its own (shared.problems): only an attempt whose
-            # token verified gets this far, within its device's rate.
+        except Exception as error:
+            if cannot_serve(error):
+                # A store that cannot serve now: 503, as the API answers it (shared.problems).
+                raise
+            # As the API answers a failure of its own (shared.problems), a store set up wrong
+            # included: only an attempt whose token verified gets this far, within its
+            # device's rate.
             log.exception("a device's connection could not be opened")
             await websocket.send_denial_response(Problem(500).response())
             return

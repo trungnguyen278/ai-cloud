@@ -8,6 +8,7 @@ run. There are no ORM sessions.
 """
 
 import logging
+import ssl
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,6 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_en
 from sqlalchemy.pool import AsyncAdaptedQueuePool, PoolProxiedConnection
 
 from ai_cloud.shared.config import ConfigError, Settings
+from ai_cloud.shared.outages import OutageLog
 
 log = logging.getLogger(__name__)
 
@@ -154,9 +156,9 @@ class _Pool(AsyncAdaptedQueuePool):
     """The engine's pool, which raises ``DatabaseUnreachable`` for a connection that it cannot
     give: none opens, as when PostgreSQL's host refuses it, names no address or answers nothing
     within ``connect_timeout``; none is free within ``pool_timeout``; or PostgreSQL refuses it for
-    now, as while it starts. It warns once as that starts, and again as its cause changes, and
-    says when it gives one again, as the rates do of Redis
-    (docs/decisions/0027-rates-without-redis.md, decision 4)."""
+    now, as while it starts. It warns once for each cause while that lasts, and says when it
+    gives one again, as the rates do of Redis
+    (docs/decisions/0030-an-outage-told-from-a-store-set-up-wrong.md, decision 4)."""
 
     # Where SQLAlchemy's own lines of the pool go, such as "Pool disposed" at INFO: its own
     # logger, as SQLAlchemy names it for its own subclasses of Engine and Connection
@@ -164,8 +166,14 @@ class _Pool(AsyncAdaptedQueuePool):
     # went to the cloud's logger, which writes INFO, and into the operator commands' output.
     _sqla_logger_namespace = f"{AsyncAdaptedQueuePool.__module__}.{AsyncAdaptedQueuePool.__name__}"
 
-    # The cause last logged, while the pool gives no connection.
-    _failing: str | None = None
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        # Each pool its own, a pool that SQLAlchemy makes anew included (Pool.recreate).
+        self._outage = OutageLog(
+            log,
+            "no connection to PostgreSQL can be had: what needs one fails until it can",
+            "a connection to PostgreSQL can be had again",
+        )
 
     def connect(self) -> PoolProxiedConnection:
         try:
@@ -173,18 +181,9 @@ class _Pool(AsyncAdaptedQueuePool):
         except Exception as error:
             if not _cannot_serve(error):
                 raise
-            cause = _cause(error)
-            if self._failing != cause:
-                self._failing = cause
-                log.warning(
-                    "no connection to PostgreSQL can be had: what needs one fails until it can",
-                    exc_info=True,
-                    extra={"cause": cause},
-                )
+            self._outage.failed(error, _cause(error))
             raise DatabaseUnreachable("no connection to PostgreSQL can be had now") from error
-        if self._failing is not None:
-            self._failing = None
-            log.info("a connection to PostgreSQL can be had again")
+        self._outage.served()
         return connection
 
 
@@ -212,7 +211,15 @@ def _unreachable(context: ExceptionContext) -> DatabaseUnreachable | None:
 def _cannot_serve(error: BaseException) -> bool:
     """Whether ``error`` says that PostgreSQL cannot serve now: an ``OSError`` of the driver,
     such as a connection refused or a ``TimeoutError``, the pool's ``TimeoutError`` for no free
-    connection, or one of the SQLSTATEs above."""
+    connection, or one of the SQLSTATEs above.
+
+    Not a certificate of PostgreSQL's that does not verify, by its name, its issuer or its
+    dates, which asyncpg raises as ``ssl`` does, an ``OSError`` too, when the database's URL
+    asks for ``verify-ca`` or ``verify-full`` (asyncpg 0.32, connect_utils.py,
+    _create_ssl_connection): the deployment's error, which waiting does not mend, as a password
+    refused is (docs/decisions/0030-an-outage-told-from-a-store-set-up-wrong.md)."""
+    if isinstance(error, ssl.SSLCertVerificationError):
+        return False
     if isinstance(error, OSError | PoolTimeout):
         return True
     state = getattr(error, "sqlstate", None)

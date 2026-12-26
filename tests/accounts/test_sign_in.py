@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+import logging
 import time
 from collections.abc import AsyncIterator, Callable
 from types import SimpleNamespace
@@ -22,8 +23,10 @@ from app_api import (
     spaced,
 )
 from outage import LOOPBACK, Outage, unused_port
+from redis import exceptions
 
 from ai_cloud.accounts.adapters import development
+from ai_cloud.shared import rates
 from ai_cloud.shared.protocols import platform_dir
 
 pytestmark = pytest.mark.anyio
@@ -92,9 +95,12 @@ async def test_while_redis_is_a_replica_cut_off_from_its_primary_a_sign_in_waits
     """A replica refuses each write with READONLY while replica-read-only is on, as by
     default; once it serves no stale data, it refuses nearly every command that READONLY lets
     through with MASTERDOWN, which Redis checks after READONLY, as after a failover that left
-    the cloud on one (Redis 8.12.2, server.c, processCommand). As while Redis cannot be
-    reached: 503 temporarily_unavailable with no Retry-After, and the nonce stays unused
-    (docs/decisions/0029-a-database-that-cannot-serve.md)."""
+    the cloud on one (Redis 8.12.2, server.c, processCommand). A rate's script, which declares
+    no flags, meets the same: MASTERDOWN before it runs, and READONLY at its first write, whose
+    code its error keeps (script.c, scriptPrepareForRun and scriptVerifyWriteCommandAllow;
+    script_lua.c, luaCallFunction). As while Redis cannot be reached: 503, as OAuth's
+    temporarily_unavailable at the token endpoint, with no Retry-After, and the nonce stays
+    unused (docs/decisions/0029-a-database-that-cannot-serve.md)."""
     id_token = await cloud.id_token()
     chosen = {"replica-read-only": read_only, "replica-serve-stale-data": stale}
     served = {}
@@ -105,13 +111,60 @@ async def test_while_redis_is_a_replica_cut_off_from_its_primary_a_sign_in_waits
     await cloud.redis("REPLICAOF", LOOPBACK, unused_port())
     try:
         refused = await cloud.exchange(id_token)
+        not_rated = await cloud.http.post("/app/v1/nonces")
     finally:
         await cloud.redis("REPLICAOF", "NO", "ONE")
         for option, value in served.items():
             await cloud.redis("CONFIG SET", option, value)
     oauth_error(refused, "temporarily_unavailable", 503)
     assert "retry-after" not in refused.headers
+    problem(not_rated, 503)
+    assert "retry-after" not in not_rated.headers
     assert (await cloud.exchange(id_token)).status_code == 200
+
+
+async def test_while_redis_s_memory_is_full_a_nonce_waits(
+    cloud, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Redis at its maxmemory, under noeviction, refuses a write with OOM, which waiting
+    mends as keys expire, as PostgreSQL's class 53 does: the nonce's rate cannot count, 503
+    with no Retry-After, of which the rates warn once (Redis 8.12.2, script.c,
+    scriptVerifyOOM; docs/decisions/0030-an-outage-told-from-a-store-set-up-wrong.md)."""
+    caplog.set_level(logging.INFO, logger=rates.__name__)
+    # The policy first, and back last: a policy that evicts, under a maxmemory of 1 byte,
+    # would evict every key.
+    chosen = {"maxmemory-policy": "noeviction", "maxmemory": "1"}
+    served = {}
+    for option, value in chosen.items():
+        served[option] = (await cloud.redis("CONFIG GET", option))[option]
+        await cloud.redis("CONFIG SET", option, value)
+    try:
+        refused = await cloud.http.post("/app/v1/nonces")
+    finally:
+        for option, value in reversed(served.items()):
+            await cloud.redis("CONFIG SET", option, value)
+    problem(refused, 503)
+    assert "retry-after" not in refused.headers
+    warned = [record for record in caplog.records if record.name == rates.__name__]
+    assert [getattr(record, "cause", None) for record in warned] == ["OutOfMemoryError"]
+    assert await cloud.nonce()
+
+
+async def test_while_redis_refuses_the_cloud_s_credentials_a_request_fails_as_the_cloud_s_own(
+    make_cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not an outage, which waiting does not mend, and which would answer 503 for as long as
+    it lasts: the error itself, at the nonce's rate and at the nonces' store alike, which the
+    server answers 500 and logs (docs/decisions/0030-an-outage-told-from-a-store-set-up-
+    wrong.md)."""
+    outage = Outage(monkeypatch)
+    cloud = await make_cloud()
+    id_token = await cloud.id_token()
+    await outage.misconfigure()
+    with pytest.raises(exceptions.AuthenticationError):
+        await cloud.http.post("/app/v1/nonces")
+    with pytest.raises(exceptions.AuthenticationError):
+        await cloud.exchange(id_token)
 
 
 async def test_a_nonce_the_cloud_did_not_issue_is_refused(cloud) -> None:
