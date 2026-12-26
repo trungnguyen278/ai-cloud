@@ -15,7 +15,7 @@ import httpx2
 import pytest
 from app_api import Cloud, Family, bearer, conforms, once, problem
 from device import Device
-from drop_in_rows import added, ends_written
+from drop_in_rows import added, asking, ends_written
 from examples import steps
 from link import Link, linked, served, token
 from outage import Outage
@@ -25,9 +25,9 @@ from sqlalchemy import text
 
 from ai_cloud.accounts.api import MemberRemoved, SessionEnded
 from ai_cloud.devices.adapters.redis import REQUESTS, RedisRelay
-from ai_cloud.devices.api import RELAY_RATE_PREFIX, Reply
+from ai_cloud.devices.api import RELAY_RATE_PREFIX, EndReason, Reply
 from ai_cloud.devices.service.links import Session
-from ai_cloud.drop_ins.adapters.postgres import PostgresStore
+from ai_cloud.drop_ins.adapters.postgres import PostgresStore, PostgresTransaction
 from ai_cloud.drop_ins.api import DropIns
 from ai_cloud.drop_ins.service import Endings
 from ai_cloud.shared.app_api import PAGE_SIZE_MAX
@@ -153,11 +153,13 @@ async def reason(cloud: Cloud, drop_in: str) -> str | None:
     return why
 
 
-async def waiting(cloud: Cloud) -> bool:
-    """Whether a request of the api waits for a lock in PostgreSQL."""
+async def waiting(cloud: Cloud, name: str = "ai-cloud api") -> bool:
+    """Whether a connection named ``name``, the api's if none, waits for a lock in
+    PostgreSQL."""
     [[count]] = await cloud.sql(
         "SELECT count(*) FROM pg_stat_activity "
-        "WHERE application_name = 'ai-cloud api' AND wait_event_type = 'Lock'"
+        "WHERE application_name = :name AND wait_event_type = 'Lock'",
+        name=name,
     )
     return count > 0
 
@@ -619,6 +621,95 @@ async def test_the_switch_turned_off_ends_every_drop_in_not_allowed(make_cloud) 
         assert "media" not in record
         problem(await start(cloud, family.member, family, device.id), 409, "drop_in_unavailable")
     assert await records(cloud) == 1
+
+
+async def test_a_start_waits_for_a_turn_under_way_and_reads_what_it_turned(make_cloud) -> None:
+    """A turn off that has written the switch, and not committed, holds it: a start waits,
+    then reads the switch off, and leaves no Drop In (the app API 1.17, Dropping in;
+    docs/decisions/0020-drop-in.md, decision 3)."""
+    rooms = Rooms()
+    cloud, family, device = await ready(make_cloud, rooms=rooms)
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(**TAKES)
+        engine = create_engine(cloud.database, cloud.settings.database, "ai-cloud holder")
+        try:
+            async with engine.connect() as holder:
+                await holder.begin()
+                # A turn off, written and not committed yet...
+                turning = PostgresTransaction(holder)
+                await turning.turn(False, datetime.now(UTC))
+                assert await turning.end_all(EndReason.NOT_ALLOWED, datetime.now(UTC)) == 0
+                starting = start(cloud, family.member, family, device.id)
+
+                async def stalled() -> bool:
+                    return await waiting(cloud)
+
+                # ...for which the start waits.
+                await until(stalled)
+                await holder.commit()
+            problem(await starting, 409, "drop_in_unavailable")
+        finally:
+            await engine.dispose()
+    assert await kept(cloud) == 0
+
+
+async def test_a_turn_off_waits_for_a_start_under_way_and_ends_its_drop_in(make_cloud) -> None:
+    """A start holds the switch from its read until it stores its Drop In: a turn off waits
+    for it, then ends that Drop In too, which answers as one that a turn ended while the
+    cloud waited for the device. Read without the lock, the switch let the start store its
+    Drop In once the turn had ended every other, and nothing ended it (the app API 1.17,
+    Dropping in: "Turning it off ends each Drop In under way")."""
+    rooms = Rooms()
+    cloud, family, device = await ready(make_cloud, rooms=rooms)
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(**TAKES)
+        engine = create_engine(cloud.database, cloud.settings.database, "ai-cloud holder")
+        try:
+            async with engine.connect() as holder:
+                await holder.begin()
+                # Another Drop In on the device, added and not committed yet, for which the
+                # start waits as it adds its own, holding the switch...
+                assert await PostgresTransaction(holder).add(*asking(device.id))
+                starting = start(cloud, family.member, family, device.id)
+
+                async def stalled() -> bool:
+                    return await waiting(cloud)
+
+                await until(stalled)
+                # ...for which the turn waits in turn.
+                turning = asyncio.create_task(turned(cloud, False))
+
+                async def turn_stalled() -> bool:
+                    return await waiting(cloud, "ai-cloud tests")
+
+                await until(turn_stalled)
+                await holder.rollback()
+            await turning
+            problem(await starting, 409, "drop_in_unavailable")
+        finally:
+            await engine.dispose()
+    [[unended]] = await cloud.sql("SELECT count(*) FROM drop_ins.drop_ins WHERE end_time IS NULL")
+    assert unended == 0
+    assert await records(cloud) == 0
+
+
+async def test_a_start_shares_the_switch_with_others(make_cloud) -> None:
+    """The lock of a start's read lets other starts read: a Drop In goes on while another
+    transaction holds the switch so."""
+    rooms = Rooms()
+    cloud, family, device = await ready(make_cloud, rooms=rooms)
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(**TAKES)
+        engine = create_engine(cloud.database, cloud.settings.database, "ai-cloud holder")
+        try:
+            async with engine.connect() as holder:
+                await holder.begin()
+                assert await PostgresTransaction(holder).switch(lock=True)
+                async with asyncio.timeout(5):
+                    await live(cloud, rooms, link, family, device)
+                await holder.rollback()
+        finally:
+            await engine.dispose()
 
 
 # The device's ends.

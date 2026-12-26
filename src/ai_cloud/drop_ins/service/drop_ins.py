@@ -131,7 +131,11 @@ class DropInsService:
                 if retried.drop_in.state is State.PENDING:
                     raise IdempotencyKeyBusy("the first request with this key still runs")
                 return self._started(retried.drop_in)
-            target = await self._target(store, home_id, device_id)
+            # The switch is held from its read until the Drop In is stored: a turn that ends
+            # every Drop In waits for it, then ends this one too, and one under way has the
+            # read wait, then read what it turned (the app API, Dropping in: "Turning it off
+            # ends each Drop In under way"; docs/decisions/0020-drop-in.md, decision 3).
+            target = await self._target(store, home_id, device_id, lock=True)
             if not (target.on and target.allowed):
                 raise DropInNotAllowed("the device does not allow a Drop In")
             drop_in = DropIn(
@@ -167,7 +171,7 @@ class DropInsService:
         person = await self._person(principal, home_id)
         async with self._store.transaction() as store:
             _seen(await store.drop_in(drop_in_id), home_id, person)
-            await self._check_allowed(store)
+            await self._check_allowed(store, lock=False)
             if await store.end(drop_in_id, EndReason.USER, now()):
                 log.info("a Drop In was ended", extra={"drop_in": str(drop_in_id)})
             # Read again, whichever end stood: another may have come first.
@@ -235,19 +239,22 @@ class DropInsService:
             raise NotFound("no such home among the account's")
         return person
 
-    async def _target(self, store: Transaction, home_id: UUID, device_id: UUID) -> Target:
+    async def _target(
+        self, store: Transaction, home_id: UUID, device_id: UUID, *, lock: bool
+    ) -> Target:
         """The device, if the cloud would ask it for a Drop In: the problems that come before
-        the device's own answer, but for those of the conversations and its connection."""
+        the device's own answer, but for those of the conversations and its connection. With
+        ``lock``, the switch is held until the transaction ends."""
         target = await self._devices.target(home_id, device_id)
         if target is None:
             raise NotFound("no such device in the home")
-        await self._check_allowed(store)
+        await self._check_allowed(store, lock=lock)
         if not target.takes:
             raise DropInUnavailable("the device takes no Drop In")
         return target
 
-    async def _check_allowed(self, store: Transaction) -> None:
-        if not allowed(await store.switch(), served=self._rooms is not None):
+    async def _check_allowed(self, store: Transaction, *, lock: bool) -> None:
+        if not allowed(await store.switch(lock=lock), served=self._rooms is not None):
             raise DropInUnavailable("the service does not allow Drop In")
 
     async def _still_theirs(self, access_token: str, drop_in: DropIn) -> None:
@@ -403,7 +410,7 @@ class DropInsService:
             return self._started(found)
         await self._person(await self._people.principal(access_token), asked.home_id)
         async with self._store.transaction() as store:
-            await self._target(store, asked.home_id, asked.device_id)
+            await self._target(store, asked.home_id, asked.device_id, lock=False)
         raise DeviceFailed("the Drop In ended before the device joined")
 
     def _started(self, drop_in: DropIn) -> Started:
