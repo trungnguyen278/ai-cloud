@@ -71,17 +71,22 @@ class PostgresTransaction:
     # The switch.
 
     async def switch(self, *, lock: bool) -> bool | None:
-        read = select(switch.c.allowed).where(switch.c.id == SWITCH)
         if lock:
-            # FOR SHARE, which a turn's upsert waits for, since it locks the row to update it,
-            # and which waits for that upsert, then reads the row that it wrote (PostgreSQL
-            # 18, 13.2.1 and 13.3.2, read 2026-12-26). FOR KEY SHARE would let the upsert
-            # through, and FOR UPDATE would have every start wait for every other.
-            read = read.with_for_update(read=True)
-        found = await self._db.execute(read)
+            # The switch's advisory lock, shared, which a turn's exclusive one waits for, and
+            # which waits for a turn under way or already waiting: PostgreSQL's lock manager
+            # queues a request behind a waiter whose lock it conflicts with (lock.c,
+            # LockAcquireExtended), so that a stream of starts never holds a turn off. A
+            # row's FOR SHARE would: a share of a row that others share skips the turn waiting
+            # for it (heapam.c, heap_lock_tuple; the review of #86). The read is a statement of
+            # its own, so that its snapshot, taken once the lock is held, sees the turn that
+            # it waited for, which a commit shows before it lets its locks go (xact.c,
+            # CommitTransaction; PostgreSQL 18, 9.28.10 and 13.3.5, read 2026-12-26).
+            await self._db.execute(select(func.pg_advisory_xact_lock_shared(SWITCH_LOCK)))
+        found = await self._db.execute(select(switch.c.allowed).where(switch.c.id == SWITCH))
         return found.scalar_one_or_none()
 
     async def turn(self, on: bool, now: datetime) -> None:
+        await self._db.execute(select(func.pg_advisory_xact_lock(SWITCH_LOCK)))
         given = insert(switch).values(id=SWITCH, allowed=on, update_time=now)
         await self._db.execute(
             given.on_conflict_do_update(
@@ -372,8 +377,17 @@ def _drop_in(row: Row[Any]) -> DropIn:
     )
 
 
+def _lock(name: bytes) -> int:
+    """An advisory lock's name: a bigint, as PostgreSQL's locks are named by. Two that share
+    one would only wait for each other."""
+    return int.from_bytes(hashlib.sha256(name).digest()[:8], signed=True)
+
+
+# The advisory lock of the service's switch, which a turn holds alone and a start shares.
+SWITCH_LOCK = _lock(b"drop_ins.switch")
+
+
 def idempotency_lock(account_id: UUID, key: UUID) -> int:
     """The advisory lock of an account's Idempotency-Key, for its Drop Ins: a bigint, as
     PostgreSQL's locks are named by. Two that share one would only wait for each other."""
-    digest = hashlib.sha256(b"drop_ins.idempotency_key\0" + account_id.bytes + key.bytes).digest()
-    return int.from_bytes(digest[:8], signed=True)
+    return _lock(b"drop_ins.idempotency_key\0" + account_id.bytes + key.bytes)

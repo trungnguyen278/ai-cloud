@@ -2,6 +2,7 @@
 
 - **Status:** Accepted, 2026-12-25: technical decisions delegated to the assistant by the coordinator's brief on the app API 1.22.
 - **Date:** 2026-12-25
+- **Amended by:** [0029](0029-a-database-that-cannot-serve.md), 2026-12-26: Redis that serves as a replica, `READONLY` or `MASTERDOWN`, counts as Redis that cannot be reached (decision 1); one handler answers the rates, Redis and PostgreSQL alike, and the OAuth endpoints are marked, not caught in each route (decision 3); PostgreSQL's outage is logged by the engines' pools, as the rates log Redis's (decision 4).
 
 ## Context
 

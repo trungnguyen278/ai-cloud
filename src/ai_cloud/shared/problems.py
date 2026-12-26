@@ -13,11 +13,23 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from starlette.exceptions import HTTPException
+from starlette.requests import HTTPConnection
 
+from ai_cloud.shared import database, oauth, redis
 from ai_cloud.shared.rates import RatesUnavailable
-from ai_cloud.shared.redis import UNREACHABLE, UNREACHABLE_DETAIL
 
 MEDIA_TYPE = "application/problem+json"
+
+# What the cloud cannot serve a request without, now: its rates' count, Redis, or PostgreSQL
+# (docs/decisions/0027-rates-without-redis.md, docs/decisions/0029-a-database-that-cannot-serve.md).
+UNAVAILABLE: tuple[type[Exception], ...] = (
+    RatesUnavailable,
+    *redis.UNREACHABLE,
+    *database.UNREACHABLE,
+)
+# What a store that cannot be reached answers, which names neither the store nor any value
+# (SEC-5).
+UNREACHABLE_DETAIL = "a store that the request needs cannot be reached now"
 
 
 class Problem(Exception):
@@ -70,18 +82,19 @@ def install(app: FastAPI) -> None:
         # The routes read their own bodies; this is a path or query FastAPI checked.
         return Problem(400, "the request's parameters are malformed").response()
 
-    async def uncounted(_: Request, error: Exception) -> Response:
-        # A rate that cannot count refuses: 503 with no Retry-After, since nobody knows how
-        # long Redis stays away, and logged by the rates alone, once while it lasts
-        # (docs/decisions/0027-rates-without-redis.md).
-        return Problem(503, str(error)).response()
-
-    async def unreachable(_: Request, _error: Exception) -> Response:
-        # Redis away answers as a rate that cannot count, whatever reached it first, such as
-        # the presence that a request reads before its rate: one cause, one answer, and
-        # not logged, since every request would log it, and the api's listeners on Redis warn
-        # of it (docs/decisions/0027-rates-without-redis.md).
-        return Problem(503, UNREACHABLE_DETAIL).response()
+    async def unavailable(connection: HTTPConnection, error: Exception) -> Response:
+        # A rate that cannot count, Redis away, or PostgreSQL that cannot serve: 503 with no
+        # Retry-After, since nobody knows how long that lasts, whatever the request met first,
+        # such as the presence that it reads before its rate. An OAuth endpoint answers it as
+        # OAuth does, temporarily_unavailable, and a WebSocket that is not open yet gets it as
+        # its handshake's answer. Not logged here, since every request would log it: the
+        # rates, the api's listeners on Redis and the engines' pools warn of it once while it
+        # lasts (docs/decisions/0027-rates-without-redis.md,
+        # docs/decisions/0029-a-database-that-cannot-serve.md).
+        detail = str(error) if isinstance(error, RatesUnavailable) else UNREACHABLE_DETAIL
+        if oauth.is_endpoint(connection.scope):
+            return oauth.OAuthError("temporarily_unavailable", detail, 503).response()
+        return Problem(503, detail).response()
 
     async def failed(_: Request, _error: Exception) -> Response:
         # Starlette raises the error again once this is sent, and the server logs it.
@@ -90,7 +103,6 @@ def install(app: FastAPI) -> None:
     app.add_exception_handler(Problem, problem)
     app.add_exception_handler(HTTPException, http_error)
     app.add_exception_handler(RequestValidationError, invalid)
-    app.add_exception_handler(RatesUnavailable, uncounted)
-    for error in UNREACHABLE:
-        app.add_exception_handler(error, unreachable)
+    for error in UNAVAILABLE:
+        app.add_exception_handler(error, unavailable)
     app.add_exception_handler(Exception, failed)

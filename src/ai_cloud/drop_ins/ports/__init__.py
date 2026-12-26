@@ -24,12 +24,13 @@ class Transaction(Protocol):
     async def switch(self, *, lock: bool) -> bool | None:
         """Whether the service allows Drop In, as an operator turned it last; None if none
         has. With ``lock``, the switch is held until the transaction ends, shared with others
-        that hold it so: a turn waits for them, and their reads wait for a turn under way and
-        read what it turned."""
+        that hold it so: a turn waits for them, and their reads wait for a turn under way or
+        waiting, in turn, and read what it turned."""
         ...
 
     async def turn(self, on: bool, now: datetime) -> None:
-        """Turn the switch on or off, at ``now``."""
+        """Turn the switch on or off, at ``now``, holding it alone until the transaction
+        ends."""
         ...
 
     # Drop Ins.

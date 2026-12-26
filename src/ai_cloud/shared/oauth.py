@@ -3,18 +3,22 @@
 error (RFC 6749, 3.2, 5.1 and 5.2), and the bearer tokens that requests carry (RFC 6750).
 The app's sign-in and API, and the devices' tokens and control channels, all speak it."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from typing import Any
 from urllib.parse import parse_qsl
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
 from starlette.datastructures import Headers
+from starlette.types import Scope
 
 FORM = "application/x-www-form-urlencoded"
 # What answers carrying tokens or personal data say to caches (RFC 6749, 5.1).
 NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 # What a resource answers along with a 401 for its access token (RFC 6750, 3).
 CHALLENGE = {"WWW-Authenticate": 'Bearer error="invalid_token"'}
+# The attribute that marks a route's function as an OAuth endpoint.
+_ENDPOINT = "ai_cloud_oauth_endpoint"
 
 
 class OAuthError(Exception):
@@ -37,6 +41,21 @@ class OAuthError(Exception):
     def response(self) -> JSONResponse:
         body = {"error": self.error, "error_description": self.description}
         return JSONResponse(body, self.status, headers={**NO_STORE, **self.headers})
+
+
+def endpoint[Route: Callable[..., Any]](route: Route) -> Route:
+    """Mark ``route``, a route's function, as an OAuth endpoint: what the cloud cannot serve
+    there now, it answers as OAuth does, with ``temporarily_unavailable`` (shared.problems), as
+    Django marks a view with ``csrf_exempt``."""
+    setattr(route, _ENDPOINT, True)
+    return route
+
+
+def is_endpoint(scope: Scope) -> bool:
+    """Whether the route that a request reached is an OAuth endpoint: its function, which the
+    router names in the request's scope (Starlette 1.10, ``Router``)."""
+    route = scope.get("route")
+    return getattr(getattr(route, "endpoint", None), _ENDPOINT, False) is True
 
 
 def bearer(headers: Headers) -> str | None:

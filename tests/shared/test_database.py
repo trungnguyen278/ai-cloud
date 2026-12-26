@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: MIT
+import asyncio
+import logging
 import secrets
 import traceback
 from collections.abc import Callable
 from typing import Any
 
 import pytest
+from outage import DatabaseOutage, ended
 from sqlalchemy import (
     Column,
     Integer,
@@ -17,11 +20,24 @@ from sqlalchemy import (
     select,
     text,
 )
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from ai_cloud.shared import database
 from ai_cloud.shared.config import ConfigError
-from ai_cloud.shared.database import DatabaseSettings, database_url, each_row
+from ai_cloud.shared.database import (
+    DatabaseSettings,
+    DatabaseUnreachable,
+    database_url,
+    each_row,
+)
+
+# What the engines' pools say as PostgreSQL stops giving connections, and gives them again.
+NONE_HAD = "no connection to PostgreSQL can be had: what needs one fails until it can"
+HAD_AGAIN = "a connection to PostgreSQL can be had again"
+NOT_SERVED = "PostgreSQL could not serve a statement"
 
 
 @pytest.mark.parametrize("scheme", ["postgresql", "postgres", "postgresql+asyncpg"])
@@ -150,3 +166,304 @@ async def test_what_postgresql_says_of_a_row_stays_out_of_its_error(
     assert getattr(original, "detail", "absent") is None  # SQLAlchemy's copy of it
     assert getattr(original, "sqlstate", None) == code
     assert getattr(original.__cause__, "constraint_name", None) == constraint
+
+
+# PostgreSQL that cannot serve now (docs/decisions/0029-a-database-that-cannot-serve.md).
+
+
+def logged(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str, str | None]]:
+    """What the engines have logged: each record's level, message and cause."""
+    return [
+        (record.levelno, record.getMessage(), getattr(record, "cause", None))
+        for record in caplog.records
+        if record.name == database.__name__
+    ]
+
+
+def carried(caplog: pytest.LogCaptureFixture) -> list[BaseException | None]:
+    """The error that each of the engines' records carries, for its traceback."""
+    return [
+        record.exc_info[1] if record.exc_info else None
+        for record in caplog.records
+        if record.name == database.__name__
+    ]
+
+
+async def served(engine: AsyncEngine) -> bool:
+    """Whether ``engine`` gets an answer from PostgreSQL."""
+    async with engine.connect() as connection:
+        return await connection.scalar(select(1)) == 1
+
+
+@pytest.mark.anyio
+async def test_the_pool_writes_its_own_lines_where_sqlalchemy_does(
+    postgres_url: str, make_settings: Callable[..., Any]
+) -> None:
+    """SQLAlchemy's lines of the pool, such as "Pool disposed" at INFO, go to SQLAlchemy's
+    logger, which the cloud keeps at WARNING: under the cloud's, they filled the operator
+    commands' output."""
+    engine = database.create_engine(postgres_url, make_settings().database, "ai-cloud tests")
+    try:
+        assert engine.pool.logger.name == "sqlalchemy.pool.impl.AsyncAdaptedQueuePool"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_while_no_connection_opens_the_engine_says_so_once(
+    postgres_url: str, make_settings: Callable[..., Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    """Nothing listens where PostgreSQL should: DatabaseUnreachable, raised from the driver's
+    own error, of which the pool warns once while it lasts, and which it says has ended."""
+    caplog.set_level(logging.INFO, logger=database.__name__)
+    outage = DatabaseOutage()
+    settings = make_settings().database
+    engine = outage.watch(database.create_engine(postgres_url, settings, "ai-cloud tests"))
+    causes = []
+    try:
+        outage.cut()
+        for _ in range(2):
+            with pytest.raises(DatabaseUnreachable) as raised:
+                async with engine.connect():
+                    pass
+            causes.append(raised.value.__cause__)
+        assert all(isinstance(cause, ConnectionRefusedError) for cause in causes)
+        outage.mend()
+        assert await served(engine)
+        assert await served(engine)
+    finally:
+        await engine.dispose()
+    assert logged(caplog) == [
+        (logging.WARNING, NONE_HAD, "builtins.ConnectionRefusedError"),
+        (logging.INFO, HAD_AGAIN, None),
+    ]
+    [warned, _] = carried(caplog)
+    assert warned is causes[0]
+
+
+@pytest.mark.anyio
+async def test_a_pool_with_no_connection_free_in_time_says_so_as_its_cause_changes(
+    postgres_url: str, make_settings: Callable[..., Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    """Every connection busy past pool_timeout: DatabaseUnreachable, from the pool's own
+    TimeoutError. Then PostgreSQL stops, which ends the connection that the pool holds, and
+    nothing listens where it was: its ping finds the connection lost, and no other opens. The
+    pool warns again, of the new cause."""
+    caplog.set_level(logging.INFO, logger=database.__name__)
+    outage = DatabaseOutage()
+    changes = {"pool_size": 1, "max_overflow": 0, "pool_timeout": 0.1}
+    settings = make_settings(database=changes).database
+    name = "ai-cloud busy"
+    engine = outage.watch(database.create_engine(postgres_url, settings, name))
+    try:
+        async with engine.connect() as held:
+            await held.scalar(select(1))
+            with pytest.raises(DatabaseUnreachable) as busy:
+                async with engine.connect():
+                    pass
+        assert isinstance(busy.value.__cause__, PoolTimeout)
+        outage.cut()
+        await ended(postgres_url, settings, name)
+        with pytest.raises(DatabaseUnreachable) as gone:
+            async with engine.connect():
+                pass
+        assert isinstance(gone.value.__cause__, ConnectionRefusedError)
+        outage.mend()
+        assert await served(engine)
+    finally:
+        await engine.dispose()
+    assert logged(caplog) == [
+        (logging.WARNING, NONE_HAD, "sqlalchemy.exc.TimeoutError"),
+        (logging.WARNING, NONE_HAD, "builtins.ConnectionRefusedError"),
+        (logging.INFO, HAD_AGAIN, None),
+    ]
+
+
+@pytest.mark.anyio
+async def test_a_connection_that_postgresql_ended_is_replaced_before_it_is_used(
+    postgres_url: str, make_settings: Callable[..., Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    """PostgreSQL's restart ends the connections that the pool holds: the ping of the next
+    checkout finds its connection lost, and the pool opens another, which serves
+    (pool_pre_ping). Nothing says that PostgreSQL could not serve."""
+    caplog.set_level(logging.INFO, logger=database.__name__)
+    settings = make_settings().database
+    name = "ai-cloud restarted"
+    engine = database.create_engine(postgres_url, settings, name)
+    try:
+        assert await served(engine)
+        await ended(postgres_url, settings, name)
+        assert await served(engine)
+    finally:
+        await engine.dispose()
+    assert logged(caplog) == []
+
+
+@pytest.mark.anyio
+async def test_a_statement_whose_connection_is_lost_is_unreachable(
+    postgres_url: str, make_settings: Callable[..., Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    """Its connection ended as the statement ran: DatabaseUnreachable, logged, and the pool
+    opens another for what comes next."""
+    engine = database.create_engine(postgres_url, make_settings().database, "ai-cloud tests")
+    try:
+        async with engine.connect() as connection:
+            with pytest.raises(DatabaseUnreachable):
+                await connection.execute(text("SELECT pg_terminate_backend(pg_backend_pid())"))
+        assert await served(engine)
+    finally:
+        await engine.dispose()
+    [(level, message, _)] = logged(caplog)
+    assert (level, message) == (logging.WARNING, NOT_SERVED)
+
+
+@pytest.mark.anyio
+async def test_a_statement_on_a_connection_that_the_driver_closed_is_unreachable(
+    postgres_url: str, make_settings: Callable[..., Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    """A connection that the driver closed, as after its protocol failed: SQLAlchemy finds it
+    lost, from an error with no SQLSTATE, and DatabaseUnreachable says so; the pool opens
+    another for what comes next."""
+    engine = database.create_engine(postgres_url, make_settings().database, "ai-cloud tests")
+    try:
+        async with engine.connect() as connection:
+            raw = await connection.get_raw_connection()
+            await raw.driver_connection.close()
+            with pytest.raises(DatabaseUnreachable) as raised:
+                await connection.execute(text("SELECT 1"))
+        assert getattr(raised.value.__cause__, "sqlstate", "none read") is None
+        assert await served(engine)
+    finally:
+        await engine.dispose()
+    [(level, message, _)] = logged(caplog)
+    assert (level, message) == (logging.WARNING, NOT_SERVED)
+
+
+@pytest.mark.anyio
+async def test_a_statement_with_no_answer_within_its_timeout_is_unreachable(
+    postgres_url: str, make_settings: Callable[..., Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    """No answer within command_timeout: DatabaseUnreachable, from the driver's TimeoutError,
+    which a caller's own deadline would otherwise read as its own, and the engine serves what
+    comes next."""
+    settings = make_settings(database={"command_timeout": 0.2}).database
+    engine = database.create_engine(postgres_url, settings, "ai-cloud tests")
+    try:
+        async with engine.connect() as connection:
+            with pytest.raises(DatabaseUnreachable) as raised:
+                await connection.execute(text("SELECT pg_sleep(5)"))
+        assert type(raised.value.__cause__) is TimeoutError
+        assert await served(engine)
+    finally:
+        await engine.dispose()
+    assert logged(caplog) == [(logging.WARNING, NOT_SERVED, "builtins.TimeoutError")]
+    [warned] = carried(caplog)
+    assert warned is raised.value.__cause__
+
+
+@pytest.mark.anyio
+async def test_a_deadline_that_passes_in_a_statement_stays_the_caller_s(
+    postgres_url: str, make_settings: Callable[..., Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    """A caller's deadline, asyncio.timeout, cancels the statement that it waits for: its own
+    TimeoutError, not DatabaseUnreachable, which the cancellation would make, since SQLAlchemy
+    counts it as a lost connection."""
+    engine = database.create_engine(postgres_url, make_settings().database, "ai-cloud tests")
+    try:
+        async with engine.connect() as connection:
+            with pytest.raises(TimeoutError) as raised:
+                async with asyncio.timeout(0.2):
+                    await connection.execute(text("SELECT pg_sleep(5)"))
+        assert isinstance(raised.value.__cause__, asyncio.CancelledError)
+        assert await served(engine)
+    finally:
+        await engine.dispose()
+    assert logged(caplog) == []
+
+
+@pytest.mark.anyio
+async def test_postgresql_that_refuses_a_connection_for_now_is_unreachable(
+    postgres_url: str, make_settings: Callable[..., Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    """PostgreSQL answers, and refuses the connection for now: too many connections, 53300, as
+    for a role whose connections are all taken (PostgreSQL 18, miscinit.c,
+    InitializeSessionUserId). DatabaseUnreachable, logged with the SQLSTATE alone."""
+    settings = make_settings().database
+    role, password = f"limited_{secrets.token_hex(4)}", secrets.token_hex(16)
+    admin = database.create_engine(postgres_url, settings, "ai-cloud tests")
+    url = make_url(postgres_url).set(username=role, password=password)
+    engine = database.create_engine(url.render_as_string(hide_password=False), settings, role)
+    try:
+        async with admin.begin() as connection:
+            await connection.execute(
+                text(f"CREATE ROLE {role} LOGIN PASSWORD '{password}' CONNECTION LIMIT 0")
+            )
+        with pytest.raises(DatabaseUnreachable) as raised:
+            async with engine.connect():
+                pass
+    finally:
+        await engine.dispose()
+        async with admin.begin() as connection:
+            await connection.execute(text(f"DROP ROLE IF EXISTS {role}"))
+        await admin.dispose()
+    assert getattr(raised.value.__cause__, "sqlstate", None) == "53300"
+    assert logged(caplog) == [(logging.WARNING, NONE_HAD, "53300")]
+    assert password not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_postgresql_that_refuses_the_cloud_s_password_is_not_unreachable(
+    postgres_url: str, make_settings: Callable[..., Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    """A password that PostgreSQL refuses, 28P01, is the deployment's error, which waiting
+    does not mend: the driver's error, as before, which a 500 answers and the server logs."""
+    url = make_url(postgres_url).set(password=secrets.token_hex(16))
+    settings = make_settings().database
+    refused = url.render_as_string(hide_password=False)
+    engine = database.create_engine(refused, settings, "ai-cloud tests")
+    try:
+        with pytest.raises(DBAPIError) as raised:
+            async with engine.connect():
+                pass
+    finally:
+        await engine.dispose()
+    assert getattr(raised.value.orig, "sqlstate", None) == "28P01"
+    assert logged(caplog) == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("state", "unreachable"),
+    [
+        ("08006", True),  # connection_failure
+        ("53100", True),  # disk_full
+        ("53300", True),  # too_many_connections
+        ("57P01", True),  # admin_shutdown
+        ("57P02", True),  # crash_shutdown
+        ("57P03", True),  # cannot_connect_now
+        ("57014", False),  # query_canceled
+        ("57P04", False),  # database_dropped
+        ("40001", False),  # serialization_failure
+        ("42501", False),  # insufficient_privilege
+    ],
+)
+async def test_what_postgresql_says_of_a_statement_that_it_cannot_serve_is_unreachable(
+    postgres_url: str,
+    make_settings: Callable[..., Any],
+    caplog: pytest.LogCaptureFixture,
+    state: str,
+    unreachable: bool,
+) -> None:
+    """By its SQLSTATE alone, on a connection that stays open: classes 08 and 53, and 57P01 to
+    57P03, as HikariCP and Spring read them; any other stays the driver's error."""
+    raising = f"DO $$ BEGIN RAISE EXCEPTION 'raised' USING ERRCODE = '{state}'; END $$"
+    engine = database.create_engine(postgres_url, make_settings().database, "ai-cloud tests")
+    try:
+        async with engine.connect() as connection:
+            with pytest.raises(DatabaseUnreachable if unreachable else DBAPIError) as raised:
+                await connection.execute(text(raising))
+    finally:
+        await engine.dispose()
+    original = raised.value.__cause__ if unreachable else raised.value.orig
+    assert getattr(original, "sqlstate", None) == state
+    assert logged(caplog) == ([(logging.WARNING, NOT_SERVED, state)] if unreachable else [])
