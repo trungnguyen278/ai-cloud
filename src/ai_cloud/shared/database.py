@@ -7,6 +7,7 @@ Alembic environment in ``migrations/``. Queries are SQL expressions, written whe
 run. There are no ORM sessions.
 """
 
+import logging
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,9 +29,13 @@ from sqlalchemy import (
 )
 from sqlalchemy.engine import URL, ExceptionContext, make_url
 from sqlalchemy.exc import ArgumentError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
+from sqlalchemy.pool import AsyncAdaptedQueuePool, PoolProxiedConnection
 
 from ai_cloud.shared.config import ConfigError, Settings
+
+log = logging.getLogger(__name__)
 
 DATABASE_URL_ENV = "AI_CLOUD_DATABASE_URL"
 
@@ -54,6 +59,27 @@ NAMING_CONVENTION = {
     "fk": "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s",
     "pk": "pk_%(table_name)s",
 }
+
+
+# The SQLSTATEs by which PostgreSQL says that it cannot serve now, whatever was asked: a
+# connection that fails (class 08), resources that run out, its connections included (class 53),
+# and a server that shuts down, crashed, or starts or recovers (57P01, 57P02 and 57P03)
+# (PostgreSQL 18, Appendix A, read 2026-12-26). HikariCP drops a connection for class 08 and those
+# three, and Spring reads classes 08 and 53 as a resource's failure
+# (docs/decisions/0029-a-database-that-cannot-serve.md).
+_CANNOT_SERVE_CLASSES = frozenset({"08", "53"})
+_CANNOT_SERVE_STATES = frozenset({"57P01", "57P02", "57P03"})
+
+
+class DatabaseUnreachable(Exception):
+    """PostgreSQL cannot serve now: no connection opens, or none is free in time, or the one in
+    use is lost, or a statement gets no answer within its timeout. What needs it answers 503
+    with no Retry-After, as while Redis cannot be reached
+    (docs/decisions/0029-a-database-that-cannot-serve.md)."""
+
+
+# The errors by which the engines say so, as shared.redis.UNREACHABLE says it of Redis.
+UNREACHABLE = (DatabaseUnreachable,)
 
 
 class DatabaseSettings(Settings):
@@ -102,6 +128,7 @@ def create_engine(url: str, settings: DatabaseSettings, application_name: str) -
     ``application_name`` names its connections in PostgreSQL's own views."""
     engine = create_async_engine(
         database_url(url),
+        poolclass=_Pool,
         pool_size=settings.pool_size,
         max_overflow=settings.max_overflow,
         pool_timeout=settings.pool_timeout,
@@ -119,7 +146,88 @@ def create_engine(url: str, settings: DatabaseSettings, application_name: str) -
         },
     )
     event.listen(engine.sync_engine, "handle_error", _hide_detail)
+    event.listen(engine.sync_engine, "handle_error", _unreachable, retval=True)
     return engine
+
+
+class _Pool(AsyncAdaptedQueuePool):
+    """The engine's pool, which raises ``DatabaseUnreachable`` for a connection that it cannot
+    give: none opens, as when PostgreSQL's host refuses it, names no address or answers nothing
+    within ``connect_timeout``; none is free within ``pool_timeout``; or PostgreSQL refuses it for
+    now, as while it starts. It warns once as that starts, and again as its cause changes, and
+    says when it gives one again, as the rates do of Redis
+    (docs/decisions/0027-rates-without-redis.md, decision 4)."""
+
+    # Where SQLAlchemy's own lines of the pool go, such as "Pool disposed" at INFO: its own
+    # logger, as SQLAlchemy names it for its own subclasses of Engine and Connection
+    # (sqlalchemy/log.py, _qual_logger_name_for_cls, 2.1.6). Named after this module, they
+    # went to the cloud's logger, which writes INFO, and into the operator commands' output.
+    _sqla_logger_namespace = f"{AsyncAdaptedQueuePool.__module__}.{AsyncAdaptedQueuePool.__name__}"
+
+    # The cause last logged, while the pool gives no connection.
+    _failing: str | None = None
+
+    def connect(self) -> PoolProxiedConnection:
+        try:
+            connection = super().connect()
+        except Exception as error:
+            if not _cannot_serve(error):
+                raise
+            cause = _cause(error)
+            if self._failing != cause:
+                self._failing = cause
+                log.warning(
+                    "no connection to PostgreSQL can be had: what needs one fails until it can",
+                    exc_info=True,
+                    extra={"cause": cause},
+                )
+            raise DatabaseUnreachable("no connection to PostgreSQL can be had now") from error
+        if self._failing is not None:
+            self._failing = None
+            log.info("a connection to PostgreSQL can be had again")
+        return connection
+
+
+def _unreachable(context: ExceptionContext) -> DatabaseUnreachable | None:
+    """``DatabaseUnreachable`` for a statement that PostgreSQL could not serve: its connection
+    lost, its server shutting down, or no answer within ``command_timeout``; logged each time,
+    since each is a statement of its own. SQLAlchemy raises it in place of its own error, after
+    it has dropped a lost connection (``handle_error``, SQLAlchemy 2.1.6).
+
+    Not in the pool's pre-ping, whose failure SQLAlchemy reads itself, to open a new connection
+    in place of a lost one; nor for what is not an ``Exception``, such as a task's cancellation,
+    which SQLAlchemy counts as a lost connection, and which must go on as it is: a deadline's
+    ``asyncio.timeout`` reads it."""
+    error = context.original_exception
+    if context.is_pre_ping or not isinstance(error, Exception):
+        return None
+    if not (context.is_disconnect or _cannot_serve(error)):
+        return None
+    log.warning(
+        "PostgreSQL could not serve a statement", exc_info=error, extra={"cause": _cause(error)}
+    )
+    return DatabaseUnreachable("PostgreSQL could not serve a statement")
+
+
+def _cannot_serve(error: BaseException) -> bool:
+    """Whether ``error`` says that PostgreSQL cannot serve now: an ``OSError`` of the driver,
+    such as a connection refused or a ``TimeoutError``, the pool's ``TimeoutError`` for no free
+    connection, or one of the SQLSTATEs above."""
+    if isinstance(error, OSError | PoolTimeout):
+        return True
+    state = getattr(error, "sqlstate", None)
+    return isinstance(state, str) and (
+        state[:2] in _CANNOT_SERVE_CLASSES or state in _CANNOT_SERVE_STATES
+    )
+
+
+def _cause(error: BaseException) -> str:
+    """What a log says of ``error``'s cause, which names no value: its SQLSTATE, or its type."""
+    state = getattr(error, "sqlstate", None)
+    if isinstance(state, str):
+        return state
+    kind = type(error)
+    return f"{kind.__module__}.{kind.__qualname__}"
 
 
 def _hide_detail(context: ExceptionContext) -> None:

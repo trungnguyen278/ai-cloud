@@ -18,12 +18,19 @@ REDIS_URL_ENV = "AI_CLOUD_REDIS_URL"
 
 _SCHEMES = ("redis://", "rediss://", "unix://")
 
-# The errors by which redis-py says that Redis cannot be reached now: no connection, or no
-# answer in time. What needs Redis then answers 503, with no Retry-After, as a rate that cannot
-# count does (docs/decisions/0027-rates-without-redis.md).
-UNREACHABLE = (exceptions.ConnectionError, exceptions.TimeoutError)
-# What such an answer says, which names no value (SEC-5).
-UNREACHABLE_DETAIL = "a store that the request needs cannot be reached now"
+# The errors by which redis-py says that Redis cannot serve now: no connection, its subclasses'
+# LOADING included, or no answer in time (docs/decisions/0027-rates-without-redis.md); and a
+# server that is a replica, as during a failover, which refuses a write with READONLY, or that
+# lost its primary and serves no read, with MASTERDOWN (redis-py 8.2.1, redis/exceptions.py and
+# redis/_parsers/base.py; Redis's replication docs and redis.conf, read 2026-12-26;
+# docs/decisions/0029-a-database-that-cannot-serve.md). What needs Redis then answers 503, with
+# no Retry-After, as a rate that cannot count does.
+UNREACHABLE = (
+    exceptions.ConnectionError,
+    exceptions.TimeoutError,
+    exceptions.ReadOnlyError,
+    exceptions.MasterDownError,
+)
 
 
 class RedisSettings(Settings):

@@ -21,7 +21,7 @@ from app_api import (
     problem,
     spaced,
 )
-from outage import Outage
+from outage import LOOPBACK, Outage, unused_port
 
 from ai_cloud.accounts.adapters import development
 from ai_cloud.shared.protocols import platform_dir
@@ -78,6 +78,37 @@ async def test_while_redis_cannot_be_reached_a_sign_in_waits(
         refused = await cloud.exchange(id_token)
     finally:
         await outage.mend()
+    oauth_error(refused, "temporarily_unavailable", 503)
+    assert "retry-after" not in refused.headers
+    assert (await cloud.exchange(id_token)).status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("read_only", "stale"), [("yes", "yes"), ("no", "no")], ids=["read-only", "master down"]
+)
+async def test_while_redis_is_a_replica_cut_off_from_its_primary_a_sign_in_waits(
+    cloud, read_only: str, stale: str
+) -> None:
+    """A replica refuses each write with READONLY while replica-read-only is on, as by
+    default; once it serves no stale data, it refuses nearly every command that READONLY lets
+    through with MASTERDOWN, which Redis checks after READONLY, as after a failover that left
+    the cloud on one (Redis 8.12.2, server.c, processCommand). As while Redis cannot be
+    reached: 503 temporarily_unavailable with no Retry-After, and the nonce stays unused
+    (docs/decisions/0029-a-database-that-cannot-serve.md)."""
+    id_token = await cloud.id_token()
+    chosen = {"replica-read-only": read_only, "replica-serve-stale-data": stale}
+    served = {}
+    for option, value in chosen.items():
+        served[option] = (await cloud.redis("CONFIG GET", option))[option]
+        await cloud.redis("CONFIG SET", option, value)
+    # Nothing listens there, in Redis's container either.
+    await cloud.redis("REPLICAOF", LOOPBACK, unused_port())
+    try:
+        refused = await cloud.exchange(id_token)
+    finally:
+        await cloud.redis("REPLICAOF", "NO", "ONE")
+        for option, value in served.items():
+            await cloud.redis("CONFIG SET", option, value)
     oauth_error(refused, "temporarily_unavailable", 503)
     assert "retry-after" not in refused.headers
     assert (await cloud.exchange(id_token)).status_code == 200

@@ -693,6 +693,43 @@ async def test_a_turn_off_waits_for_a_start_under_way_and_ends_its_drop_in(make_
     assert await records(cloud) == 0
 
 
+async def test_a_start_waits_behind_a_turn_off_that_waits(make_cloud) -> None:
+    """A turn off that waits for a start under way holds the starts that come after it: they
+    wait behind it, then read the switch off, so that starts that keep coming cannot keep a
+    turn off waiting. Under a row's FOR SHARE, each new start's share of the switch passed the
+    turn that waited for it (docs/decisions/0020-drop-in.md, decision 3; the review of #86)."""
+    rooms = Rooms()
+    cloud, family, device = await ready(make_cloud, rooms=rooms)
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(**TAKES)
+        engine = create_engine(cloud.database, cloud.settings.database, "ai-cloud holder")
+        try:
+            async with engine.connect() as holder:
+                await holder.begin()
+                # A start under way, holding the switch...
+                assert await PostgresTransaction(holder).switch(lock=True)
+                # ...for which a turn off waits...
+                turning = asyncio.create_task(turned(cloud, False))
+
+                async def turn_stalled() -> bool:
+                    return await waiting(cloud, "ai-cloud tests")
+
+                await until(turn_stalled)
+                # ...and behind which a new start waits in turn.
+                starting = start(cloud, family.member, family, device.id)
+
+                async def stalled() -> bool:
+                    return await waiting(cloud)
+
+                await until(stalled)
+                await holder.rollback()
+            await turning
+            problem(await starting, 409, "drop_in_unavailable")
+        finally:
+            await engine.dispose()
+    assert await kept(cloud) == 0
+
+
 async def test_a_start_shares_the_switch_with_others(make_cloud) -> None:
     """The lock of a start's read lets other starts read: a Drop In goes on while another
     transaction holds the switch so."""

@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
-"""Redis gone, as the api's own clients meet it: nothing patched in the cloud, but its clients
-connecting where nothing listens, as while Redis is down (docs/decisions/0027-rates-without-
-redis.md). A test that patches a step instead lets every read of Redis before it work."""
+"""Redis or PostgreSQL gone, as the api's own clients meet it: nothing patched in the cloud, but
+its clients connecting where nothing listens, as while the store is down (docs/decisions/0027-
+rates-without-redis.md, docs/decisions/0029-a-database-that-cannot-serve.md). A test that
+patches a step instead lets every read of the store before it work."""
 
 import socket
 from itertools import chain
@@ -9,8 +10,15 @@ from typing import Any
 
 import pytest
 from redis.asyncio import Redis
+from sqlalchemy import event, text
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from ai_cloud.entry import api
+from ai_cloud.shared.database import DatabaseSettings, create_engine
+
+LOOPBACK = "127.0.0.1"
+# How long ``ended`` waits for each connection's process to end, in milliseconds.
+END_WAIT = 5000
 
 
 class Outage:
@@ -30,12 +38,10 @@ class Outage:
         monkeypatch.setattr(api, "create_redis", making)
 
     async def cut(self) -> None:
-        with socket.socket() as unused:
-            unused.bind(("127.0.0.1", 0))
-            port = unused.getsockname()[1]
+        port = unused_port()
         self._addresses = [_address(client) for client in self._clients]
         for client in self._clients:
-            await _point(client, "127.0.0.1", port)
+            await _point(client, LOOPBACK, port)
 
     async def mend(self) -> None:
         for client, (host, port) in zip(self._clients, self._addresses, strict=True):
@@ -55,3 +61,61 @@ async def _point(client: Redis, host: str, port: int) -> None:
     for connection in chain(pool._available_connections, pool._in_use_connections):
         connection.host, connection.port = host, port  # type: ignore[attr-defined]
     await pool.disconnect()
+
+
+class DatabaseOutage:
+    """PostgreSQL gone, as the engines that it watches meet it: ``cut`` has each connect at a
+    port where nothing listens, and ``mend`` has them connect where they did. What they hold
+    open stays open, as when PostgreSQL's host goes away; ``ended`` ends it, as PostgreSQL's
+    stop does."""
+
+    def __init__(self) -> None:
+        self._port: int | None = None
+
+    def watch(self, engine: AsyncEngine) -> AsyncEngine:
+        event.listen(engine.sync_engine, "do_connect", self._connecting)
+        return engine
+
+    def watch_api(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Watch the engines that the api makes from now on."""
+        made = api.create_engine
+
+        def making(*args: Any) -> AsyncEngine:
+            return self.watch(made(*args))
+
+        monkeypatch.setattr(api, "create_engine", making)
+
+    def cut(self) -> None:
+        self._port = unused_port()
+
+    def mend(self) -> None:
+        self._port = None
+
+    def _connecting(self, _dialect: Any, _record: Any, _args: Any, params: dict[str, Any]) -> None:
+        if self._port is not None:
+            params.update(host=LOOPBACK, port=self._port)
+
+
+async def ended(url: str, settings: DatabaseSettings, name: str = api.APPLICATION_NAME) -> None:
+    """End the connections to the database at ``url`` that are named ``name``, the api's if
+    none, as PostgreSQL's stop or restart does, once each one's process has ended
+    (pg_terminate_backend, PostgreSQL 18, 9.28.2)."""
+    engine = create_engine(url, settings, "ai-cloud outage")
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(
+                text(
+                    "SELECT pg_terminate_backend(pid, :wait) FROM pg_stat_activity"
+                    " WHERE application_name = :name"
+                ),
+                {"wait": END_WAIT, "name": name},
+            )
+    finally:
+        await engine.dispose()
+
+
+def unused_port() -> int:
+    """A port of this machine where nothing listens."""
+    with socket.socket() as unused:
+        unused.bind((LOOPBACK, 0))
+        return unused.getsockname()[1]

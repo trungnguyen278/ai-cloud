@@ -31,7 +31,6 @@ from ai_cloud.shared.app_api import (
 )
 from ai_cloud.shared.oauth import OAuthError
 from ai_cloud.shared.protocols import Schema, protocol_schema
-from ai_cloud.shared.redis import UNREACHABLE, UNREACHABLE_DETAIL
 
 # Fixed by the app API (platform/protocols/app/README.md, and schema.json).
 TOKEN_PATH = "/app/token"
@@ -69,6 +68,7 @@ def account_routes(service: AccountsService, Authenticated: Any, *, development:
         return JSONResponse({"nonce": nonce, "expires_in": lifetime}, 201, headers=NO_STORE)
 
     @routes.post(TOKEN_PATH)
+    @oauth.endpoint
     async def token(request: Request) -> Response:
         try:
             form = await oauth.form(request)
@@ -95,13 +95,9 @@ def account_routes(service: AccountsService, Authenticated: Any, *, development:
         except errors.ProviderUnavailable as error:
             log.warning("a provider is unavailable", extra={"reason": str(error)})
             return OAuthError("temporarily_unavailable", str(error), 503).response()
-        except UNREACHABLE:
-            # Redis away, at the nonces' store: as the devices' token endpoint answers it, and
-            # not logged, as the api's listeners warn of it (docs/decisions/0027-rates-without-
-            # redis.md).
-            return OAuthError("temporarily_unavailable", UNREACHABLE_DETAIL, 503).response()
 
     @routes.post(REVOKE_PATH)
+    @oauth.endpoint
     async def revoke(request: Request) -> Response:
         try:
             form = await oauth.form(request)

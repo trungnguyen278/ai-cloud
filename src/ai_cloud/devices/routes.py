@@ -24,6 +24,7 @@ from ai_cloud.devices.domain.assertion import ASSERTION_TYPE, GRANT_TYPE, TOKEN_
 from ai_cloud.devices.domain.model import ACTIONS, Answer, Registered, Shown
 from ai_cloud.devices.domain.requests import CANCEL, CONFIGURE, INSTALL, DeviceRequest
 from ai_cloud.devices.service import DevicesService, DeviceTokens, Links, Outcome
+from ai_cloud.shared import oauth
 from ai_cloud.shared.app_api import (
     API,
     NO_STORE,
@@ -44,10 +45,8 @@ from ai_cloud.shared.app_api import (
 )
 from ai_cloud.shared.names import trimmed
 from ai_cloud.shared.oauth import CHALLENGE, OAuthError, bearer, form
-from ai_cloud.shared.problems import MEDIA_TYPE, Problem
+from ai_cloud.shared.problems import MEDIA_TYPE, UNAVAILABLE, Problem
 from ai_cloud.shared.protocols import protocol_schema
-from ai_cloud.shared.rates import RatesUnavailable
-from ai_cloud.shared.redis import UNREACHABLE, UNREACHABLE_DETAIL
 
 log = logging.getLogger(__name__)
 
@@ -219,6 +218,7 @@ def router(service: DevicesService, tokens: DeviceTokens, links: Links) -> APIRo
     # The cloud link's token endpoint, which devices reach without the app API's version.
 
     @routes.post(TOKEN_PATH)
+    @oauth.endpoint
     async def device_token(request: Request) -> Response:
         try:
             fields = await form(request)
@@ -243,15 +243,6 @@ def router(service: DevicesService, tokens: DeviceTokens, links: Links) -> APIRo
             return error.response()
         except errors.DevicesError as error:
             return _refused(error).response()
-        except RatesUnavailable as error:
-            # Refused while its rate cannot count, with no Retry-After, so the device waits for
-            # its backoff, and logged by the rates alone (docs/decisions/0027-rates-without-
-            # redis.md).
-            return OAuthError("temporarily_unavailable", str(error), 503).response()
-        except UNREACHABLE:
-            # Redis away after the rates have counted, at the assertions' store, answers alike:
-            # one cause, one answer.
-            return OAuthError("temporarily_unavailable", UNREACHABLE_DETAIL, 503).response()
         body = {
             "access_token": issued.access_token,
             "token_type": "Bearer",
@@ -288,6 +279,9 @@ def router(service: DevicesService, tokens: DeviceTokens, links: Links) -> APIRo
             # The device connects again after its backoff, to another replica.
             await websocket.send_denial_response(_unavailable(error).response())
             return
+        except UNAVAILABLE:
+            # A store that cannot serve now: 503, as the API answers it (shared.problems).
+            raise
         except Exception:
             # As the API answers a failure of its own (shared.problems): only an attempt whose
             # token verified gets this far, within its device's rate.
