@@ -13,6 +13,7 @@ import httpx2
 import pytest
 from app_api import Cloud, bearer, problem
 from examples import unaccounted
+from outage import DatabaseOutage, ended
 
 from ai_cloud.accounts.adapters import development
 from ai_cloud.shared.protocols import platform_dir
@@ -49,6 +50,7 @@ REPLAYED = {
         "drop_ins/test_drop_ins.py::test_the_example_of_deleting_the_ended_records_runs_as_it_says"
     ),
     "held.json": "devices/test_example.py::test_the_held_example_runs_as_it_says",
+    "sign-out.json": "accounts/test_examples.py::test_the_sign_out_example_runs_as_it_says",
 }
 # The examples that no test replays, and why: those of minor versions above the one that the
 # cloud serves (README). The cloud serves every one now.
@@ -215,3 +217,43 @@ async def test_the_account_example_runs_as_it_says(make_cloud: Callable[..., Any
     await replay.run("account.json", {"The Pixel 8's refresh token": pixel_signed_out})
     # Signed out of the iPhone too, at the end.
     assert (await cloud.refresh(iphone["refresh_token"])).status_code == 400
+
+
+async def test_the_sign_out_example_runs_as_it_says(
+    make_cloud: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The store that cannot serve is PostgreSQL, which holds the session: the revocation that
+    it refuses ends nothing, and the same one ends the session once it serves again (the app
+    API 1.24, Signing out)."""
+    outage = DatabaseOutage()
+    outage.watch_api(monkeypatch)
+    cloud: Cloud = await make_cloud()
+    tokens = await cloud.sign_in("linh@example.com", "Linh")
+    replay = Replay(cloud, tokens)
+
+    async def cannot_serve() -> None:
+        outage.cut()
+        await ended(cloud.database, cloud.settings.database)
+
+    async def serves_again() -> None:
+        outage.mend()
+        # The revocation refused ended nothing: the session is open still.
+        await cloud.account(tokens)
+
+    async def session_ended() -> None:
+        problem(await cloud.http.get("/app/v1/account", headers=bearer(tokens)), 401)
+        refreshed = await cloud.refresh(tokens["refresh_token"])
+        assert refreshed.status_code == 400
+        assert refreshed.json()["error"] == "invalid_grant"
+
+    try:
+        await replay.run(
+            "sign-out.json",
+            {
+                "Linh has signed in": cannot_serve,
+                "Two minutes later": serves_again,
+                "The session has ended": session_ended,
+            },
+        )
+    finally:
+        outage.mend()

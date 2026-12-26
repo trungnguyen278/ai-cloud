@@ -17,6 +17,8 @@ from ai_cloud.entry import api
 from ai_cloud.shared.database import DatabaseSettings, create_engine
 
 LOOPBACK = "127.0.0.1"
+# A user that no Redis of the tests knows, and its password.
+UNKNOWN_USER = "ai-cloud-unknown"
 # How long ``ended`` waits for each connection's process to end, in milliseconds.
 END_WAIT = 5000
 
@@ -46,6 +48,18 @@ class Outage:
     async def mend(self) -> None:
         for client, (host, port) in zip(self._clients, self._addresses, strict=True):
             await _point(client, host, port)
+
+    async def misconfigure(self) -> None:
+        """Not an outage, but the deployment's error that one is told from: the clients sign
+        in as a user that Redis does not know, which it refuses with WRONGPASS, as when the
+        URL names the wrong one, their connections open now included (Redis's AUTH docs;
+        docs/decisions/0030-an-outage-told-from-a-store-set-up-wrong.md)."""
+        for client in self._clients:
+            pool = client.connection_pool
+            pool.connection_kwargs.update(username=UNKNOWN_USER, password=UNKNOWN_USER)
+            for connection in chain(pool._available_connections, pool._in_use_connections):
+                connection.username = connection.password = UNKNOWN_USER  # type: ignore[attr-defined]
+            await pool.disconnect()
 
 
 def _address(client: Redis) -> tuple[str, int]:

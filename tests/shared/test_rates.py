@@ -2,11 +2,14 @@
 import asyncio
 import logging
 import socket
+import ssl
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import redis.asyncio
+import tls
 from redis import exceptions
 
 from ai_cloud.shared import rates
@@ -17,6 +20,7 @@ from ai_cloud.shared.rates import (
     TokenBucket,
     address_subject,
 )
+from ai_cloud.shared.redis import unreachable
 
 
 @pytest.mark.anyio
@@ -168,12 +172,13 @@ class Scripts:
 
 
 @pytest.mark.anyio
-async def test_a_failure_of_the_rates_is_logged_as_it_starts_and_as_its_cause_changes(
+async def test_a_failure_of_the_rates_is_logged_once_for_each_cause_while_it_lasts(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Once for each cause while it lasts, whether counting or giving back meets it, and once
-    as the rates count again: what refuses every request is told, with no line for each,
-    such as Redis's memory full, which nothing else of the cloud sees."""
+    """Once for each cause while it lasts, whether counting or giving back meets it, causes
+    that take turns included, and once as the rates count again: what refuses every request
+    is told, with no line for each, such as Redis's memory full, which nothing else of the
+    cloud sees (docs/decisions/0030-an-outage-told-from-a-store-set-up-wrong.md)."""
     scripts = Scripts()
     client: Any = scripts
     limiter = RedisRateLimiter(client, ("test:", RateSettings(limit=1, period=60)))
@@ -198,6 +203,9 @@ async def test_a_failure_of_the_rates_is_logged_as_it_starts_and_as_its_cause_ch
     )
     await refused()
     assert logged()[1:] == [(logging.WARNING, "OutOfMemoryError")]
+    scripts.failure = exceptions.ConnectionError("Connection refused")
+    await refused()
+    assert logged()[2:] == []
     scripts.failure = None
     assert await limiter.wait("a") == 0
     await limiter.give_back("a")
@@ -205,6 +213,72 @@ async def test_a_failure_of_the_rates_is_logged_as_it_starts_and_as_its_cause_ch
     scripts.failure = exceptions.ConnectionError("Connection refused")
     await refused()
     assert logged()[3:] == [(logging.WARNING, "ConnectionError")]
+
+
+@pytest.mark.anyio
+async def test_a_certificate_of_redis_s_that_does_not_verify_is_passed_on_as_it_is(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A server whose certificate another authority issued than the one that the cloud
+    trusts: redis-py's ConnectionError, from ssl's error, which is no outage, but the
+    deployment's error, which waiting does not mend
+    (docs/decisions/0030-an-outage-told-from-a-store-set-up-wrong.md)."""
+    caplog.set_level(logging.INFO, logger=rates.__name__)
+    certificate = tls.authority(tmp_path, "redis")
+    trusted, _ = tls.authority(tmp_path, "trusted")
+    async with tls.serving(certificate, postgres=False) as port:
+        client = redis.asyncio.Redis.from_url(
+            f"rediss://{tls.LOOPBACK}:{port}", ssl_ca_certs=str(trusted), socket_connect_timeout=5
+        )
+        try:
+            limiter = RedisRateLimiter(client, ("test:", RateSettings(limit=4, period=60)))
+            with pytest.raises(exceptions.ConnectionError) as raised:
+                await limiter.wait("a")
+        finally:
+            await client.aclose()
+    assert isinstance(raised.value.__cause__, ssl.SSLCertVerificationError)
+    assert not unreachable(raised.value)
+    assert [record for record in caplog.records if record.name == rates.__name__] == []
+
+
+def certificate_refused() -> exceptions.ConnectionError:
+    """What redis-py raises for a certificate of Redis's that does not verify: a
+    ConnectionError from ssl's error (redis/asyncio/connection.py, AbstractConnection.connect)."""
+    error = exceptions.ConnectionError("Error connecting to localhost:6380.")
+    error.__cause__ = ssl.SSLCertVerificationError(1, "certificate verify failed")
+    return error
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        exceptions.AuthenticationError("invalid username-password pair or user is disabled."),
+        exceptions.AuthorizationError("Authorization error."),
+        certificate_refused(),
+        exceptions.NoPermissionError("this user has no permissions to run the 'evalsha' command"),
+        exceptions.ResponseError("Error running script"),
+    ],
+    ids=["password", "authorization", "certificate", "permission", "script"],
+)
+@pytest.mark.anyio
+async def test_an_error_of_the_deployment_or_the_rates_is_passed_on_as_it_is(
+    failure: Exception, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Not RatesUnavailable, which answers 503 for as long as the error lasts, which no wait
+    mends: the error itself, which refuses the action too, and which the server logs as its
+    own, unlogged by the rates (docs/decisions/0030-an-outage-told-from-a-store-set-up-wrong.md)."""
+    scripts = Scripts()
+    client: Any = scripts
+    limiter = RedisRateLimiter(client, ("test:", RateSettings(limit=1, period=60)))
+    caplog.set_level(logging.INFO, logger=rates.__name__)
+    scripts.failure = failure
+    with pytest.raises(type(failure)) as raised:
+        await limiter.wait("a")
+    assert raised.value is failure
+    with pytest.raises(type(failure)) as raised:
+        await limiter.give_back("a")
+    assert raised.value is failure
+    assert [record for record in caplog.records if record.name == rates.__name__] == []
 
 
 def test_a_bucket_takes_a_burst_then_its_rate(monkeypatch: pytest.MonkeyPatch) -> None:

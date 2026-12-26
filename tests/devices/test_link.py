@@ -1021,18 +1021,49 @@ async def test_attempts_without_a_valid_token_lock_no_device_out(make_cloud) -> 
 
 
 async def test_a_device_whose_connections_cannot_be_counted_is_told_to_try_again(
-    cloud, caplog: pytest.LogCaptureFixture
+    make_cloud, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """Redis gone as the device's connection is counted (docs/decisions/0027-rates-without-
+    redis.md)."""
+    outage = Outage(monkeypatch)
+    cloud = await make_cloud()
     _, _, device = await registered(cloud)
-    # Redis fails as the device's connection is counted: its key holds what no count reads.
-    await cloud.redis("HSET", CONNECTION_RATE_PREFIX + str(device.id), "due", "0")
+    access_token = await token(cloud, device)
     async with served(cloud) as at:
-        refusal = await refused(at, await token(cloud, device))
+        await outage.cut()
+        try:
+            refusal = await refused(at, access_token)
+        finally:
+            await outage.mend()
     assert refusal.status == 503
     assert refusal.headers["content-type"] == "application/problem+json"
     assert refusal.body["status"] == 503
     # After its backoff: Redis says nothing of when it will count again.
     assert "retry-after" not in refusal.headers
+    assert "Exception in ASGI application" not in caplog.text
+
+
+@pytest.mark.parametrize("wrong", ["key", "credentials"])
+async def test_a_device_whose_connections_are_counted_wrong_is_answered_as_the_api_answers(
+    make_cloud, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, wrong: str
+) -> None:
+    """Not an outage, which waiting does not mend: the rate's key holding what no count reads,
+    or Redis refusing the cloud's credentials. 500, and the error logged, as the API answers
+    a failure of its own (docs/decisions/0030-an-outage-told-from-a-store-set-up-wrong.md)."""
+    outage = Outage(monkeypatch)
+    cloud = await make_cloud()
+    _, _, device = await registered(cloud)
+    access_token = await token(cloud, device)
+    if wrong == "key":
+        await cloud.redis("HSET", CONNECTION_RATE_PREFIX + str(device.id), "due", "0")
+    else:
+        await outage.misconfigure()
+    async with served(cloud) as at:
+        refusal = await refused(at, access_token)
+    assert refusal.status == 500
+    assert refusal.headers["content-type"] == "application/problem+json"
+    assert refusal.body["status"] == 500
+    assert "a device's connection could not be opened" in caplog.text
     assert "Exception in ASGI application" not in caplog.text
 
 

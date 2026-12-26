@@ -2,11 +2,14 @@
 import asyncio
 import logging
 import secrets
+import ssl
 import traceback
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
+import tls
 from outage import DatabaseOutage, ended
 from sqlalchemy import (
     Column,
@@ -24,6 +27,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.pool import AsyncAdaptedQueuePool, PoolProxiedConnection
 
 from ai_cloud.shared import database
 from ai_cloud.shared.config import ConfigError
@@ -409,6 +413,78 @@ async def test_postgresql_that_refuses_a_connection_for_now_is_unreachable(
     assert getattr(raised.value.__cause__, "sqlstate", None) == "53300"
     assert logged(caplog) == [(logging.WARNING, NONE_HAD, "53300")]
     assert password not in caplog.text
+
+
+def test_a_pool_warns_once_for_each_cause_while_none_opens(
+    make_settings: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Causes that take turns, as the driver's connect_timeout and the pool's own timeout do
+    while PostgreSQL answers nothing: a warning for each, not one at each turn, and one line
+    once a connection is had (the review of #87;
+    docs/decisions/0030-an-outage-told-from-a-store-set-up-wrong.md)."""
+    caplog.set_level(logging.INFO, logger=database.__name__)
+    failures: list[Exception] = [
+        TimeoutError(),
+        PoolTimeout("no connection free"),
+        TimeoutError(),
+        PoolTimeout("no connection free"),
+    ]
+    had: Any = object()
+
+    def connect(_pool: AsyncAdaptedQueuePool) -> PoolProxiedConnection:
+        if failures:
+            raise failures.pop(0)
+        return had
+
+    monkeypatch.setattr(AsyncAdaptedQueuePool, "connect", connect)
+    url = "postgresql://ai-cloud@127.0.0.1/ai-cloud"
+    pool = database.create_engine(url, make_settings().database, "ai-cloud tests").sync_engine.pool
+    for _ in range(4):
+        with pytest.raises(DatabaseUnreachable):
+            pool.connect()
+    assert pool.connect() is had
+    assert pool.connect() is had
+    failures.append(TimeoutError())
+    with pytest.raises(DatabaseUnreachable):
+        pool.connect()
+    assert logged(caplog) == [
+        (logging.WARNING, NONE_HAD, "builtins.TimeoutError"),
+        (logging.WARNING, NONE_HAD, "sqlalchemy.exc.TimeoutError"),
+        (logging.INFO, HAD_AGAIN, None),
+        (logging.WARNING, NONE_HAD, "builtins.TimeoutError"),
+    ]
+
+
+@pytest.mark.anyio
+async def test_a_certificate_of_postgresql_s_that_does_not_verify_is_not_unreachable(
+    make_settings: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+) -> None:
+    """A server whose certificate another authority issued than the one that the cloud
+    trusts, under verify-full: the deployment's error, which waiting does not mend, as a
+    password refused is. ssl's own error, an OSError, which a 500 answers and the server logs,
+    and no warning of an outage
+    (docs/decisions/0030-an-outage-told-from-a-store-set-up-wrong.md)."""
+    caplog.set_level(logging.INFO, logger=database.__name__)
+    certificate = tls.authority(tmp_path, "postgresql")
+    trusted, _ = tls.authority(tmp_path, "trusted")
+    # The authority that the cloud trusts, by libpq's variable, which asyncpg reads too.
+    monkeypatch.setenv("PGSSLROOTCERT", str(trusted))
+    settings = make_settings().database
+    async with tls.serving(certificate, postgres=True) as port:
+        url = f"postgresql://ai-cloud@{tls.LOOPBACK}:{port}/ai-cloud?ssl=verify-full"
+        engine = database.create_engine(url, settings, "ai-cloud tests")
+        try:
+            with pytest.raises(ssl.SSLCertVerificationError):
+                async with engine.connect():
+                    pass
+        finally:
+            await engine.dispose()
+    assert logged(caplog) == []
 
 
 @pytest.mark.anyio

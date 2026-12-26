@@ -14,7 +14,9 @@ did not happen after all, once counted, may be given back, as Bucket4j's ``addTo
 what a failed operation took ("Returning tokens back to the bucket", read 2026-12-25).
 
 While Redis cannot count, ``RatesUnavailable`` says so, and every rate refuses the action
-(docs/decisions/0027-rates-without-redis.md).
+(docs/decisions/0027-rates-without-redis.md). Redis that refuses the cloud's credentials, or an
+error of the rates' own, refuses it too, as the error that it is, which the server logs as its
+own (docs/decisions/0030-an-outage-told-from-a-store-set-up-wrong.md).
 """
 
 import asyncio
@@ -29,6 +31,8 @@ from redis.commands.core import AsyncScript
 from redis.exceptions import RedisError
 
 from ai_cloud.shared.config import Settings
+from ai_cloud.shared.outages import OutageLog
+from ai_cloud.shared.redis import unreachable
 
 log = logging.getLogger(__name__)
 
@@ -99,14 +103,16 @@ class AddressRateSettings(RateSettings):
 
 
 class RatesUnavailable(Exception):
-    """What counts the rates cannot answer now, such as Redis while it is down."""
+    """What counts the rates cannot answer now, such as Redis while it is down: one of the
+    errors that ``shared.redis.unreachable`` says are an outage."""
 
 
 class RateLimiter(Protocol):
     async def wait(self, *subjects: str) -> float:
         """0 if each of ``subjects`` may act now under its rate, which counts in each;
         otherwise the seconds until all of them may, and nothing counts.
-        ``RatesUnavailable`` if nothing can be counted now."""
+        ``RatesUnavailable`` if nothing can be counted now; another error if the deployment
+        or the rates are wrong."""
         ...
 
     async def give_back(self, *subjects: str) -> None:
@@ -120,9 +126,10 @@ class RedisRateLimiter:
     settings. ``wait`` takes a subject for each, in the same order, and counts the action in
     every rate, or in none.
 
-    A failure is logged as it starts, and each time its cause changes, until the rates count
-    again: what makes them refuse is not always seen elsewhere, such as an error of the
-    script, Redis's memory full, or a permission that it lacks."""
+    An outage of Redis is logged once for each cause while it lasts, and as it ends: what
+    makes the rates refuse is not always seen elsewhere, such as Redis's memory full. Any other
+    error of Redis's, such as a script's own or a permission that the cloud lacks, is passed on
+    as it is (docs/decisions/0030-an-outage-told-from-a-store-set-up-wrong.md)."""
 
     def __init__(self, redis: Redis, *rates: tuple[str, RateSettings]) -> None:
         self._script = redis.register_script(_GCRA)
@@ -132,8 +139,11 @@ class RedisRateLimiter:
         for _, settings in rates:
             period = settings.period * _MICROSECONDS
             self._args += [f"{period:.3f}", f"{period / settings.limit:.3f}"]
-        # The cause of the failure last logged, while the rates fail.
-        self._failing: str | None = None
+        self._outage = OutageLog(
+            log,
+            "the rates cannot count: each request that they rate is refused",
+            "the rates count again",
+        )
 
     async def wait(self, *subjects: str) -> float:
         waited = await self._run(self._script, subjects)
@@ -148,18 +158,11 @@ class RedisRateLimiter:
         try:
             answer = await script(keys=keys, args=self._args)
         except RedisError as error:
-            cause = type(error).__name__
-            if self._failing != cause:
-                self._failing = cause
-                log.warning(
-                    "the rates cannot count: each request that they rate is refused",
-                    exc_info=True,
-                    extra={"cause": cause},
-                )
+            if not unreachable(error):
+                raise
+            self._outage.failed(error, type(error).__name__)
             raise RatesUnavailable("the rates cannot be counted now") from error
-        if self._failing is not None:
-            self._failing = None
-            log.info("the rates count again")
+        self._outage.served()
         return answer
 
 

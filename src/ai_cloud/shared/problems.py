@@ -12,6 +12,7 @@ from http import HTTPStatus
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
+from redis.exceptions import RedisError
 from starlette.exceptions import HTTPException
 from starlette.requests import HTTPConnection
 
@@ -21,7 +22,8 @@ from ai_cloud.shared.rates import RatesUnavailable
 MEDIA_TYPE = "application/problem+json"
 
 # What the cloud cannot serve a request without, now: its rates' count, Redis, or PostgreSQL
-# (docs/decisions/0027-rates-without-redis.md, docs/decisions/0029-a-database-that-cannot-serve.md).
+# (docs/decisions/0027-rates-without-redis.md, docs/decisions/0029-a-database-that-cannot-serve.md);
+# of Redis's errors, those that cannot_serve says are an outage.
 UNAVAILABLE: tuple[type[Exception], ...] = (
     RatesUnavailable,
     *redis.UNREACHABLE,
@@ -30,6 +32,16 @@ UNAVAILABLE: tuple[type[Exception], ...] = (
 # What a store that cannot be reached answers, which names neither the store nor any value
 # (SEC-5).
 UNREACHABLE_DETAIL = "a store that the request needs cannot be reached now"
+
+
+def cannot_serve(error: BaseException) -> bool:
+    """Whether ``error`` says that a store cannot serve now, which the cloud answers 503: one of
+    ``UNAVAILABLE``, but none of Redis's errors that are the deployment's, such as its
+    credentials refused, which answer 500 as any failure of the cloud's own does, and which the
+    server logs (docs/decisions/0030-an-outage-told-from-a-store-set-up-wrong.md)."""
+    if isinstance(error, RedisError):
+        return redis.unreachable(error)
+    return isinstance(error, UNAVAILABLE)
 
 
 class Problem(Exception):
@@ -90,7 +102,11 @@ def install(app: FastAPI) -> None:
         # its handshake's answer. Not logged here, since every request would log it: the
         # rates, the api's listeners on Redis and the engines' pools warn of it once while it
         # lasts (docs/decisions/0027-rates-without-redis.md,
-        # docs/decisions/0029-a-database-that-cannot-serve.md).
+        # docs/decisions/0029-a-database-that-cannot-serve.md). One of Redis's errors that is
+        # no outage goes on to failed, as the error that it is
+        # (docs/decisions/0030-an-outage-told-from-a-store-set-up-wrong.md).
+        if not cannot_serve(error):
+            raise error
         detail = str(error) if isinstance(error, RatesUnavailable) else UNREACHABLE_DETAIL
         if oauth.is_endpoint(connection.scope):
             return oauth.OAuthError("temporarily_unavailable", detail, 503).response()

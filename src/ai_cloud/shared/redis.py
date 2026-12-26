@@ -6,6 +6,7 @@ Every key starts with its module's name and a colon, so that the modules never m
 the one keyspace.
 """
 
+import ssl
 from typing import Annotated
 
 from pydantic import Field
@@ -19,18 +20,45 @@ REDIS_URL_ENV = "AI_CLOUD_REDIS_URL"
 _SCHEMES = ("redis://", "rediss://", "unix://")
 
 # The errors by which redis-py says that Redis cannot serve now: no connection, its subclasses'
-# LOADING included, or no answer in time (docs/decisions/0027-rates-without-redis.md); and a
-# server that is a replica, as during a failover, which refuses a write with READONLY, or that
-# lost its primary and serves no read, with MASTERDOWN (redis-py 8.2.1, redis/exceptions.py and
-# redis/_parsers/base.py; Redis's replication docs and redis.conf, read 2026-12-26;
-# docs/decisions/0029-a-database-that-cannot-serve.md). What needs Redis then answers 503, with
-# no Retry-After, as a rate that cannot count does.
+# LOADING included, or no answer in time (docs/decisions/0027-rates-without-redis.md); a server
+# that is a replica, as during a failover, which refuses a write with READONLY, or that lost its
+# primary and serves no read, with MASTERDOWN (docs/decisions/0029-a-database-that-cannot-serve.md);
+# and a server at its maxmemory, which refuses a write with OOM until keys expire, as
+# PostgreSQL's class 53 is (redis-py 8.2.1, redis/exceptions.py and redis/_parsers/base.py;
+# Redis's replication docs and redis.conf, read 2026-12-26;
+# docs/decisions/0030-an-outage-told-from-a-store-set-up-wrong.md). What needs Redis then
+# answers 503, with no Retry-After, as a rate that cannot count does. A code that gives back
+# what it took before it passes the error on catches these; whether the error is an outage is
+# unreachable's to say.
 UNREACHABLE = (
     exceptions.ConnectionError,
     exceptions.TimeoutError,
     exceptions.ReadOnlyError,
     exceptions.MasterDownError,
+    exceptions.OutOfMemoryError,
 )
+
+# The ConnectionErrors by which Redis refuses the cloud's credentials: WRONGPASS, NOAUTH, a
+# password given to a Redis that has none, and NOPERM at AUTH (redis-py 8.2.1,
+# redis/exceptions.py, where both carry ExceptionType.AUTH, and redis/_parsers/base.py). The
+# deployment's error, which waiting does not mend: redis-py's cluster client does not fail over
+# for them either, "AuthenticationError and AuthorizationError subclass ConnectionError but
+# cannot be repaired by a failover" (redis/asyncio/cluster.py, read 2026-12-26).
+MISCONFIGURED = (exceptions.AuthenticationError, exceptions.AuthorizationError)
+
+
+def unreachable(error: BaseException) -> bool:
+    """Whether ``error`` says that Redis cannot serve now, so that what needs it answers 503:
+    one of ``UNREACHABLE``, but not Redis refusing the cloud's credentials, nor a certificate
+    of Redis's that does not verify, which redis-py raises as a ``ConnectionError`` from
+    ``ssl``'s error (redis-py 8.2.1, redis/asyncio/connection.py, AbstractConnection.connect).
+    Those are the deployment's errors, which answer 500 and are logged as the server's own
+    (docs/decisions/0030-an-outage-told-from-a-store-set-up-wrong.md)."""
+    return (
+        isinstance(error, UNREACHABLE)
+        and not isinstance(error, MISCONFIGURED)
+        and not isinstance(error.__cause__, ssl.SSLCertVerificationError)
+    )
 
 
 class RedisSettings(Settings):

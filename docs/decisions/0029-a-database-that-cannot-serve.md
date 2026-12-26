@@ -3,6 +3,7 @@
 - **Status:** Accepted, 2026-12-26: technical decisions delegated to the assistant by the coordinator's brief on PostgreSQL down and #86's follow-ups.
 - **Date:** 2026-12-26
 - **Amends:** 0027, decision 1: Redis that serves as a replica, `READONLY` or `MASTERDOWN`, counts as Redis that cannot be reached; decision 3: one handler answers the rates, Redis and PostgreSQL alike, and the OAuth endpoints are marked, not caught in each route; decision 4: the engines' pools log PostgreSQL's outage as the rates log Redis's.
+- **Amended by:** [0030](0030-an-outage-told-from-a-store-set-up-wrong.md), 2026-12-26: a certificate of PostgreSQL's that does not verify is no outage (decision 1); Redis's memory full counts as Redis that cannot serve, and Redis that refuses the cloud's credentials or whose certificate does not verify does not (decision 2); the one handler passes on what is no outage (decision 3); the pool warns once for each cause while it gives no connection (decision 4).
 
 ## Context
 
