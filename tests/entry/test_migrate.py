@@ -20,6 +20,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.schema import AddConstraint, CreateIndex
 
 from ai_cloud.accounts.db.tables import MIGRATIONS as ACCOUNTS
+from ai_cloud.conversation.db.tables import MIGRATIONS as CONVERSATION
 from ai_cloud.devices.db.tables import MIGRATIONS as DEVICES
 from ai_cloud.drop_ins.db.tables import MIGRATIONS as DROP_INS
 from ai_cloud.entry.migrate import MODULES, alembic_config, migrate, revise
@@ -116,11 +117,12 @@ NEWEST = {
         "accounts_0009",
     ),
     DEVICES.schema: (
-        ["alembic_version", "challenges", "devices", "idempotency_keys", "keys"],
-        "devices_0012",
+        ["alembic_version", "challenges", "devices", "idempotency_keys", "keys", "outbox"],
+        "devices_0013",
     ),
     UPDATES.schema: (["alembic_version", "link_lowests", "software_lowests"], "updates_0001"),
     DROP_INS.schema: (["alembic_version", "drop_ins", "outbox", "switch"], "drop_ins_0004"),
+    CONVERSATION.schema: (["alembic_version", "conversations", "outbox"], "conversation_0001"),
 }
 
 

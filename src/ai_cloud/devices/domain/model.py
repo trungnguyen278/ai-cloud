@@ -314,10 +314,13 @@ class Target:
 @dataclass(frozen=True)
 class Held:
     """The conversation that the cloud holds with a device, as the module that opened it keeps
-    it: whether the device has joined its room yet."""
+    it: whether the device has joined its room yet, and whether it is a Drop In, which ends
+    ``not_allowed`` as its device leaves its home, where another ends ``error`` (Drop In,
+    Ending; Ending)."""
 
     conversation: UUID
     started: bool
+    drop_in: bool
 
 
 @dataclass(frozen=True)

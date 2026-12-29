@@ -107,6 +107,19 @@ def test_a_token_lets_one_identity_into_one_room_with_its_microphone_alone() -> 
         api.TokenVerifier(KEYS.api_key, "another-secret-of-32-characters-or-more").verify(token)
 
 
+def test_a_device_s_token_in_a_conversation_publishes_data_too() -> None:
+    """What it heard before the agent came, and that it stopped an answer, which it sends the
+    agent (docs/decisions/0031-conversations.md, decision 3); still no camera or screen."""
+    livekit = LiveKit(LiveKitSettings(**NAMED), KEYS)
+    token = livekit.token("bi", "device-1", data=True)
+    video = api.TokenVerifier(KEYS.api_key, KEYS.api_secret).verify(token).video
+    assert video is not None
+    assert (video.room_join, video.room) == (True, "bi")
+    assert video.can_publish_sources == ["microphone"]
+    assert (video.can_publish_data, video.can_subscribe) == (True, True)
+    assert not (video.room_create or video.room_admin or video.agent or video.hidden)
+
+
 @pytest.mark.parametrize(
     ("state", "joined"),
     [
@@ -147,6 +160,20 @@ async def test_the_cloud_opens_a_room_sees_who_joins_it_and_closes_it(server) ->
     try:
         assert await livekit.open_rooms([]) == set()
         assert not await livekit.joined("bi", "device-1")
+        # A room made for an agent has LiveKit dispatch it there; one made without, only the
+        # agents registered without a name, which the cloud's is not (ADR-0031).
+        await livekit.open_room("with-agent", agent="conversation")
+        server_api = api.LiveKitAPI(server.api_url, KEYS.api_key, KEYS.api_secret)
+        try:
+            dispatched = await server_api.agent_dispatch.list_dispatch("with-agent")
+            assert [each.agent_name for each in dispatched] == ["conversation"]
+            await livekit.open_room("without")
+            unnamed = await server_api.agent_dispatch.list_dispatch("without")
+            assert [each.agent_name for each in unnamed] == [""]
+            for room in ("with-agent", "without"):
+                await livekit.close_room(room)
+        finally:
+            await server_api.aclose()
         # A token opens no room that the cloud did not make.
         early = rtc.Room()
         with pytest.raises(rtc.ConnectError):

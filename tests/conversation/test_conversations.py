@@ -1,0 +1,628 @@
+# SPDX-License-Identifier: MIT
+"""The conversations that the devices ask for, as a robot asks on the cloud link and the cloud
+opens them with rooms kept in memory (tests/rooms.py; the cloud link, Conversations, Opening
+one; docs/decisions/0031-conversations.md): each answer, each end, what goes with a home, and
+what the worker does with each end."""
+
+import asyncio
+import uuid
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from uuid import UUID
+
+import pytest
+import redis.asyncio
+from app_api import Cloud, Family, bearer
+from conversation_rows import REGISTERED, added, ends_written, why
+from device import Device
+from drop_in_rows import added as added_drop_in
+from events_module import EVENTS, until
+from link import Link, linked, served, token
+from rooms import KEYS as LIVEKIT_KEYS
+from rooms import URL, Rooms
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from ai_cloud.accounts.api import HomeDeleted
+from ai_cloud.conversation.adapters.postgres import PostgresStore
+from ai_cloud.conversation.ports import Registrations as RegistrationsPort
+from ai_cloud.conversation.service import Conversations, Forgetting
+from ai_cloud.devices.api import (
+    Code,
+    DeviceRemoved,
+    EndReason,
+    Opened,
+    Refused,
+    Registrations,
+    Requested,
+    consumers,
+)
+from ai_cloud.drop_ins.adapters.postgres import PostgresStore as DropInStore
+from ai_cloud.entry import worker
+from ai_cloud.entry.worker import WorkerSecrets, serve
+from ai_cloud.shared.database import create_engine
+from ai_cloud.shared.events import Event
+
+pytestmark = pytest.mark.anyio
+
+# Short times, so that what waits for them is quick: each session is checked five times a
+# second.
+QUICK = {
+    "devices": {"link": {"check_interval": 0.2, "presence_ttl": 2, "close_timeout": 1}},
+}
+FORGOTTEN = "a deleted home's conversations are forgotten"
+REMOVED = "a removed device's conversations are forgotten"
+LEFT = "an opening's device left its home: its conversations are forgotten"
+
+
+@pytest.fixture
+async def engine(cloud: Cloud) -> AsyncIterator[AsyncEngine]:
+    engine = create_engine(cloud.database, cloud.settings.database, "ai-cloud tests")
+    try:
+        yield engine
+    finally:
+        await engine.dispose()
+
+
+@pytest.fixture
+def store(engine: AsyncEngine) -> PostgresStore:
+    return PostgresStore(engine)
+
+
+async def ready(make_cloud: Any, **changes: Any) -> tuple[Cloud, Family, Device]:
+    """A cloud with ``changes`` to QUICK, a family, and a robot in its home."""
+    cloud = await make_cloud(**(QUICK | changes))
+    family = await cloud.family()
+    device = Device()
+    await cloud.add_device(family.owner, family.home, device)
+    return cloud, family, device
+
+
+def request(conversation: UUID, seq: int = 1) -> dict[str, Any]:
+    """A robot's conversation.request, as the cloud link's example has it."""
+    return {
+        "type": "conversation.request",
+        "seq": seq,
+        "conversation": str(conversation),
+        "trigger": "wake_word",
+        "context": {"battery": 82.0, "charging": False},
+    }
+
+
+async def refused(link: Link, reply_to: int) -> None:
+    """The device hears that the cloud cannot open the conversation now, with no time to ask
+    again."""
+    heard = await link.hear()
+    assert heard["type"] == "error", heard
+    assert (heard["reply_to"], heard["code"]) == (reply_to, "unavailable")
+    assert "retry_after" not in heard
+
+
+async def kept(cloud: Cloud) -> int:
+    [[count]] = await cloud.sql("SELECT count(*) FROM conversation.conversations")
+    return count
+
+
+def deleted(home_id: UUID) -> Event:
+    """The accounts' event of ``home_id``'s deletion, as the worker hands it to a consumer."""
+    data = {"home_id": str(home_id)}
+    return Event(uuid.uuid7(), "/accounts", HomeDeleted.TYPE, str(home_id), datetime.now(UTC), data)
+
+
+async def removals(cloud: Cloud) -> list[Event]:
+    """The devices' events of their removals, as the worker hands them to a consumer."""
+    rows = await cloud.sql(
+        "SELECT * FROM devices.outbox WHERE type = :type ORDER BY seq", type=DeviceRemoved.TYPE
+    )
+    return [
+        Event(row.id, "/devices", row.type, row.subject, row.create_time, row.data) for row in rows
+    ]
+
+
+async def devices_forget(cloud: Cloud, engine: AsyncEngine, home_id: UUID) -> None:
+    """Hand the devices' consumer the event of ``home_id``'s deletion, as the worker would."""
+    client = redis.asyncio.Redis.from_url(cloud.redis_url)
+    try:
+        [handler] = [
+            each.handlers[HomeDeleted.TYPE]
+            for each in consumers(cloud.settings.devices, engine, client)
+            if HomeDeleted.TYPE in each.handlers
+        ]
+        await handler(deleted(home_id))
+    finally:
+        await client.aclose()
+
+
+def requested_by(device_id: UUID, home_id: UUID, registered: datetime = REGISTERED) -> Requested:
+    """A request for a new conversation, by ``device_id`` in ``home_id`` under the registration
+    ``registered``."""
+    return Requested(
+        conversation=uuid.uuid7(),
+        device_id=device_id,
+        home_id=home_id,
+        registered=registered,
+        trigger="touch",
+        battery=None,
+        charging=None,
+        time_zone="Europe/Paris",
+        languages=("fr",),
+    )
+
+
+def opening(
+    cloud: Cloud, store: PostgresStore, registrations: RegistrationsPort, rooms: Rooms
+) -> Conversations:
+    """The conversations of ``store``, as the cloud's settings open them."""
+    settings = cloud.settings.conversation
+    return Conversations(
+        store,
+        registrations,
+        rooms,
+        agent=settings.agent_name,
+        room_timeout=settings.room_timeout,
+    )
+
+
+class Registered:
+    """The devices' registrations, as a test says them: whether each holds, and each check."""
+
+    def __init__(self, holding: bool = True) -> None:
+        self.holding = holding
+        self.checked: list[tuple[UUID, datetime]] = []
+
+    async def holds(self, device_id: UUID, registered: datetime) -> bool:
+        self.checked.append((device_id, registered))
+        return self.holding
+
+
+class Leaving:
+    """Registrations that hold the device as its opening checks, then wait at the next check
+    until the test says whether the device left its home."""
+
+    def __init__(self) -> None:
+        self.checks = 0
+        self.asked = asyncio.Event()
+        self.left: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+
+    async def holds(self, device_id: UUID, registered: datetime) -> bool:
+        self.checks += 1
+        if self.checks == 1:
+            return True
+        self.asked.set()
+        return not await self.left
+
+
+@dataclass
+class Waiting(Rooms):
+    """Rooms whose opening waits for ever, and says that it began."""
+
+    began: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def open_room(self, room: str, *, agent: str | None = None) -> None:
+        self.began.set()
+        await asyncio.Event().wait()
+
+
+# Opening one, and ending it.
+
+
+async def test_a_device_opens_a_conversation_with_the_agent_and_ends_it(make_cloud) -> None:
+    """The room that the cloud makes has the agent dispatched to it, and the device's token
+    publishes data too; the conversation keeps what the request and the hello say."""
+    rooms = Rooms()
+    cloud, family, device = await ready(make_cloud, rooms=rooms)
+    conversation = uuid.uuid7()
+    room = str(conversation)
+    identity = f"device-{device.id}"
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        assert (await link.open())["conversations"] is True
+        await link.say(request(conversation))
+        assert await link.hear() == {
+            "type": "conversation.start",
+            "seq": 1,
+            "reply_to": 1,
+            "conversation": room,
+            "listen": True,
+            "media": {"livekit": {"url": URL, "token": f"{room}.{identity}"}},
+        }
+        assert rooms.opened == [room]
+        assert rooms.agents == {room: cloud.settings.conversation.agent_name}
+        assert rooms.data == rooms.tokens == [(room, identity)]
+        [row] = await cloud.sql(
+            "SELECT * FROM conversation.conversations WHERE id = :id", id=conversation
+        )
+        assert (row.home_id, row.device_id) == (UUID(family.home["id"]), device.id)
+        assert (row.trigger, row.battery, row.charging) == ("wake_word", 82.0, False)
+        assert (row.time_zone, row.languages) == ("Asia/Ho_Chi_Minh", ["vi", "en"])
+        assert row.end_time is None and row.end_reason is None
+        await link.say(
+            {"type": "conversation.end", "seq": 2, "conversation": room, "reason": "idle"}
+        )
+
+        async def ended() -> bool:
+            return await why(cloud, conversation) == "idle"
+
+        await until(ended)
+    assert await ends_written(cloud) == [room]
+
+
+@pytest.mark.parametrize("silent", [False, True], ids=["down", "silent"])
+async def test_a_room_that_does_not_open_ends_its_conversation_error(
+    make_cloud, silent, caplog
+) -> None:
+    """LiveKit cannot be reached, or does not answer within room_timeout: the device hears
+    unavailable within its start_timeout, and the conversation ends."""
+    rooms = Rooms(down=not silent, silent=silent)
+    timeouts = {"room_timeout": 0.5, "opening_time": 1}
+    cloud, _, device = await ready(make_cloud, rooms=rooms, conversation=timeouts)
+    conversation = uuid.uuid7()
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open()
+        await link.say(request(conversation))
+        await refused(link, 1)
+    assert await why(cloud, conversation) == "error"
+    assert await ends_written(cloud) == [str(conversation)]
+    assert rooms.opened == rooms.tokens == []
+    said = (
+        "LiveKit did not open a conversation's room in time"
+        if silent
+        else ("a conversation's room did not open")
+    )
+    [record] = [r for r in caplog.records if r.getMessage() == said]
+    assert (record.conversation, record.device) == (str(conversation), str(device.id))
+
+
+async def test_a_cloud_that_names_no_livekit_server_opens_no_conversation(make_cloud) -> None:
+    cloud, _, device = await ready(make_cloud, livekit={"url": "", "api_url": ""})
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open()
+        await link.say(request(uuid.uuid7()))
+        await refused(link, 1)
+    assert await kept(cloud) == 0
+
+
+async def test_an_identifier_that_names_another_is_refused(make_cloud) -> None:
+    """A Drop In's, whose room it names too, and one that the device already used."""
+    rooms = Rooms()
+    cloud, _, device = await ready(make_cloud, rooms=rooms)
+    engine = create_engine(cloud.database, cloud.settings.database, "ai-cloud tests")
+    try:
+        drop_in = (await added_drop_in(DropInStore(engine), started=False)).id
+    finally:
+        await engine.dispose()
+    used = uuid.uuid7()
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open()
+        await link.say(request(drop_in))
+        await refused(link, 1)
+        await link.say(request(used, seq=2))
+        assert (await link.hear())["type"] == "conversation.start"
+        await link.say(
+            {"type": "conversation.end", "seq": 3, "conversation": str(used), "reason": "idle"}
+        )
+
+        async def ended() -> bool:
+            return await why(cloud, used) == "idle"
+
+        await until(ended)
+        await link.say(request(used, seq=4))
+        await refused(link, 4)
+    assert rooms.opened == [str(used)]
+    assert await kept(cloud) == 1
+
+
+async def test_an_opening_ends_the_conversation_that_its_device_was_in(cloud, store) -> None:
+    """Whatever the session holds, such as one whose end the session's hello could not keep:
+    a device is in one conversation at most. The new one keeps what its request says, each
+    of the snapshot's values unknown here."""
+    rooms = Rooms()
+    device_id, home_id = uuid.uuid7(), uuid.uuid7()
+    unended = await added(store, device_id, home_id=home_id)
+    registrations = Registered()
+    conversations = opening(cloud, store, registrations, rooms)
+    requested = requested_by(device_id, home_id)
+    room = str(requested.conversation)
+    assert await conversations.open(requested) == Opened(URL, f"{room}.device-{device_id}")
+    assert registrations.checked == [(device_id, REGISTERED)]
+    assert await why(cloud, unended) == "error"
+    assert await ends_written(cloud) == [str(unended.id)]
+    [row] = await cloud.sql(
+        "SELECT registered, trigger, battery, charging, time_zone, languages, end_reason"
+        " FROM conversation.conversations WHERE id = :id",
+        id=requested.conversation,
+    )
+    assert tuple(row) == (REGISTERED, "touch", None, None, "Europe/Paris", ["fr"], None)
+
+
+async def test_an_opening_whose_device_left_its_home_keeps_nothing_of_its_registration(
+    cloud, store, caplog
+) -> None:
+    """The device was removed after its session read its registration, before its
+    conversation was kept or as it was, so that what forgot the registration's conversations
+    did not see this one: the opening forgets them, ending each under way with an end's
+    event, and the device hears ``unavailable``. A registration of the device that came since
+    keeps its own (PRIV-4)."""
+    rooms = Rooms()
+    device_id, home_id = uuid.uuid7(), uuid.uuid7()
+    since = await added(store, device_id, registered=REGISTERED + timedelta(hours=1))
+    async with store.transaction() as transaction:
+        assert await transaction.end(since.id, "idle", datetime.now(UTC))
+    unended = await added(store, device_id, home_id=home_id)
+    requested = requested_by(device_id, home_id)
+    conversations = opening(cloud, store, Registered(False), rooms)
+    assert await conversations.open(requested) == Refused(Code.UNAVAILABLE)
+    gone = [await why(cloud, each) for each in (unended, requested.conversation, since)]
+    assert gone == ["gone", "gone", "idle"]
+    written = [str(each) for each in (since.id, unended.id, requested.conversation)]
+    assert await ends_written(cloud) == written
+    assert rooms.opened == rooms.tokens == []
+    [said] = [r for r in caplog.records if r.getMessage() == LEFT]
+    assert (said.conversation, said.device) == (str(requested.conversation), str(device_id))
+
+
+@pytest.mark.parametrize("left", [False, True], ids=["in its home", "removed"])
+async def test_an_opening_cancelled_as_its_room_opens_leaves_no_conversation_under_way(
+    cloud, store, left
+) -> None:
+    """As when its session ends, and its handling is cancelled once, then again as it stops
+    waiting for it: the conversation ends ``error``, or goes if its device left its home
+    meanwhile, and none waits for an opening that will not come."""
+    rooms = Waiting()
+    registrations = Leaving()
+    conversations = opening(cloud, store, registrations, rooms)
+    requested = requested_by(uuid.uuid7(), uuid.uuid7())
+    asking = asyncio.create_task(conversations.open(requested))
+    await asyncio.wait_for(rooms.began.wait(), 5)
+    asking.cancel()
+    await asyncio.wait_for(registrations.asked.wait(), 5)
+    asking.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asking
+    registrations.left.set_result(left)
+
+    async def settled() -> bool:
+        return await why(cloud, requested.conversation) == ("gone" if left else "error")
+
+    await until(settled)
+    assert await ends_written(cloud) == [str(requested.conversation)]
+    assert rooms.opened == rooms.tokens == []
+
+
+# The orders in which the opening, the conversations' consumer of the home's deletion and the
+# devices' come.
+ORDERS = [
+    ("conversations", "opening", "devices"),
+    ("conversations", "devices", "opening"),
+    ("devices", "opening", "conversations"),
+]
+
+
+@pytest.mark.parametrize("order", ORDERS, ids=["-".join(each) for each in ORDERS])
+async def test_a_conversation_opened_as_its_home_goes_goes_with_it(
+    cloud, engine, store, order, caplog
+) -> None:
+    """The worker hands the home's deletion to the conversations and to the devices in no
+    order, and a session stands until the devices revoke it: whichever of the three comes
+    when, nothing of the conversation stays (PRIV-4). The devices' removal of the home's
+    devices reaches the conversations as its own event."""
+    family = await cloud.family()
+    device = Device()
+    await cloud.add_device(family.owner, family.home, device)
+    home_id = UUID(family.home["id"])
+    [[registered]] = await cloud.sql(
+        "SELECT create_time FROM devices.devices WHERE id = :id", id=device.id
+    )
+    forgetting = Forgetting(store)
+    conversations = opening(cloud, store, Registrations(engine), Rooms())
+    requested = requested_by(device.id, home_id, registered)
+    answer: Opened | Refused | None = None
+    for step in order:
+        if step == "conversations":
+            await forgetting.home_deleted(deleted(home_id))
+        elif step == "devices":
+            await devices_forget(cloud, engine, home_id)
+            for removal in await removals(cloud):
+                await forgetting.device_removed(removal)
+        else:
+            answer = await conversations.open(requested)
+    if order.index("opening") < order.index("devices"):
+        assert isinstance(answer, Opened)
+    else:
+        assert answer == Refused(Code.UNAVAILABLE)
+    assert await why(cloud, requested.conversation) == "gone"
+    assert await kept(cloud) == 0
+    assert await ends_written(cloud) == [str(requested.conversation)]
+    # Said only of what the removal's event found.
+    said = [
+        (r.device, r.conversations, r.ended) for r in caplog.records if r.getMessage() == REMOVED
+    ]
+    assert said == ([(str(device.id), 1, 1)] if order == ORDERS[0] else [])
+
+
+async def test_an_opening_under_a_registration_since_replaced_keeps_nothing(
+    cloud, engine, store
+) -> None:
+    """The device was removed, then set up again, as its older session asked: the new
+    registration is another, which keeps nothing of the older's, and the conversation goes
+    with the older (PRIV-4)."""
+    family = await cloud.family()
+    device = Device()
+    await cloud.add_device(family.owner, family.home, device)
+    [[older]] = await cloud.sql(
+        "SELECT create_time FROM devices.devices WHERE id = :id", id=device.id
+    )
+    removed = await cloud.http.delete(
+        f"{family.path}/devices/{device.id}", headers=bearer(family.owner)
+    )
+    assert removed.status_code == 204
+    await cloud.add_device(family.owner, family.home, device)
+    conversations = opening(cloud, store, Registrations(engine), Rooms())
+    requested = requested_by(device.id, UUID(family.home["id"]), older)
+    assert await conversations.open(requested) == Refused(Code.UNAVAILABLE)
+    assert await why(cloud, requested.conversation) == "gone"
+    assert await kept(cloud) == 0
+
+
+async def test_a_request_in_a_conversation_ends_it_error(make_cloud) -> None:
+    """The device left it, as it asks for one outside any; the cloud sends it no end."""
+    rooms = Rooms()
+    cloud, _, device = await ready(make_cloud, rooms=rooms)
+    first, second = uuid.uuid7(), uuid.uuid7()
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open()
+        await link.say(request(first))
+        assert (await link.hear())["conversation"] == str(first)
+        await link.say(request(second, seq=2))
+        heard = await link.hear()
+        assert (heard["type"], heard["conversation"]) == ("conversation.start", str(second))
+        assert await why(cloud, first) == "error"
+        assert await why(cloud, second) is None
+    assert rooms.opened == [str(first), str(second)]
+    assert await ends_written(cloud) == [str(first)]
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["asked", "named by a new hello"])
+async def test_a_removed_device_ends_its_conversation_error_before_its_bye(
+    make_cloud, named
+) -> None:
+    """Not not_allowed, which is a Drop In's (the cloud link 3.15, Ending): in the session
+    that asked for it, or in a new one, whose hello names it, as after a lost connection."""
+    rooms = Rooms()
+    cloud, family, device = await ready(make_cloud, rooms=rooms)
+    conversation = uuid.uuid7()
+    async with served(cloud) as url:
+        async with linked(url, await token(cloud, device)) as link:
+            await link.open()
+            await link.say(request(conversation))
+            assert (await link.hear())["type"] == "conversation.start"
+            if not named:
+                await removed_hears_its_end(cloud, family, device, link, conversation)
+        if named:
+            async with linked(url, await token(cloud, device)) as link:
+                await link.open(conversation=str(conversation))
+                await removed_hears_its_end(cloud, family, device, link, conversation)
+    assert await why(cloud, conversation) == "error"
+
+
+async def removed_hears_its_end(
+    cloud: Cloud, family: Family, device: Device, link: Link, conversation: UUID
+) -> None:
+    """``device`` is removed from its home, and hears its conversation end ``error``, then its
+    ``bye``."""
+    removed = await cloud.http.delete(
+        f"{family.path}/devices/{device.id}", headers=bearer(family.owner)
+    )
+    assert removed.status_code == 204
+    heard = await link.hear()
+    assert heard["type"] == "conversation.end", heard
+    assert (heard["conversation"], heard["reason"]) == (str(conversation), "error")
+    assert await link.hear() == {"type": "bye", "reason": "revoked"}
+
+
+# What goes with a home, and what the worker does.
+
+
+async def test_a_deleted_home_s_conversations_go_with_it(cloud, store, caplog) -> None:
+    """Each, and each under way with an end's event, that closes its room. Another home's
+    stay. Forgetting again what is gone does nothing, and says nothing."""
+    home_id = uuid.uuid7()
+    live = await added(store, home_id=home_id)
+    over = await added(store, home_id=home_id)
+    async with store.transaction() as transaction:
+        assert await transaction.end(over.id, EndReason.ERROR, datetime.now(UTC))
+    elsewhere = await added(store)
+    written = await ends_written(cloud)
+    forgetting = Forgetting(store)
+    await forgetting.home_deleted(deleted(home_id))
+    assert [await why(cloud, each) for each in (live, over)] == ["gone", "gone"]
+    assert await why(cloud, elsewhere) is None
+    assert (await ends_written(cloud))[len(written) :] == [str(live.id)]
+    [said] = [r for r in caplog.records if r.getMessage() == FORGOTTEN]
+    assert (said.home, said.conversations, said.ended) == (str(home_id), 2, 1)
+    caplog.clear()
+    written = await ends_written(cloud)
+    await forgetting.home_deleted(deleted(home_id))
+    assert await ends_written(cloud) == written
+    assert not [r for r in caplog.records if r.getMessage() == FORGOTTEN]
+    assert await why(cloud, elsewhere) is None
+
+
+async def test_the_worker_closes_each_ended_room_and_forgets_a_deleted_home(
+    cloud, store, make_settings, monkeypatch
+) -> None:
+    """A conversation that its device ended has its room closed; one on a device that no home
+    holds, the orphans sweep ends at once, and closes its room too; both go with their
+    home."""
+    tokens = await cloud.sign_in()
+    home = await cloud.create_home(tokens)
+    home_id = UUID(home["id"])
+    ended = await added(store, home_id=home_id)
+    async with store.transaction() as transaction:
+        assert await transaction.end(ended.id, "idle", datetime.now(UTC))
+    orphan = await added(store, home_id=home_id)
+    rooms = Rooms()
+    monkeypatch.setattr(worker, "livekit_client", lambda *_: rooms)
+    stop = asyncio.Event()
+    secrets = WorkerSecrets(cloud.database, cloud.redis_url, LIVEKIT_KEYS)
+    running = asyncio.create_task(serve(make_settings(events=EVENTS), secrets, stop))
+    try:
+
+        async def closed() -> bool:
+            return set(rooms.closed) == {str(ended.id), str(orphan.id)}
+
+        await until(closed)
+        assert await why(cloud, orphan) == "error"
+        response = await cloud.http.post(
+            f"/app/v1/homes/{home['id']}:delete",
+            json={"id_token": await cloud.id_token()},
+            headers=bearer(tokens),
+        )
+        assert response.status_code == 204, response.text
+
+        async def forgotten() -> bool:
+            return [await why(cloud, each) for each in (ended, orphan)] == ["gone", "gone"]
+
+        await until(forgotten)
+    finally:
+        stop.set()
+        await asyncio.wait_for(running, 10)
+
+
+async def test_the_worker_forgets_a_removed_device_s_conversations_at_once(
+    cloud, store, make_settings, monkeypatch
+) -> None:
+    """Not after the retention of ended ones: removing a device deletes what the cloud keeps
+    of it (the cloud link, leave), and closes its room. Another device's conversation in the
+    home stays."""
+    family = await cloud.family()
+    removed, other = Device(), Device()
+    for each in (removed, other):
+        await cloud.add_device(family.owner, family.home, each)
+    home_id = UUID(family.home["id"])
+    registered = {
+        row.id: row.create_time
+        for row in await cloud.sql("SELECT id, create_time FROM devices.devices")
+    }
+    gone = await added(store, removed.id, home_id=home_id, registered=registered[removed.id])
+    stays = await added(store, other.id, home_id=home_id, registered=registered[other.id])
+    rooms = Rooms()
+    monkeypatch.setattr(worker, "livekit_client", lambda *_: rooms)
+    stop = asyncio.Event()
+    secrets = WorkerSecrets(cloud.database, cloud.redis_url, LIVEKIT_KEYS)
+    running = asyncio.create_task(serve(make_settings(events=EVENTS), secrets, stop))
+    try:
+        response = await cloud.http.delete(
+            f"{family.path}/devices/{removed.id}", headers=bearer(family.owner)
+        )
+        assert response.status_code == 204, response.text
+
+        async def forgotten() -> bool:
+            return await why(cloud, gone) == "gone" and str(gone.id) in rooms.closed
+
+        await until(forgotten)
+        assert await why(cloud, stays) is None
+        assert str(stays.id) not in rooms.closed
+    finally:
+        stop.set()
+        await asyncio.wait_for(running, 10)

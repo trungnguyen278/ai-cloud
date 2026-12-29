@@ -28,7 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from ai_cloud.accounts.api import AccountDeleted, HomeDeleted, MemberRemoved
 from ai_cloud.devices.adapters.postgres import PostgresStore
-from ai_cloud.devices.api import consumers
+from ai_cloud.devices.api import DeviceRemoved, consumers
 from ai_cloud.devices.domain.errors import NotFound, RegistrationInvalid
 from ai_cloud.devices.domain.model import (
     Answer,
@@ -623,6 +623,42 @@ async def test_a_leave_takes_a_device_s_answers_before_the_device(cloud, engine)
     finally:
         await elsewhere.dispose()
     assert await kept_for(cloud, "home_id", home["id"]) == NOTHING
+    assert await removals(cloud) == [DeviceRemoved(device.id, held.home_id, held.create_time)]
+
+
+async def removals(cloud: Cloud) -> list[DeviceRemoved]:
+    """The removals that the devices' outbox holds, in the order written."""
+    rows = await cloud.sql("SELECT type, subject, data FROM devices.outbox ORDER BY seq")
+    assert all(row.type == DeviceRemoved.TYPE for row in rows)
+    assert [row.subject for row in rows] == [row.data["device_id"] for row in rows]
+    return [DeviceRemoved.from_data(row.data) for row in rows]
+
+
+async def test_each_removal_of_a_device_tells_the_other_modules(cloud, engine) -> None:
+    """With its registration, in the transaction that removes it, so that what they keep of
+    it goes (the cloud link, leave: "deletes what it keeps of the device"): the app's
+    removal, and a deleted home's, of each of its devices. A removal that finds nothing tells
+    nothing, nor does another home's device."""
+    tokens = await cloud.sign_in()
+    home = await cloud.create_home(tokens)
+    elsewhere = await cloud.create_home(tokens, name="Nhà khác")
+    removed, staying = Device(), Device()
+    for each in (removed, staying):
+        await cloud.add_device(tokens, home, each)
+    await cloud.add_device(tokens, elsewhere, Device())
+    rows = await cloud.sql("SELECT id, create_time FROM devices.devices")
+    registered = {row.id: row.create_time for row in rows}
+    home_id = UUID(home["id"])
+    path = f"/app/v1/homes/{home['id']}/devices/{removed.id}"
+    assert (await cloud.http.delete(path, headers=bearer(tokens))).status_code == 204
+    assert (await cloud.http.delete(path, headers=bearer(tokens))).status_code == 404
+    first = DeviceRemoved(removed.id, home_id, registered[removed.id])
+    assert await removals(cloud) == [first]
+    await delete_home(cloud, tokens, home)
+    await deliver(cloud, engine)
+    await deliver(cloud, engine)
+    second = DeviceRemoved(staying.id, home_id, registered[staying.id])
+    assert await removals(cloud) == [first, second]
 
 
 # Others' devices and answers, so that PostgreSQL reads by index, as it does at volume: an index

@@ -37,13 +37,17 @@ STARTING = 20.0
 
 @dataclass
 class Rooms:
-    """Rooms kept in memory, which the tests say who joined: the drop_ins module's ``Rooms``
-    port. Each token names its room and its identity, and holds no secret."""
+    """Rooms kept in memory, which the tests say who joined: the drop_ins and conversation
+    modules' ``Rooms`` port. Each token names its room and its identity, and holds no
+    secret."""
 
     url: str = URL
-    # Each token made, as (room, identity).
+    # Each token made, as (room, identity), and those that publish data too.
     tokens: list[tuple[str, str]] = field(default_factory=list)
+    data: list[tuple[str, str]] = field(default_factory=list)
     opened: list[str] = field(default_factory=list)
+    # The agent dispatched to each room that one joins.
+    agents: dict[str, str] = field(default_factory=dict)
     closed: list[str] = field(default_factory=list)
     # Who is in each room, media connected.
     present: set[tuple[str, str]] = field(default_factory=set)
@@ -52,16 +56,20 @@ class Rooms:
     # Whether LiveKit answers no call to open a room, which then waits for ever.
     silent: bool = False
 
-    def token(self, room: str, identity: str) -> str:
+    def token(self, room: str, identity: str, *, data: bool = False) -> str:
         self.tokens.append((room, identity))
+        if data:
+            self.data.append((room, identity))
         return f"{room}.{identity}"
 
-    async def open_room(self, room: str) -> None:
+    async def open_room(self, room: str, *, agent: str | None = None) -> None:
         if self.down:
             raise ConnectionError("LiveKit cannot be reached")
         if self.silent:
             await asyncio.Event().wait()
         self.opened.append(room)
+        if agent is not None:
+            self.agents[room] = agent
 
     async def close_room(self, room: str) -> None:
         self.closed.append(room)

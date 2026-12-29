@@ -105,18 +105,21 @@ class LiveKit:
         self._keys = keys
         self._api: api.LiveKitAPI | None = None
 
-    def token(self, room: str, identity: str) -> str:
+    def token(self, room: str, identity: str, *, data: bool = False) -> str:
         """A token that lets ``identity`` join ``room`` alone, for ``token_lifetime``: to
         publish its microphone, and no camera, screen or data, and to subscribe (ai-platform's
-        ADR-0027, decision 4). It names no one, since the cloud link names the person in its
-        own message, and the server needs no name (docs/decisions/0021-livekit-rooms.md,
-        decision 4). It makes no room: only the cloud does."""
+        ADR-0027, decision 4). With ``data``, it may publish data too: a device's, in a
+        conversation with the agent, sends it what it heard before the agent came, and its
+        messages in the room (the cloud link, The room; docs/decisions/0031-conversations.md,
+        decision 3). It names no one, since the cloud link names the person in its own
+        message, and the server needs no name (docs/decisions/0021-livekit-rooms.md, decision
+        4). It makes no room: only the cloud does."""
         grants = api.VideoGrants(
             room_join=True,
             room=room,
             can_publish=True,
             can_publish_sources=[MICROPHONE],
-            can_publish_data=False,
+            can_publish_data=data,
             can_subscribe=True,
         )
         token = (
@@ -127,9 +130,14 @@ class LiveKit:
         )
         return token.to_jwt()
 
-    async def open_room(self, room: str) -> None:
-        """Make ``room``, which no agent joins."""
-        await self._client().room.create_room(api.CreateRoomRequest(name=room))
+    async def open_room(self, room: str, *, agent: str | None = None) -> None:
+        """Make ``room``; with ``agent``, the agent that registered under that name joins it,
+        which LiveKit dispatches to it as it makes the room: "a RoomAgentDispatch object can be
+        passed to automatically dispatch a named agent to a room" (docs.livekit.io, RoomService
+        APIs, read 2026-12-27; docs/decisions/0031-conversations.md, decision 2). Without, no
+        agent joins it."""
+        agents = [] if agent is None else [api.RoomAgentDispatch(agent_name=agent)]
+        await self._client().room.create_room(api.CreateRoomRequest(name=room, agents=agents))
 
     async def close_room(self, room: str) -> None:
         """Close ``room``, which disconnects everyone in it; one already closed is closed."""

@@ -19,6 +19,7 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import Connection
 
 from ai_cloud.accounts.api import MIGRATIONS as ACCOUNTS
+from ai_cloud.conversation.api import MIGRATIONS as CONVERSATION
 from ai_cloud.devices.api import MIGRATIONS as DEVICES
 from ai_cloud.drop_ins.api import MIGRATIONS as DROP_INS
 from ai_cloud.shared.database import (
@@ -32,7 +33,7 @@ from ai_cloud.updates.api import MIGRATIONS as UPDATES
 APPLICATION_NAME = "ai-cloud migrate"  # how its connection appears in PostgreSQL
 
 # Every module with tables, in the order they migrate.
-MODULES: tuple[Migrations, ...] = (ACCOUNTS, DEVICES, UPDATES, DROP_INS)
+MODULES: tuple[Migrations, ...] = (ACCOUNTS, DEVICES, UPDATES, DROP_INS, CONVERSATION)
 
 log = logging.getLogger(__name__)
 

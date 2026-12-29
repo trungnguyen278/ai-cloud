@@ -13,7 +13,14 @@ from uuid import UUID
 
 from redis.asyncio import Redis
 
-from ai_cloud.devices.domain.link import CONVERSATION_START, Claim, Handing, Keeping, Record
+from ai_cloud.devices.domain.link import (
+    CONVERSATION_START,
+    DROP_IN_MINOR,
+    Claim,
+    Handing,
+    Keeping,
+    Record,
+)
 from ai_cloud.devices.domain.requests import (
     TYPES,
     Answered,
@@ -152,9 +159,12 @@ def _presence(device_id: UUID) -> str:
 # digest of its terms (DeviceHello.terms), its version, the connection that holds it,
 # ``owner``, empty once given up, and the newer one that claimed it, ``taker``; then what its
 # holder wrote as it gave it up: the last number handled, the last one sent, the texts kept
-# and the versions noticed, JSON arrays. One hash, so that each script reads and writes all of
-# it as one. A session written before the cloud link 3.9 has no ``noticed``, which Lua reads
-# as false and the client as None: none.
+# and the versions noticed, JSON arrays; and whether the cloud's hello said that it holds
+# conversations with the device, ``conversations``, 1 or 0, a term that a resume keeps. One
+# hash, so that each script reads and writes all of it as one. A session written before the
+# cloud link 3.9 has no ``noticed``, which Lua reads as false and the client as None: none; and
+# one written before ai-cloud's ADR-0031 has no ``conversations``, which the client reads as the
+# cloud then said: in a session of 3.15 or later.
 SESSION_PREFIX = "devices:session:"
 
 # A new session, in place of any other of the device's: each field written anew, so the older
@@ -162,7 +172,7 @@ SESSION_PREFIX = "devices:session:"
 _START = """
 redis.call('HSET', KEYS[1], 'id', ARGV[1], 'registered', ARGV[2], 'terms', ARGV[3],
   'minor', ARGV[4], 'owner', ARGV[5], 'taker', '', 'received', ARGV[6], 'sent', ARGV[7],
-  'kept', ARGV[8], 'noticed', ARGV[10])
+  'kept', ARGV[8], 'noticed', ARGV[10], 'conversations', ARGV[11])
 redis.call('PEXPIRE', KEYS[1], ARGV[9])
 return 1
 """
@@ -189,8 +199,9 @@ if record[5] ~= '' and record[5] ~= ARGV[5] then
 end
 redis.call('HSET', KEYS[1], 'owner', ARGV[5], 'taker', '')
 redis.call('PEXPIRE', KEYS[1], ARGV[6])
-local kept = redis.call('HMGET', KEYS[1], 'minor', 'received', 'sent', 'kept', 'noticed')
-return {'taken', kept[1], kept[2], kept[3], kept[4], kept[5]}
+local kept = redis.call('HMGET', KEYS[1], 'minor', 'received', 'sent', 'kept', 'noticed',
+  'conversations')
+return {'taken', kept[1], kept[2], kept[3], kept[4], kept[5], kept[6]}
 """
 # What was kept of a session claimed, once handed over to the connection that claimed it.
 # The last try withdraws the claim if it was not: a hand-over that comes after it parks the
@@ -198,12 +209,12 @@ return {'taken', kept[1], kept[2], kept[3], kept[4], kept[5]}
 # or a newer connection that took the session, supersedes this one's.
 _TAKE = """
 local record = redis.call('HMGET', KEYS[1], 'id', 'owner', 'taker', 'minor', 'received',
-  'sent', 'kept', 'noticed')
+  'sent', 'kept', 'noticed', 'conversations')
 if record[1] ~= ARGV[1] then
   return {'gone'}
 end
 if record[2] == ARGV[2] then
-  return {'taken', record[4], record[5], record[6], record[7], record[8]}
+  return {'taken', record[4], record[5], record[6], record[7], record[8], record[9]}
 end
 if record[3] == ARGV[2] then
   if ARGV[3] == '1' then
@@ -288,6 +299,7 @@ class RedisSessions:
                 json.dumps(list(record.kept)),
                 self._lease,
                 json.dumps(list(record.noticed)),
+                int(record.conversations),
             ],
         )
 
@@ -382,7 +394,7 @@ def _claimed(said: list[bytes], claimed: Record) -> Record | Claim:
     """The record that a claim, or a take, found, with ``claimed``'s identity; or why not."""
     if said[0] != b"taken":
         return Claim(said[0].decode())
-    minor, received, sent, kept, noticed = said[1:]
+    minor, received, sent, kept, noticed, conversations = said[1:]
     return Record(
         claimed.session,
         claimed.device_id,
@@ -393,6 +405,8 @@ def _claimed(said: list[bytes], claimed: Record) -> Record | Claim:
         int(sent),
         tuple(json.loads(kept)),
         () if noticed is None else tuple(json.loads(noticed)),
+        # The cloud of before said that it held them in every session of 3.15 or later.
+        int(minor) >= DROP_IN_MINOR if conversations is None else conversations == b"1",
     )
 
 

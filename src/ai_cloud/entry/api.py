@@ -22,8 +22,10 @@ import uvicorn
 from fastapi import FastAPI
 
 from ai_cloud.accounts.api import Accounts
+from ai_cloud.conversation.api import ConversationModule
 from ai_cloud.devices.api import LINK_VERSION, MAX_MESSAGE, Devices
 from ai_cloud.drop_ins.api import DropIns
+from ai_cloud.entry.conversations import AllConversations
 from ai_cloud.entry.hosts import HostRouting, addresses, names
 from ai_cloud.entry.http import INVALID, HttpProtocol, Refusal
 from ai_cloud.entry.settings import CloudSettings
@@ -89,6 +91,7 @@ def create_app(settings: CloudSettings, secrets: ApiSecrets, catalogs: Catalogs)
         http=http,
     )
     drop_ins = DropIns(engine, rooms=livekit)
+    conversation = ConversationModule(settings.conversation, engine, rooms=livekit)
     devices = Devices(
         settings.devices,
         settings.app_api,
@@ -98,12 +101,13 @@ def create_app(settings: CloudSettings, secrets: ApiSecrets, catalogs: Catalogs)
         engine=engine,
         redis=redis,
         # The devices ask the updates which versions the cloud allows, and what the channels
-        # offer, and Drop In whether the service allows it and which conversations their
-        # devices hold, through their ports.
+        # offer, Drop In whether the service allows it, and the conversation module and Drop
+        # In which conversations their devices hold, through their ports; the conversation
+        # module opens those that the devices ask for.
         lowests=Updates(engine, link=LINK_VERSION),
         releases=channels,
         drop_ins=drop_ins,
-        conversations=drop_ins,
+        conversations=AllConversations(conversation, drop_ins),
     )
     if accounts.development:
         log.warning("the development provider is on: whoever reaches the api signs in as anyone")

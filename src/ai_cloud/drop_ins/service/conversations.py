@@ -27,7 +27,9 @@ class HeldDropIns:
         """The Drop In that the cloud holds with the device, if any: pending, or under way."""
         async with self._store.transaction() as store:
             drop_in = await store.current(device_id)
-        return None if drop_in is None else Held(drop_in.id, drop_in.start_time is not None)
+        if drop_in is None:
+            return None
+        return Held(drop_in.id, drop_in.start_time is not None, drop_in=True)
 
     async def held(self, drop_in_ids: Collection[UUID]) -> dict[UUID, str | None]:
         """Those of ``drop_in_ids`` that the cloud knows, and why each ended, if it did."""

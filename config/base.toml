@@ -438,6 +438,44 @@ orphans = 60
 # The records past drop_in_retention: every hour, as the devices' sweeps.
 records = 3600
 
+[conversation]
+# The conversations that the devices ask for, which an agent holds in a LiveKit room
+# (platform/protocols/cloud/README.md, Conversations; docs/decisions/0003-conversation-pipeline.md,
+# docs/decisions/0031-conversations.md). None until a deployment names a LiveKit server in
+# [livekit]: the cloud then answers each request unavailable.
+#
+# The name under which the agent registers with LiveKit, and which the cloud dispatches to each
+# conversation's room as it makes it: so named, "the agent is only assigned to rooms when
+# explicitly dispatched" (docs.livekit.io, Agent dispatch, Dispatch name, read 2026-12-27). A
+# deployment that shares a LiveKit server with another names its own.
+agent_name = "conversation"
+# Seconds an opening waits for LiveKit to make its conversation's room: it then ends the
+# conversation error, and answers its device unavailable. Less than the device waits for the
+# answer, start_timeout, which is 5 seconds as a starting point (platform/protocols/cloud/README.md,
+# Settings) and in ai-robot (software/config/base.toml): its device ends the conversation
+# no_answer then. Each call to LiveKit's server API takes [livekit] timeout at most, but its
+# client calls LiveKit Cloud up to three times, as it fails over to another region (livekit-api
+# 2.1.0, _failover.py, read 2026-12-27).
+room_timeout = 4
+# Seconds within which an opening makes its conversation's room, once it stored the
+# conversation: the orphans sweep leaves a younger one alone. A minute, more than room_timeout,
+# as the settings check.
+opening_time = 60
+# Seconds the cloud keeps a conversation once it ended: for the device's session to read why it
+# ended, should the device name it in its next hello. An hour, as [drop_ins]
+# unstarted_retention: a device ends a conversation that it holds after its longest, whatever
+# the cloud does (platform/protocols/cloud/README.md, Ending).
+ended_retention = 3600
+
+[conversation.sweeps]
+# Seconds between two of each of the worker's sweeps of the conversations.
+#
+# Those that nothing holds any more: on a device that its home no longer holds, and in a room
+# that LiveKit closed. Every minute, as Drop In's.
+orphans = 60
+# Those past ended_retention: every hour, as the devices' sweeps.
+ended = 3600
+
 [updates]
 # The update channels' files, which the cloud reads to tell each device of the release that
 # its channel offers it, and to give the app the address of its notes

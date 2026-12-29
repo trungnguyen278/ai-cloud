@@ -12,6 +12,7 @@ from datetime import datetime
 from typing import Protocol
 from uuid import UUID
 
+from ai_cloud.devices.domain.conversations import Opened, Refused, Requested
 from ai_cloud.devices.domain.holds import Bond
 from ai_cloud.devices.domain.link import Claim, Closed, Handing, Keeping, Record
 from ai_cloud.devices.domain.model import (
@@ -154,14 +155,15 @@ class Transaction(Protocol):
 
     async def remove_device(self, home_id: UUID, device_id: UUID) -> bool:
         """Forget the device, if it is in that home, with the first answers that show it and
-        its key; whether it was there."""
+        its key, and write its removal's event; whether it was there."""
         ...
 
     # What goes with a home, a person's place in it, or an account.
 
     async def forget_home(self, home_id: UUID) -> list[UUID]:
         """Forget what the devices keep for the home: its challenges, the first answers to
-        requests about it, then its devices with their keys; the devices it had."""
+        requests about it, then its devices with their keys, each with its removal's event;
+        the devices it had."""
         ...
 
     async def forget_member(self, home_id: UUID, account_id: UUID) -> None:
@@ -243,9 +245,17 @@ class DropInSwitch(Protocol):
 
 
 class Conversations(Protocol):
-    """The conversations that the cloud holds with devices, which the module that opens them
-    keeps, Drop In's: the entry points give its api (the cloud link 3.15, Conversations, Drop
-    In). A device holds one at a time."""
+    """The conversations that the cloud holds with devices, which the modules that open them
+    keep, the conversation module's and Drop In's: the entry points give one port for both
+    (the cloud link, Conversations; docs/decisions/0031-conversations.md). A device holds one
+    at a time."""
+
+    async def open(self, requested: Requested) -> Opened | Refused:
+        """Open the conversation that a device's conversation.request asks for, in a room that
+        an agent joins, and give the device's way into it; or why the cloud opens none. Its
+        device holds no other, which it asks for outside any: one that the cloud still holds,
+        ended without its end, the cloud ends ``error``."""
+        ...
 
     async def current(self, device_id: UUID) -> Held | None:
         """The conversation that the cloud holds with ``device_id``, if any: one that it

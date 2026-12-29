@@ -616,5 +616,7 @@ def test_a_device_s_privacy_class_is_allowed_as_it_last_reported(
 def test_the_cloud_gives_back_the_update_s_choices_and_no_drop_in_setting(minor: int) -> None:
     # The cloud link 3.18 took it out: a device's Drop In is its own (ai-platform's ADR-0035).
     kept = Kept(Choices("beta", None))
-    said = link.cloud_hello(uuid.uuid7(), minor, datetime.now(UTC), 20, choices=kept)
+    said = link.cloud_hello(
+        uuid.uuid7(), minor, datetime.now(UTC), 20, choices=kept, conversations=True
+    )
     assert said["choices"] == {"update": {"channel": "beta"}}

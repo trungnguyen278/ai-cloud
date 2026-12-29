@@ -36,3 +36,4 @@ Each significant decision is a short file: context, decision, alternatives consi
 | [0028](0028-held-devices.md) | Held devices in the cloud: the registration's `jti` kept as a hash on the device's row, the hold judged last at the token endpoint | Accepted | 2026-12-25 |
 | [0029](0029-a-database-that-cannot-serve.md) | PostgreSQL that cannot serve, and Redis that serves as a replica: 503 with no Retry-After, answered in one place | Accepted; amended by [0030](0030-an-outage-told-from-a-store-set-up-wrong.md) (decisions 1 to 4) | 2026-12-26 |
 | [0030](0030-an-outage-told-from-a-store-set-up-wrong.md) | An outage told from a store set up wrong: only an outage answers 503, each cause warned of once | Accepted | 2026-12-26 |
+| [0031](0031-conversations.md) | The conversations that the devices ask for: one row each, kept before its room, which LiveKit dispatches the agent to, within the device's wait | Proposed | 2026-12-27 |
