@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""``ai-cloud health api|worker``: whether a process on this machine works, for its
+"""``ai-cloud health api|worker|agent``: whether a process on this machine works, for its
 container's check (deploy/compose.production.yaml).
 
 The api's check asks for ``/health`` as one of the names that the api serves, since the api
@@ -7,7 +7,7 @@ answers 400 to any other (``entry/hosts.py``), at the address and port that its 
 gives it. The worker serves nothing: it renews a file's time while its tasks run, its
 ``Heartbeat``, and its check reads how old that time is, as Kubernetes' own example of a
 liveness command does with ``touch`` ("Configure Liveness, Readiness and Startup Probes",
-kubernetes.io, 2026-12-23)."""
+kubernetes.io, 2026-12-23). The agent's check asks LiveKit Agents, which answers for it."""
 
 import asyncio
 import http.client
@@ -44,20 +44,8 @@ def check_api(settings: CloudSettings) -> None:
     """Return once the api answers ``200`` for ``/health``; ``Unhealthy`` otherwise."""
     api = settings.api
     name = next(iter(names(addresses(settings))))
-    connection = http.client.HTTPConnection(
-        _reachable(api.host), api.port, timeout=api.health_timeout
-    )
-    try:
-        connection.request("GET", PATH, headers={"Host": f"[{name}]" if ":" in name else name})
-        status = connection.getresponse().status
-    except OSError as error:
-        raise Unhealthy(f"the api does not answer: {_reason(error)}") from None
-    except http.client.HTTPException:
-        raise Unhealthy("the api's answer is not HTTP") from None
-    finally:
-        connection.close()
-    if status != 200:
-        raise Unhealthy(f"the api answered {status}")
+    host = {"Host": f"[{name}]" if ":" in name else name}
+    _ask("api", api.host, api.port, PATH, api.health_timeout, host)
 
 
 def check_worker(
@@ -78,8 +66,39 @@ def check_worker(
         raise Unhealthy(f"the worker's heartbeat is {age:.0f} s old")
 
 
+def check_agent(settings: CloudSettings) -> None:
+    """Return once the agent answers ``200``: it is registered with LiveKit, or lost it less
+    than 30 seconds ago (LiveKit Agents' health check, worker.py, 1.9.7); ``Unhealthy``
+    otherwise."""
+    agent = settings.agent
+    _ask("agent", agent.host, agent.port, "/", agent.health_timeout, {})
+
+
 # Each process's check, by the role that ``ai-cloud health`` names.
-CHECKS: dict[str, Callable[[CloudSettings], None]] = {"api": check_api, "worker": check_worker}
+CHECKS: dict[str, Callable[[CloudSettings], None]] = {
+    "api": check_api,
+    "worker": check_worker,
+    "agent": check_agent,
+}
+
+
+def _ask(
+    process: str, host: str, port: int, path: str, timeout: float, headers: dict[str, str]
+) -> None:
+    """Return once ``process``, which listens on ``host`` and ``port``, answers ``200`` for
+    ``path`` within ``timeout``; ``Unhealthy`` otherwise."""
+    connection = http.client.HTTPConnection(_reachable(host), port, timeout=timeout)
+    try:
+        connection.request("GET", path, headers=headers)
+        status = connection.getresponse().status
+    except OSError as error:
+        raise Unhealthy(f"the {process} does not answer: {_reason(error)}") from None
+    except http.client.HTTPException:
+        raise Unhealthy(f"the {process}'s answer is not HTTP") from None
+    finally:
+        connection.close()
+    if status != 200:
+        raise Unhealthy(f"the {process} answered {status}")
 
 
 class Heartbeat:
@@ -122,7 +141,7 @@ def _reason(error: OSError) -> str:
 
 
 def _reachable(host: str) -> str:
-    """Where the api that listens on ``host`` is reached from its own machine: at the loopback
+    """Where a process that listens on ``host`` is reached from its own machine: at the loopback
     when it listens on every address, as in its container."""
     try:
         address = ipaddress.ip_address(host)

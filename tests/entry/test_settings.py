@@ -125,12 +125,27 @@ def test_a_drop_in_is_abandoned_only_after_its_request_ends(
 
 
 @pytest.mark.parametrize("seconds", [5, 4])
-def test_a_conversation_s_room_opens_within_its_opening_time(
-    make_settings: Any, seconds: float
-) -> None:
-    """An opening waits room_timeout for its room at most: the orphans sweep leaves a younger
-    conversation alone (config/base.toml, [conversation])."""
-    with pytest.raises(ConfigError, match="opening_time must be longer than room_timeout"):
-        make_settings(conversation={"room_timeout": 5, "opening_time": seconds})
-    settings = make_settings(conversation={"room_timeout": 5, "opening_time": 5.5})
+def test_a_conversation_opens_within_its_opening_time(make_settings: Any, seconds: float) -> None:
+    """An opening takes open_timeout at most: the orphans sweep leaves a younger conversation
+    alone (config/base.toml, [conversation])."""
+    with pytest.raises(ConfigError, match="opening_time must be longer than open_timeout"):
+        make_settings(conversation={"open_timeout": 5, "opening_time": seconds})
+    settings = make_settings(conversation={"open_timeout": 5, "opening_time": 5.5})
     assert settings.conversation.opening_time == 5.5
+
+
+def test_no_process_waits_for_a_conversation_that_the_agent_would_not_take(
+    make_settings: Any,
+) -> None:
+    settings = make_settings(agent={"max_conversations": 3, "idle_processes": 3})
+    assert settings.agent.idle_processes == 3
+    with pytest.raises(ConfigError, match="idle_processes must not be more than"):
+        make_settings(agent={"max_conversations": 3, "idle_processes": 4})
+
+
+def test_a_conversation_has_the_time_to_say_that_it_ended(make_settings: Any) -> None:
+    """LiveKit Agents waits 15 seconds before it cancels a conversation whose process is told
+    to stop (ipc/job_proc_lazy_main.py, 1.9.7), and stop_timeout kills it."""
+    assert make_settings(agent={"stop_timeout": 15.5}).agent.stop_timeout == 15.5
+    with pytest.raises(ConfigError, match=r"agent\.stop_timeout: .* greater than 15"):
+        make_settings(agent={"stop_timeout": 15})

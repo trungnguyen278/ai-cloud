@@ -202,7 +202,7 @@ class Devices(Protocol):
 class Registry(Protocol):
     """The devices, as the worker reaches them."""
 
-    async def registered(self, device_ids: Collection[UUID]) -> set[UUID]:
+    async def registered(self, device_ids: Collection[UUID]) -> Collection[UUID]:
         """Those of ``device_ids`` that their homes still hold."""
         ...
 

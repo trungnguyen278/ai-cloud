@@ -158,7 +158,8 @@ class Bye(StrEnum):
 
 class EndReason(StrEnum):
     """Why the cloud ends a conversation, as its conversation.end says (Conversations,
-    Ending): the reasons that the cloud gives. A device's own, the cloud keeps as it says
+    Ending): the reasons that the api and the worker give. The agent has others of its own
+    (the conversation module's ``Outcome``), and a device's, the cloud keeps as it says
     them."""
 
     # The person of a Drop In hung up, or its record was deleted.
@@ -170,8 +171,8 @@ class EndReason(StrEnum):
     LOST = "lost"
     # Anything else: a Drop In that the device neither joined nor refused in time, one that a
     # device's new session left out, or one whose room LiveKit closed; and another
-    # conversation whose device left its home, or asked for a new one, or whose room did not
-    # open.
+    # conversation whose device left its home, or asked for a new one, whose room did not
+    # open, or whose agent left it.
     ERROR = "error"
 
 

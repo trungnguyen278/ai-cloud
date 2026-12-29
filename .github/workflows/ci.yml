@@ -44,19 +44,8 @@ jobs:
           version: ${{ steps.uv.outputs.release }}
       - name: Install, exactly as uv.lock has it
         run: uv sync --locked
-      # For the tests of the cloud's client of LiveKit (tests/rooms.py), as ai-robot's CI runs
-      # one: the release's own binary, checked against its checksums.txt (v1.14.1, 2026-12-16,
-      # read 2026-12-24).
-      - name: LiveKit server
-        env:
-          VERSION: "1.14.1"
-          SHA256: 29343c0fec9fd0ef87e68fd339eb7aae4b8c9c22217db7b5695bb0290f91eb54
-        run: |
-          archive="$RUNNER_TEMP/livekit.tar.gz"
-          curl -sSfL -o "$archive" "https://github.com/livekit/livekit/releases/download/v${VERSION}/livekit_${VERSION}_linux_amd64.tar.gz"
-          echo "${SHA256}  ${archive}" | sha256sum -c -
-          tar -xzf "$archive" -C "$RUNNER_TEMP" livekit-server
-          echo "LIVEKIT_SERVER=$RUNNER_TEMP/livekit-server" >> "$GITHUB_ENV"
+      # For the tests of the cloud's client of LiveKit, and of its agent (tests/rooms.py).
+      - uses: ./.github/actions/livekit-server
       - name: Lint
         run: |
           uv run --locked ruff check .
@@ -85,11 +74,12 @@ jobs:
           ref: ${{ github.event.pull_request.base.sha || github.event.before }}
           path: previous
           submodules: true
+      - uses: ./.github/actions/livekit-server
       # deploy/README.md's steps, without the tunnel, and with secrets of this run's own.
       - name: Set it up as deploy/README.md says
         run: |
           cp local.toml.example local.toml
-          sed "s/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=/" .env.example > .env
+          sed "s/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=agent/" .env.example > .env
       # Every image that the deployment pulls, the tunnel's too, which this job never starts.
       # Again only when the registry limits the pulls (Docker Hub answers 429,
       # toomanyrequests: "Docker Hub usage and limits", docs.docker.com, 2026-12-23).
@@ -109,7 +99,32 @@ jobs:
       - name: Build the previous version's image
         run: docker build --tag ai-cloud ../previous
       - name: Make the secrets
-        run: sh secrets.sh < /dev/null
+        run: |
+          secret=$(openssl rand -hex 32)
+          echo "::add-mask::$secret"
+          printf '\n%s\n%s\n' ci "$secret" | sh secrets.sh
+      # In place of the project at LiveKit Cloud: on the runner, at its address on Docker's
+      # bridge, which the containers reach over the edge network. Only the cloud makes rooms
+      # there, as in the tests (tests/rooms.py).
+      - name: Start a LiveKit server, and name it
+        run: |
+          host=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
+          cat > "$RUNNER_TEMP/livekit.yaml" << EOF
+          port: 7880
+          bind_addresses: ["$host"]
+          rtc:
+            node_ip: "$host"
+            udp_port: 7882
+            tcp_port: 7881
+            use_external_ip: false
+          room:
+            auto_create: false
+          keys:
+            $(cat secrets/livekit_api_key): "$(cat secrets/livekit_api_secret)"
+          EOF
+          "$LIVEKIT_SERVER" --config "$RUNNER_TEMP/livekit.yaml" > "$RUNNER_TEMP/livekit.log" 2>&1 &
+          curl -sSf --retry 20 --retry-delay 1 --retry-connrefused "http://$host:7880/"
+          printf '\n[livekit]\nurl = "ws://%s:7880"\napi_url = "http://%s:7880"\n' "$host" "$host" >> local.toml
       - name: Migrate with the previous version, then write rows
         run: |
           docker compose -f compose.production.yaml up -d --wait --wait-timeout 300 postgres
@@ -122,6 +137,7 @@ jobs:
         run: |
           docker compose -f compose.production.yaml build
           sh secrets.sh < /dev/null
+          docker compose -f compose.production.yaml stop agent
           docker compose -f compose.production.yaml stop api worker
           docker compose -f compose.production.yaml up -d --wait --wait-timeout 300
           python3 ../tests/deployment/state.py
@@ -133,6 +149,11 @@ jobs:
           docker compose -f compose.production.yaml up -d --wait --wait-timeout 300
           docker compose -f compose.production.yaml exec -T postgres \
             sh -c 'psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB"' < ../tests/deployment/check.sql
+      - name: A device holds a conversation with the agent
+        run: |
+          docker compose -f compose.production.yaml run --rm -T --no-deps \
+            --volume "$PWD/../tests:/tests:ro" --env PYTHONPATH=/tests --entrypoint python \
+            worker /tests/deployment/agent.py
       # A service that fails once it has started, after --wait saw it healthy, restarts: a
       # while later, each must still run, healthy, never restarted, and the cloud's services
       # have logged nothing at WARNING or worse, as a worker that cannot reach its stores would.
@@ -157,12 +178,21 @@ jobs:
             --volume "$PWD/local.toml:/app/config/local.toml:ro" \
             --env AI_CLOUD_ENVIRONMENT=production --entrypoint python \
             ai-cloud - http://api:8000 < ../tests/deployment/edge.py
+      # With no conversation under way, it need not wait: Docker's own end of it, past
+      # stop_grace_period, would exit 137, long after this job's.
+      - name: Told to stop, the agent ends by itself
+        run: |
+          docker compose -f compose.production.yaml stop agent
+          agent=$(docker compose -f compose.production.yaml ps --all --quiet agent)
+          [ "$(docker inspect --format '{{.State.ExitCode}}' "$agent")" = 0 ]
       - name: What ran
         if: always()
         run: docker compose -f compose.production.yaml ps --all
       - name: Its logs
         if: failure()
-        run: docker compose -f compose.production.yaml logs --no-color
+        run: |
+          docker compose -f compose.production.yaml logs --no-color
+          tail -n 200 "$RUNNER_TEMP/livekit.log" || :
       - name: Remove it
         if: always()
         run: docker compose -f compose.production.yaml down --volumes

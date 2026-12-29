@@ -2,7 +2,7 @@
 """``ai-cloud health api`` asks the api on its own machine for ``/health``, as one of the names
 that the api serves, and fails with a message that names no value the api gave. ``ai-cloud
 health worker`` reads how old the worker's heartbeat is, which the worker renews while it
-runs."""
+runs. ``ai-cloud health agent`` asks the agent, for which LiveKit Agents answers."""
 
 import asyncio
 import errno
@@ -210,8 +210,33 @@ def test_the_heartbeat_is_in_the_temporary_directory(
     health.check_worker(make_settings())
 
 
+# The agent's.
+
+
+def test_an_agent_that_answers_passes(api: Any, make_settings: Any) -> None:
+    port, asked = api(200)
+    health.check_agent(make_settings(agent={"host": "0.0.0.0", "port": port}))
+    assert asked == [("/", f"127.0.0.1:{port}")]
+
+
+def test_an_agent_that_livekit_has_not_registered_fails_it(api: Any, make_settings: Any) -> None:
+    port, _ = api(503)
+    with pytest.raises(Unhealthy, match=r"^the agent answered 503$"):
+        health.check_agent(make_settings(agent={"port": port}))
+
+
+def test_an_agent_that_says_nothing_fails_it_in_time(raw: Any, make_settings: Any) -> None:
+    settings = make_settings(agent={"port": raw(None), "health_timeout": 0.2})
+    with pytest.raises(Unhealthy, match=r"^the agent does not answer: TimeoutError$"):
+        health.check_agent(settings)
+
+
 def test_each_role_has_its_check() -> None:
-    assert dict(health.CHECKS) == {"api": health.check_api, "worker": health.check_worker}
+    assert dict(health.CHECKS) == {
+        "api": health.check_api,
+        "worker": health.check_worker,
+        "agent": health.check_agent,
+    }
 
 
 @pytest.mark.anyio

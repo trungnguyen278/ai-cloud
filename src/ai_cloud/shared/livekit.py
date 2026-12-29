@@ -69,6 +69,11 @@ class LiveKitSettings(Settings):
         """Whether the deployment names a server."""
         return bool(self.url)
 
+    @property
+    def agent_url(self) -> str:
+        """The server as the cloud's agents connect to it: ``api_url``, by WebSocket."""
+        return "ws" + self.api_url.removeprefix("http")
+
 
 @dataclass(frozen=True)
 class LiveKitKeys:

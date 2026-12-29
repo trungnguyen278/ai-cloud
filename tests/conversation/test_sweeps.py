@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: MIT
 """What the worker does for the conversations (docs/decisions/0016-sweeps.md,
 docs/decisions/0031-conversations.md): each end has the device's session checked and closes
-the room, and the sweeps end the conversations that nothing holds any more, and forget those
-past their time, and nothing else; and the store's own steps that no request shows."""
+the room once the device left it; the sweeps end the conversations that nothing holds any
+more, or forget them with their device, and forget those past their time, and nothing else;
+and the store's own steps that no request shows."""
 
 import asyncio
+import contextlib
 import dataclasses
 import uuid
 from collections.abc import AsyncIterator, Collection
@@ -14,11 +16,12 @@ from uuid import UUID
 
 import pytest
 from app_api import Cloud
-from conversation_rows import added, ends_written, why
+from conversation_rows import REGISTERED, added, ends_written, why
+from events_module import until
 from rooms import Rooms
 from sqlalchemy import text
 
-from ai_cloud.conversation.adapters.postgres import PostgresStore
+from ai_cloud.conversation.adapters.postgres import BriefStore, PostgresStore
 from ai_cloud.conversation.domain.events import ConversationEnded
 from ai_cloud.conversation.domain.model import Conversation
 from ai_cloud.conversation.service import Closings, Sweeps
@@ -31,13 +34,18 @@ pytestmark = pytest.mark.anyio
 
 @dataclass
 class Registry:
-    """The devices that their homes hold, and the checks asked of their sessions."""
+    """The devices that their homes hold, each with its registration, and the checks asked of
+    their sessions."""
 
-    devices: set[UUID] = field(default_factory=set)
+    devices: dict[UUID, datetime] = field(default_factory=dict)
     checked: list[set[UUID]] = field(default_factory=list)
 
-    async def registered(self, device_ids: Collection[UUID]) -> set[UUID]:
-        return self.devices & set(device_ids)
+    async def registered(self, device_ids: Collection[UUID]) -> dict[UUID, datetime]:
+        return {each: self.devices[each] for each in device_ids if each in self.devices}
+
+    def hold(self, *conversations: Conversation) -> None:
+        """Have the homes of ``conversations`` hold their devices, as they asked."""
+        self.devices |= {each.device_id: each.registered for each in conversations}
 
     async def check(self, device_ids: Collection[UUID]) -> None:
         self.checked.append(set(device_ids))
@@ -62,15 +70,9 @@ def opened_before(cloud: Cloud, seconds: float = 1) -> datetime:
     return datetime.now(UTC) - opening - timedelta(seconds=seconds)
 
 
-@pytest.mark.parametrize("served", [True, False], ids=["rooms", "no server"])
-async def test_an_end_checks_the_device_then_closes_its_room(cloud, store, served) -> None:
-    """Each step may run twice, to the same end."""
-    rooms = Rooms() if served else None
-    registry = Registry()
-    closings = Closings(rooms, registry)
-    conversation = await added(store)
-    ended = ConversationEnded(conversation.id, conversation.device_id)
-    event = Event(
+def end_of(conversation_id: UUID, device_id: UUID) -> Event:
+    ended = ConversationEnded(conversation_id, device_id)
+    return Event(
         uuid.uuid7(),
         "/conversation",
         ConversationEnded.TYPE,
@@ -78,19 +80,55 @@ async def test_an_end_checks_the_device_then_closes_its_room(cloud, store, serve
         datetime.now(UTC),
         ended.data(),
     )
+
+
+@pytest.mark.parametrize("served", [True, False], ids=["rooms", "no server"])
+async def test_an_end_checks_the_device_and_closes_its_room(make_settings, served) -> None:
+    """Each may run twice, to the same effect, and neither waits for the other."""
+    rooms = Rooms() if served else None
+    registry = Registry()
+    closings = Closings(make_settings().conversation, rooms, registry)
+    conversation, device = uuid.uuid7(), uuid.uuid7()
     for _ in range(2):
-        await closings.conversation_ended(event)
-    assert registry.checked == [{conversation.device_id}] * 2
+        await closings.check_session(end_of(conversation, device))
+    assert registry.checked == [{device}] * 2
     if rooms is not None:
-        assert rooms.closed == [str(conversation.id)] * 2
+        assert rooms.closed == []
+    for _ in range(2):
+        await closings.close_room(end_of(conversation, device))
+    assert registry.checked == [{device}] * 2
+    if rooms is not None:
+        assert rooms.closed == [str(conversation)] * 2
+
+
+@pytest.mark.parametrize("leaves", [True, False])
+async def test_a_room_closes_once_its_device_left_it(make_settings, leaves) -> None:
+    """A device whose room closes before the end came to it, on its control channel, takes its
+    media for lost: the cloud waits for it to leave, leave_timeout at most, for it may never
+    hear of it. The agent, which stays, holds nothing up."""
+    settings = make_settings(conversation={"leave_timeout": 1, "leave_poll_interval": 0.05})
+    conversation, device_id = uuid.uuid7(), uuid.uuid7()
+    room, device = str(conversation), f"device-{device_id}"
+    rooms = Rooms(opened=[room], present={(room, device), (room, "agent")})
+    closings = Closings(settings.conversation, rooms, Registry())
+    clock = asyncio.get_running_loop().time
+    started = clock()
+    closing = asyncio.create_task(closings.close_room(end_of(conversation, device_id)))
+    await asyncio.sleep(0.2)
+    assert rooms.closed == []
+    if leaves:
+        rooms.present.discard((room, device))
+    await asyncio.wait_for(closing, 5)
+    assert rooms.closed == [room]
+    assert (clock() - started < 0.9) is leaves
 
 
 @pytest.mark.parametrize("limit", [1, 1000])
 async def test_the_orphans_end_error_as_what_went_says(cloud, store, limit) -> None:
-    """A conversation on a device that its home no longer holds, and one past opening_time in
-    a room that LiveKit closed, or never opened, end error; one in an open room lasts, and so
-    does one younger than opening_time, whose room its opening may not have made yet, though
-    its device's home holds it no longer. ``limit`` at a time, all of them."""
+    """One past opening_time in a room that LiveKit closed, or never opened, ends error; one
+    in an open room lasts, and so does one younger than opening_time, whose room its opening
+    may not have made yet. One on a device that its home no longer holds goes, with its end's
+    event. ``limit`` at a time, all of them."""
     rooms, registry = Rooms(), Registry()
     sweeps = sweeping(cloud, store, registry, rooms)
     before = opened_before(cloud)
@@ -98,12 +136,12 @@ async def test_the_orphans_end_error_as_what_went_says(cloud, store, limit) -> N
     closed = await added(store, create_time=before)
     in_room = await added(store, create_time=before)
     opening = await added(store, create_time=opened_before(cloud, -10))
-    registry.devices = {closed.device_id, in_room.device_id, opening.device_id}
+    registry.hold(closed, in_room, opening)
     rooms.opened = [str(in_room.id)]
     written = await ends_written(cloud)
     assert await sweeps.orphans(limit) == 2
     assert await sweeps.orphans(limit) == 0
-    assert await why(cloud, removed) == "error"
+    assert await why(cloud, removed) == "gone"
     assert await why(cloud, closed) == "error"
     assert await why(cloud, in_room) is None
     assert await why(cloud, opening) is None
@@ -113,14 +151,27 @@ async def test_the_orphans_end_error_as_what_went_says(cloud, store, limit) -> N
     )
 
 
-async def test_a_young_conversation_on_a_removed_device_ends(cloud, store) -> None:
-    """opening_time is for the room: a device that its home no longer holds is in no
-    conversation, however young."""
-    registry = Registry()
-    sweeps = sweeping(cloud, store, registry, Rooms())
-    young = await added(store)
+async def test_a_removed_device_s_registration_is_forgotten_whole(cloud, store) -> None:
+    """An opening cut between keeping its conversation and checking its device left one that no
+    removal sees again: it goes, however young, and in an open room, with what else the cloud
+    keeps of that registration (the cloud link, leave). What the device's new registration
+    keeps stays, and so does another device's."""
+    registry, rooms = Registry(), Rooms()
+    sweeps = sweeping(cloud, store, registry, rooms)
+    since = await added(store, registered=REGISTERED + timedelta(hours=1))
+    async with store.transaction() as transaction:
+        assert await transaction.end(since.id, "idle", datetime.now(UTC))
+    over = await added(store, since.device_id)
+    async with store.transaction() as transaction:
+        assert await transaction.end(over.id, "idle", datetime.now(UTC))
+    young, other = await added(store, since.device_id), await added(store)
+    rooms.opened = [str(young.id), str(other.id)]
+    registry.hold(since, other)
+    written = await ends_written(cloud)
     assert await sweeps.orphans(1000) == 1
-    assert await why(cloud, young) == "error"
+    kept = [await why(cloud, each) for each in (young, over, since, other)]
+    assert kept == ["gone", "gone", "idle", None]
+    assert (await ends_written(cloud))[len(written) :] == [str(young.id)]
 
 
 async def test_with_no_server_every_conversation_ends_error(cloud, store) -> None:
@@ -128,19 +179,27 @@ async def test_with_no_server_every_conversation_ends_error(cloud, store) -> Non
     registry = Registry()
     sweeps = sweeping(cloud, store, registry, None)
     old, young = await added(store, create_time=opened_before(cloud)), await added(store)
-    registry.devices = {old.device_id, young.device_id}
+    registry.hold(old, young)
     assert await sweeps.orphans(1) == 2
     assert await why(cloud, old) == "error"
     assert await why(cloud, young) == "error"
 
 
+@pytest.mark.parametrize("registered", [True, False], ids=["ends", "goes"])
 @pytest.mark.parametrize("lock", ["FOR NO KEY UPDATE", "FOR KEY SHARE"])
-async def test_the_orphans_skip_what_another_transaction_holds(cloud, store, lock) -> None:
+async def test_the_orphans_skip_what_another_transaction_holds(
+    cloud, store, lock, registered
+) -> None:
     """A conversation that another transaction holds, as an end's UPDATE does, or with the
     weakest lock that the sweep's own conflicts with, is left to a later pass, without a
-    wait: the others end (docs/decisions/0016-sweeps.md)."""
-    sweeps = sweeping(cloud, store, Registry(), Rooms())
-    held, free = await added(store), await added(store)
+    wait: the others end, or go (docs/decisions/0016-sweeps.md)."""
+    registry = Registry()
+    sweeps = sweeping(cloud, store, registry, Rooms())
+    before = opened_before(cloud)
+    held, free = [await added(store, create_time=before) for _ in range(2)]
+    if registered:
+        registry.hold(held, free)
+    settled = "error" if registered else "gone"
     engine = create_engine(cloud.database, cloud.settings.database, "ai-cloud tests")
     try:
         async with engine.connect() as holder:
@@ -154,9 +213,39 @@ async def test_the_orphans_skip_what_another_transaction_holds(cloud, store, loc
     finally:
         await engine.dispose()
     assert await why(cloud, held) is None
-    assert await why(cloud, free) == "error"
+    assert await why(cloud, free) == settled
     assert await sweeps.orphans(1000) == 1
-    assert await why(cloud, held) == "error"
+    assert await why(cloud, held) == settled
+
+
+async def test_a_removed_device_s_conversation_let_go_meanwhile_waits_to_be_forgotten(
+    cloud, store
+) -> None:
+    """Another transaction held it as the sweep forgot what it could of its registration, and
+    no longer holds it as the sweep ends the others: ended ``error``, it would stay for
+    ended_retention."""
+    held = await added(store, create_time=opened_before(cloud))
+    engine = create_engine(cloud.database, cloud.settings.database, "ai-cloud tests")
+    try:
+        async with engine.connect() as holder:
+            await holder.begin()
+            await holder.execute(
+                text("SELECT 1 FROM conversation.conversations WHERE id = :id FOR UPDATE"),
+                {"id": held.id},
+            )
+
+            class Letting(Rooms):
+                async def open_rooms(self, rooms: Collection[str]) -> set[str]:
+                    await holder.rollback()
+                    return await super().open_rooms(rooms)
+
+            assert await sweeping(cloud, store, Registry(), Letting()).orphans(1000) == 0
+            assert not holder.in_transaction()
+    finally:
+        await engine.dispose()
+    assert await why(cloud, held) is None
+    assert await sweeping(cloud, store, Registry(), Rooms()).orphans(1000) == 1
+    assert await why(cloud, held) == "gone"
 
 
 async def aged(cloud: Cloud, conversation: Conversation, end_time: datetime) -> None:
@@ -266,3 +355,49 @@ async def test_the_ends_of_more_conversations_than_a_statement_takes_parameters(
     async with store.transaction() as transaction:
         assert await transaction.ends(many) == {conversation.id: None}
         assert await transaction.ends([]) == {}
+
+
+async def test_a_conversation_is_read_whether_or_not_it_ended(cloud, store) -> None:
+    conversation = await added(store)
+    async with store.transaction() as transaction:
+        assert await transaction.conversation(conversation.id) == conversation
+        assert await transaction.conversation(uuid.uuid7()) is None
+        assert await transaction.end(conversation.id, "idle", conversation.create_time)
+        ended = await transaction.conversation(conversation.id)
+    assert ended == dataclasses.replace(
+        conversation, end_time=conversation.create_time, end_reason="idle"
+    )
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_the_agent_s_store_keeps_no_connection_between_its_uses(cloud, fails) -> None:
+    """Each conversation's agent is a process of its own, and there may be many: one that held
+    a connection for as long as its person talks would leave none to the api
+    (docs/decisions/0032-the-agent-process.md, decision 6)."""
+    name = f"ai-cloud tests, {uuid.uuid4()}"
+
+    async def connections() -> int:
+        [[count]] = await cloud.sql(
+            "SELECT count(*) FROM pg_stat_activity WHERE application_name = :name", name=name
+        )
+        return count
+
+    engine = create_engine(cloud.database, cloud.settings.database, name)
+    store = BriefStore(engine)
+    try:
+        for _ in range(2):
+            with pytest.raises(KeyError) if fails else contextlib.nullcontext():
+                async with store.transaction() as transaction:
+                    assert await transaction.conversation(uuid.uuid7()) is None
+                    assert await connections() == 1
+                    if fails:
+                        raise KeyError
+
+            async def none() -> bool:
+                return await connections() == 0
+
+            await until(none)
+        conversation = await added(store)
+        assert await why(cloud, conversation) is None
+    finally:
+        await engine.dispose()

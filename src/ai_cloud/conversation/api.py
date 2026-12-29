@@ -58,7 +58,7 @@ class ConversationModule:
             Registrations(engine),
             rooms,
             agent=settings.agent_name,
-            room_timeout=settings.room_timeout,
+            open_timeout=settings.open_timeout,
         )
 
     async def open(self, requested: Requested) -> Opened | Refused:
@@ -77,17 +77,18 @@ class ConversationModule:
         await self._conversations.end(device_id, conversation, reason)
 
 
-def consumers(engine: AsyncEngine, redis: Redis, rooms: Rooms | None) -> list[Consumer]:
+def consumers(
+    settings: ConversationSettings, engine: AsyncEngine, redis: Redis, rooms: Rooms | None
+) -> list[Consumer]:
     """What the conversation module does with events, in the worker: each conversation that
     ends has its device's session checked, and its room closed; a deleted home's
     conversations go, as PRIV-4 says, and a removed device's, as the cloud link's leave
     does."""
-    closings = Closings(rooms, Registry(engine, redis))
+    closings = Closings(settings, rooms, Registry(engine, redis))
     forgetting = Forgetting(PostgresStore(engine))
     return [
-        Consumer(
-            "conversation.room_closings", {ConversationEnded.TYPE: closings.conversation_ended}
-        ),
+        Consumer("conversation.session_checks", {ConversationEnded.TYPE: closings.check_session}),
+        Consumer("conversation.room_closings", {ConversationEnded.TYPE: closings.close_room}),
         Consumer("conversation.home_deletions", {HomeDeleted.TYPE: forgetting.home_deleted}),
         Consumer("conversation.device_removals", {DeviceRemoved.TYPE: forgetting.device_removed}),
     ]

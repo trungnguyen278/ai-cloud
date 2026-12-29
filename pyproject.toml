@@ -21,6 +21,9 @@ dependencies = [
   "jinja2>=3.1.6,<4",  # the pages that people see, each value escaped
   "markupsafe>=3.0.3,<4",  # marks the text that goes into a page as it is
   "jsonschema>=4.26,<5",  # checking bodies against the protocols' schemas (SEC-14)
+  "livekit>=1.3,<2",  # LiveKit's rooms, as the agent joins them, and the tests' devices; the
+  # release that livekit-agents pins
+  "livekit-agents>=1.9.7,<2",  # the agent process (docs/decisions/0032-the-agent-process.md)
   "livekit-api>=2.1,<3",  # LiveKit's server API and tokens, for the rooms (docs/decisions/0021)
   "messageformat2==1.1.0",  # the catalogs' messages; exact, as ai-platform's ADR-0020 asks
   "pydantic>=2.14,<3",  # the configuration's checks, and FastAPI's
@@ -38,7 +41,6 @@ ai-cloud = "ai_cloud.__main__:main"
 [dependency-groups]
 dev = [
   "import-linter>=2.15,<3",  # the modules' boundaries (docs/decisions/0001-architecture.md)
-  "livekit>=1.4,<2",  # the tests' devices and apps join LiveKit's rooms
   "playwright>=1.66,<2",  # drives the machine's Chrome, for what a page does in a browser
   "pytest>=9.2,<10",
   "pyyaml>=6.0.3,<7",  # the tests read the images to run from the development Compose file
@@ -86,7 +88,8 @@ layers = [
   "ai_cloud.shared",
 ]
 
-# Outside a module, only its api.py.
+# Outside a module, only its api.py; and, for the agent process, the conversation module's
+# agent.py.
 [[tool.importlinter.contracts]]
 name = "The accounts' insides are their own"
 type = "protected"
@@ -185,7 +188,13 @@ containers = [
   "ai_cloud.conversation",
 ]
 # A module without HTTP endpoints, or without settings, has no routes or settings.
-layers = ["api", "(routes)", "service | adapters", "ports | db", "domain | (settings)"]
+layers = [
+  "api | (agent)",
+  "(routes)",
+  "service | adapters",
+  "ports | db",
+  "domain | (settings)",
+]
 
 # The texts that people see come from one place, which alone knows the library that formats them
 # (ai-platform's ADR-0007, decision 3).
@@ -194,3 +203,34 @@ name = "Only the catalogs' module formats messages"
 type = "protected"
 protected_modules = ["babel", "messageformat2"]
 allowed_importers = ["ai_cloud.shared.catalog"]
+
+# LiveKit's server API is one client's, and its rooms are the agent's. import-linter sees one
+# package in LiveKit's three (livekit.api, livekit.rtc and livekit.agents).
+[[tool.importlinter.contracts]]
+name = "Few modules know LiveKit"
+type = "protected"
+protected_modules = ["livekit"]
+allowed_importers = [
+  "ai_cloud.shared.livekit",
+  "ai_cloud.conversation.adapters.livekit_room",
+  "ai_cloud.conversation.agent",
+  "ai_cloud.entry.agent",
+]
+
+# LiveKit's real-time library is native code, of 30 MB and with threads of its own: only the
+# agent's process loads it (docs/decisions/0032-the-agent-process.md, decision 1).
+[[tool.importlinter.contracts]]
+name = "Only the agent's process loads LiveKit's rooms"
+type = "forbidden"
+source_modules = [
+  "ai_cloud.entry.api",
+  "ai_cloud.entry.worker",
+  "ai_cloud.entry.migrate",
+  "ai_cloud.entry.health",
+  "ai_cloud.entry.settings",
+]
+forbidden_modules = [
+  "ai_cloud.conversation.adapters.livekit_room",
+  "ai_cloud.conversation.agent",
+  "ai_cloud.entry.agent",
+]

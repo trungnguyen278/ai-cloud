@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+name: LiveKit server
+description: >-
+  LiveKit's server, for the tests that need one, as ai-robot's CI runs one: the release's own
+  binary, checked against its checksums.txt (v1.14.1, 2026-12-16, read 2026-12-24). Its path is
+  in LIVEKIT_SERVER for the steps that follow.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        VERSION: "1.14.1"
+        SHA256: 29343c0fec9fd0ef87e68fd339eb7aae4b8c9c22217db7b5695bb0290f91eb54
+      run: |
+        archive="$RUNNER_TEMP/livekit.tar.gz"
+        curl -sSfL -o "$archive" "https://github.com/livekit/livekit/releases/download/v${VERSION}/livekit_${VERSION}_linux_amd64.tar.gz"
+        echo "${SHA256}  ${archive}" | sha256sum -c -
+        tar -xzf "$archive" -C "$RUNNER_TEMP" livekit-server
+        echo "LIVEKIT_SERVER=$RUNNER_TEMP/livekit-server" >> "$GITHUB_ENV"

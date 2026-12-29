@@ -55,6 +55,38 @@ max_request_fields = 100
 # keep-alives, so one late renewal fails no check.
 heartbeat_timeout = 30
 
+[agent]
+# The agent process, which holds the conversations (docs/decisions/0032-the-agent-process.md).
+#
+# The address and port that LiveKit Agents answers its health check on: this machine only, for
+# LiveKit's work comes over the connection that the agent opens.
+host = "127.0.0.1"
+port = 8081
+# Seconds `ai-cloud health agent`, the container's check, waits for the process's answer: less
+# than the check's own timeout, as [api] health_timeout.
+health_timeout = 5
+# Conversations that one agent process holds at once: LiveKit offers the next to another, and
+# the device, which no agent joins, ends its own by itself.
+max_conversations = 10
+# Processes that wait, ready, each for a conversation. While the agent holds none, as many may
+# begin at the same moment, and LiveKit Agents refuses one more, which it takes for more than
+# the agent can hold (worker.py, _get_effective_load, 1.9.7). The most that it has by default.
+idle_processes = 4
+# MiB that a conversation's process may hold before it is ended, as something leaks: its share
+# of what the processes hold together included, as LiveKit Agents counts it on Linux (1.9.7).
+conversation_memory = 500
+# Seconds a conversation's process may take to be ready: LiveKit Agents' own default (1.9.7).
+ready_timeout = 10
+# Seconds a conversation's process may take to stop, once it is told to, before it is killed.
+# LiveKit Agents gives the conversation 15 to end by itself, then cancels it (1.9.7), and it
+# then says in the store that it ended.
+stop_timeout = 20
+# Seconds the process waits, as it stops for an update, for the conversations under way to end,
+# before it ends them: more than the longest that a device holds, 15 minutes as a starting point
+# (platform/protocols/cloud/README.md, Ending, longest). The container waits longer still
+# (deploy/compose.production.yaml, stop_grace_period).
+drain_timeout = 960
+
 [logging]
 # The least severe records kept: DEBUG, INFO, WARNING or ERROR.
 level = "INFO"
@@ -88,12 +120,13 @@ timeout = 5
 max_connections = 50
 
 [livekit]
-# LiveKit, which carries the sound of the Drop Ins (docs/decisions/0003-conversation-pipeline.md,
-# docs/decisions/0021-livekit-rooms.md). Its addresses are each deployment's, which its
-# local.toml names: url, as devices and apps reach it, wss://; and api_url, its server API's, as
-# the cloud reaches it, both or neither. Its keys are secrets, read only when a server is named:
-# AI_CLOUD_LIVEKIT_API_KEY and AI_CLOUD_LIVEKIT_API_SECRET. None until a deployment names one,
-# as for the app's files in [accounts.join]: it then offers no Drop In, whatever its switch.
+# LiveKit, which carries the sound of the conversations and of the Drop Ins
+# (docs/decisions/0003-conversation-pipeline.md, docs/decisions/0021-livekit-rooms.md). Its
+# addresses are each deployment's, which its local.toml names: url, as devices and apps reach it,
+# wss://; and api_url, as the cloud reaches it, its server API and its agents' connections, both
+# or neither. Its keys are secrets, read only when a server is named: AI_CLOUD_LIVEKIT_API_KEY
+# and AI_CLOUD_LIVEKIT_API_SECRET. None until a deployment names one, as for the app's files in
+# [accounts.join]: it then opens no conversation, and offers no Drop In, whatever its switch.
 url = ""
 api_url = ""
 #
@@ -444,21 +477,26 @@ records = 3600
 # docs/decisions/0031-conversations.md). None until a deployment names a LiveKit server in
 # [livekit]: the cloud then answers each request unavailable.
 #
+# The engine, which hears each conversation and answers it
+# (docs/decisions/0032-the-agent-process.md, decision 3): echo says back what it hears, for
+# development and the tests, with no key.
+engine = "echo"
 # The name under which the agent registers with LiveKit, and which the cloud dispatches to each
 # conversation's room as it makes it: so named, "the agent is only assigned to rooms when
 # explicitly dispatched" (docs.livekit.io, Agent dispatch, Dispatch name, read 2026-12-27). A
 # deployment that shares a LiveKit server with another names its own.
 agent_name = "conversation"
-# Seconds an opening waits for LiveKit to make its conversation's room: it then ends the
-# conversation error, and answers its device unavailable. Less than the device waits for the
-# answer, start_timeout, which is 5 seconds as a starting point (platform/protocols/cloud/README.md,
+# Seconds the whole of an opening may take: storing the conversation, checking that its device
+# is still in its home, and LiveKit's making its room. The cloud then ends the conversation
+# error, and answers its device unavailable. Less than the device waits for the answer,
+# start_timeout, which is 5 seconds as a starting point (platform/protocols/cloud/README.md,
 # Settings) and in ai-robot (software/config/base.toml): its device ends the conversation
 # no_answer then. Each call to LiveKit's server API takes [livekit] timeout at most, but its
 # client calls LiveKit Cloud up to three times, as it fails over to another region (livekit-api
 # 2.1.0, _failover.py, read 2026-12-27).
-room_timeout = 4
+open_timeout = 4
 # Seconds within which an opening makes its conversation's room, once it stored the
-# conversation: the orphans sweep leaves a younger one alone. A minute, more than room_timeout,
+# conversation: the orphans sweep leaves a younger one alone. A minute, more than open_timeout,
 # as the settings check.
 opening_time = 60
 # Seconds the cloud keeps a conversation once it ended: for the device's session to read why it
@@ -466,12 +504,47 @@ opening_time = 60
 # unstarted_retention: a device ends a conversation that it holds after its longest, whatever
 # the cloud does (platform/protocols/cloud/README.md, Ending).
 ended_retention = 3600
+# Seconds the cloud waits for the device to leave the room of a conversation that ended, before
+# it closes the room: the end comes to the device on its control channel, and one whose room
+# closes first takes its media for lost. Two, for a hint through Redis, a look at the database
+# and a message to the device, each a fraction of one; past them, its channel is down.
+leave_timeout = 2
+# Seconds between two looks at whether it left, as [drop_ins] join_poll_interval.
+leave_poll_interval = 0.25
+
+[conversation.room]
+# The conversation's room, as the agent has it.
+#
+# Seconds the agent waits for what the device heard from its wake word on, once it took its
+# microphone, before it goes on without: as LiveKit Agents does (RoomIO's
+# pre_connect_audio_timeout, 1.9.7).
+pre_connect_timeout = 3
+# Seconds of its voice that the agent gives LiveKit ahead of what is playing: as LiveKit Agents
+# does (RoomIO's audio output, queue_size_ms, 1.9.7). An answer cut short leaves at most this
+# much text on the screen that was not said.
+voice_buffer = 0.2
+
+[conversation.echo]
+# The echo engine. It tells speech from silence by how loud it is, which serves a quiet room and
+# the tests: the engines that hold real conversations have their own ways.
+#
+# How loud a speech is at least: the root mean square of its samples, of the largest that a
+# sample holds. A hundredth, -40 dBFS.
+level = 0.01
+# Seconds of silence that end a speech.
+silence = 0.6
+# Seconds below which a speech is a noise, which it does not answer.
+shortest = 0.3
+# Seconds of a speech that it says back at most, its last: what it keeps of one.
+longest = 30
+# Seconds from the end of a speech to its answer, at most: it has nothing to wait for.
+answer_wait = 1
 
 [conversation.sweeps]
 # Seconds between two of each of the worker's sweeps of the conversations.
 #
-# Those that nothing holds any more: on a device that its home no longer holds, and in a room
-# that LiveKit closed. Every minute, as Drop In's.
+# Those that nothing holds any more: in a room that LiveKit closed, and on a device that its
+# home no longer holds, which are forgotten. Every minute, as Drop In's.
 orphans = 60
 # Those past ended_retention: every hour, as the devices' sweeps.
 ended = 3600

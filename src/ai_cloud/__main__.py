@@ -3,11 +3,11 @@
 
 Each process role runs from the same package (docs/decisions/0001-architecture.md):
 ``api`` serves, ``worker`` relays the modules' events and hands them to their consumers,
-and ``migrate`` brings the database's tables up to date before a deployment's processes
-start. ``lowest`` shows or changes the lowest versions that the cloud allows, while it runs,
-and ``drop-in`` the service's switch of Drop In;
-``health`` checks the api or the worker on this machine, for its container; ``signing-key``
-makes a key for the cloud's tokens.
+``agent`` holds the conversations, and ``migrate`` brings the database's tables up to date
+before a deployment's processes start. ``lowest`` shows or changes the lowest versions that the
+cloud allows, while it runs, and ``drop-in`` the service's switch of Drop In; ``health`` checks
+the api, the worker or the agent on this machine, for its container; ``signing-key`` makes a key
+for the cloud's tokens.
 """
 
 import argparse
@@ -54,6 +54,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             catalogs = read_catalogs()
         elif args.command == "worker":
             worker_secrets = worker.WorkerSecrets.read(settings)
+        elif args.command == "agent":
+            # Loaded for it alone: LiveKit's native code comes with it
+            # (docs/decisions/0032-the-agent-process.md, decision 1).
+            from ai_cloud.entry import agent
+
+            agent_secrets = agent.AgentSecrets.read(settings)
         else:
             url = read_secret(DATABASE_URL_ENV)
             database_url(url)
@@ -75,6 +81,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         api.run(settings, secrets, catalogs)
     elif args.command == "worker":
         worker.run(settings, worker_secrets)
+    elif args.command == "agent":
+        agent.run(settings, agent_secrets)
     elif args.revision is not None:
         [module] = [each for each in migrate.MODULES if each.schema == args.module]
         path = asyncio.run(migrate.revise(url, settings.database, module, args.revision))
@@ -106,6 +114,9 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         "worker": commands.add_parser(
             "worker", help="relay the modules' events, and hand them to their consumers"
         ),
+        "agent": commands.add_parser(
+            "agent", help="hold the devices' conversations, in LiveKit's rooms"
+        ),
         "migrate": commands.add_parser(
             "migrate", help="bring every module's tables to its newest migration"
         ),
@@ -117,7 +128,7 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         ),
         "health": commands.add_parser(
             "health",
-            help="check that the api or the worker on this machine works, for its container",
+            help="check that a process on this machine works, for its container",
         ),
     }
     for role in roles.values():

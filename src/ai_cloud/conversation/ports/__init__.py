@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: MIT
 """What the conversation module needs from outside: its store, what the devices know of their
-devices and the sessions that carry them, and LiveKit's rooms."""
+devices and the sessions that carry them, and LiveKit's rooms; and, for the agent that holds a
+conversation, the room that it joins and the engine that hears and answers
+(docs/decisions/0032-the-agent-process.md)."""
 
-from collections.abc import Collection
+from collections.abc import AsyncGenerator, Collection, Mapping
 from contextlib import AbstractAsyncContextManager
 from datetime import datetime
-from typing import Protocol
+from typing import Any, Protocol
 from uuid import UUID
 
 from ai_cloud.conversation.domain.model import Conversation
+from ai_cloud.conversation.domain.speech import SpeechEvent
 
 
 class Transaction(Protocol):
@@ -29,6 +32,10 @@ class Transaction(Protocol):
 
     async def current(self, device_id: UUID) -> Conversation | None:
         """The conversation that the device is in, if any."""
+        ...
+
+    async def conversation(self, conversation_id: UUID) -> Conversation | None:
+        """``conversation_id``, under way or ended, if the store holds it."""
         ...
 
     async def ends(self, conversation_ids: Collection[UUID]) -> dict[UUID, str | None]:
@@ -58,10 +65,12 @@ class Transaction(Protocol):
         ended: how many had not, and how many went."""
         ...
 
-    async def forget_registration(self, device_id: UUID, registered: datetime) -> tuple[int, int]:
+    async def forget_registration(
+        self, device_id: UUID, registered: datetime, *, skip_locked: bool = False
+    ) -> tuple[int, int]:
         """Forget every conversation of ``device_id`` under the registration ``registered``,
-        with an end's event for each that had not ended: how many had not, and how many
-        went."""
+        with an end's event for each that had not ended, but, with ``skip_locked``, those
+        that another transaction holds: how many had not ended, and how many went."""
         ...
 
     async def sweep_ended(self, *, before: datetime, limit: int) -> int:
@@ -79,8 +88,9 @@ class Store(Protocol):
 class Registry(Protocol):
     """The devices, as the worker reaches them."""
 
-    async def registered(self, device_ids: Collection[UUID]) -> set[UUID]:
-        """Those of ``device_ids`` that their homes still hold."""
+    async def registered(self, device_ids: Collection[UUID]) -> dict[UUID, datetime]:
+        """Those of ``device_ids`` that their homes still hold, and the registration of
+        each."""
         ...
 
     async def check(self, device_ids: Collection[UUID]) -> None:
@@ -115,6 +125,99 @@ class Rooms(Protocol):
         """Close ``room``, which disconnects everyone in it; one already closed is closed."""
         ...
 
+    async def joined(self, room: str, identity: str) -> bool:
+        """Whether ``identity`` is in ``room``, its media connected."""
+        ...
+
     async def open_rooms(self, rooms: Collection[str]) -> set[str]:
         """Those of ``rooms`` that are open: LiveKit closes one that everyone left."""
+        ...
+
+
+class Stage(Protocol):
+    """One conversation's room, as the agent in it has it: it hears the device alone, and
+    speaks to it alone. Its audio is 16-bit samples, one channel."""
+
+    async def join(self, device: str, *, hearing_rate: int, voice_rate: int) -> None:
+        """Join the room, in which the device is ``device``: take its microphone at
+        ``hearing_rate``, and publish the agent's voice at ``voice_rate``."""
+        ...
+
+    def heard(self) -> AsyncGenerator[bytes]:
+        """What the device hears, piece by piece, from what it heard before the agent came
+        (the cloud link, The room), for as long as the agent is in the room."""
+        ...
+
+    def messages(self) -> AsyncGenerator[str]:
+        """The device's messages in the room, in their order."""
+        ...
+
+    async def send(self, message: Mapping[str, Any]) -> None:
+        """Send ``message`` to the device. One that cannot be sent is logged, and dropped, as
+        one that the network lost."""
+        ...
+
+    async def play(self, pcm: bytes) -> None:
+        """Play ``pcm`` after what is playing, as the agent's voice: returns once the room
+        takes more, well before it is played."""
+        ...
+
+    async def played(self) -> None:
+        """Return once everything that ``play`` took has been played."""
+        ...
+
+    def hush(self) -> float:
+        """Drop what ``play`` took and was not played: the seconds dropped."""
+        ...
+
+    async def closed(self) -> None:
+        """Return once the agent is out of the room: closed, or its connection lost."""
+        ...
+
+
+class Engine(Protocol):
+    """What hears a conversation, and answers: one for each, from its beginning to its end. It
+    is the seam between the conversation and whichever model holds it (ADR-0003, decision 1).
+
+    It goes to work as ``events`` is first read, before the agent is in the room, so that the
+    model is ready as the device is; a failure ends ``events`` with its exception, and the
+    conversation ``error``. Its audio is 16-bit samples, one channel."""
+
+    # The samples a second that it hears, and that it speaks.
+    hearing_rate: int
+    voice_rate: int
+    # Seconds, from the end of a person's speech, past which it is taken to have nothing to
+    # say of it: its own, from the measured delay of its model's first output (ai-platform's
+    # ADR-0026, decision 1.2).
+    answer_wait: float
+
+    def events(self) -> AsyncGenerator[SpeechEvent]:
+        """What it hears and says, as it comes, until the conversation ends."""
+        ...
+
+    async def hear(self, pcm: bytes) -> None:
+        """Hear ``pcm``, silences included, which follows what it heard before."""
+        ...
+
+    async def interrupt(self, heard: float) -> None:
+        """The person spoke over its answer, of which the device had played ``heard`` seconds:
+        stop it, and forget the rest. No event of what it was saying comes once this
+        returns."""
+        ...
+
+    async def drop(self) -> None:
+        """The agent dropped the person's last speech: no event of an answer to it comes once
+        this returns. An answer under way to one before goes on."""
+        ...
+
+    async def aclose(self) -> None:
+        """Let go of what it holds, whether or not ``events`` was read."""
+        ...
+
+
+class Engines(Protocol):
+    """The engine that the configuration names."""
+
+    def __call__(self, conversation: Conversation) -> Engine:
+        """An engine for ``conversation``."""
         ...

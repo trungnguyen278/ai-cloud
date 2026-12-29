@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: MIT
+"""What an engine tells of a conversation as it hears it, whichever engine it is
+(docs/decisions/0032-the-agent-process.md, decision 3): the person's speech, and the model's
+answers. ``Turns`` makes the cloud link's turns and responses of it.
+
+One model's turn is under way at most. What a model says between two of these, such as the
+sound of its voice while its words are still being written, comes in the order that the
+engine has it: no event waits for another."""
+
+import asyncio
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class SpeechStarted:
+    """The person started speaking."""
+
+
+@dataclass(frozen=True)
+class SpeechEnded:
+    """The person stopped speaking, by the engine's clock (ai-platform's ADR-0026, decision
+    1.2). Whether they had finished, the model judges."""
+
+
+@dataclass(frozen=True)
+class Heard:
+    """Words of the person's last speech, as they are written down: ``text`` alone, or none
+    when it held none; ``final`` with the last of them. ``language`` is their language, as a
+    BCP 47 tag, once it is known."""
+
+    text: str
+    final: bool = False
+    language: str | None = None
+
+
+@dataclass(frozen=True)
+class ToolCalled:
+    """The model called a tool: it answers, though it says nothing yet."""
+
+
+@dataclass(frozen=True)
+class Voice:
+    """A piece of the model's voice: 16-bit samples, one channel, at the engine's
+    ``voice_rate``."""
+
+    pcm: bytes
+
+
+@dataclass(frozen=True)
+class Said:
+    """A piece of the text of what the model says."""
+
+    text: str
+
+
+@dataclass(frozen=True)
+class Finished:
+    """The model ended its turn, and says no more until it hears more, or a tool's result:
+    Gemini's ``turnComplete`` whose ``interactionStatus`` is ``IDLE``. With no output since the
+    person's speech, the model judged that it was not meant for it."""
+
+
+@dataclass(frozen=True)
+class Waits:
+    """The model ended its turn, and waits for the person to go on, in place of
+    ``Finished``: Gemini's ``waitingForInput``."""
+
+
+@dataclass(frozen=True)
+class Stopped:
+    """The model stopped its answer as it heard the person speak: what it said that has not
+    been played is not to be. No ``Finished`` follows."""
+
+
+@dataclass(frozen=True)
+class Goodbye:
+    """The person ended the conversation in words, which the model understood: no answer is
+    spoken (ai-platform's ADR-0026, decision 4)."""
+
+
+@dataclass(frozen=True)
+class LimitReached:
+    """A budget or a quota ran out: the engine says no more."""
+
+
+type SpeechEvent = (
+    SpeechStarted
+    | SpeechEnded
+    | Heard
+    | ToolCalled
+    | Voice
+    | Said
+    | Finished
+    | Waits
+    | Stopped
+    | Goodbye
+    | LimitReached
+)
+
+# What the model says, and that it says no more.
+_OUTPUT = (ToolCalled, Voice, Said, Finished, Waits, Stopped)
+
+
+def forget_output(events: asyncio.Queue[Any]) -> None:
+    """Take the model's output out of ``events``, where it waits: what it said before it heard
+    that it was to stop. The rest stays, in its order."""
+    for _ in range(events.qsize()):
+        event = events.get_nowait()
+        if not isinstance(event, _OUTPUT):
+            events.put_nowait(event)

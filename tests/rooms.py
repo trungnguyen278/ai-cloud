@@ -4,14 +4,13 @@ sign with, rooms kept in memory for the tests of what the cloud does around them
 server on this machine for the tests of the cloud's client of one.
 
 The server is the program that ``LIVEKIT_SERVER`` names, or ``livekit-server`` on the PATH, as
-ai-robot's tests run it: CI downloads it (.github/workflows/ci.yml). Without it, its tests are
+ai-robot's tests run it: CI downloads it (.github/actions/livekit-server). Without it, its tests are
 skipped on a developer's machine, and fail in CI, which sets ``CI``.
 """
 
 import asyncio
 import contextlib
 import os
-import shlex
 import shutil
 import socket
 import subprocess
@@ -31,8 +30,9 @@ SECRET = "a-secret-of-the-tests-that-is-long-enough"
 KEYS = LiveKitKeys(KEY, SECRET)
 # The address that the rooms kept in memory give, as a deployment's would be.
 URL = "wss://media.cloud.example"
-# Seconds the server may take to listen.
+# Seconds the server may take to listen, and how many times it is started for it to.
 STARTING = 20.0
+STARTS = 5
 
 
 @dataclass
@@ -96,7 +96,9 @@ class Server:
 
 def _free_port(kind: socket.SocketKind = socket.SOCK_STREAM) -> int:
     with socket.socket(socket.AF_INET, kind) as probe:
-        probe.bind(("127.0.0.1", 0))
+        # On every address of the machine, where the server takes the media: a port free on
+        # this one alone may be a connection's on another.
+        probe.bind(("", 0))
         return int(probe.getsockname()[1])
 
 
@@ -110,7 +112,42 @@ def livekit_server(log: Path) -> Iterator[Server]:
         if os.environ.get("CI"):
             pytest.fail(message)
         pytest.skip(message)
-    port = _free_port()
+    process, port = _started(program, log)
+    try:
+        yield Server(f"ws://127.0.0.1:{port}", f"http://127.0.0.1:{port}")
+    finally:
+        process.terminate()
+        try:
+            process.wait(10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def _started(program: str, log: Path) -> tuple[subprocess.Popen[bytes], int]:
+    """A LiveKit server that answers, and its port: on others, up to ``STARTS`` times, when it
+    ends as it starts, since something may take one of its ports before it does."""
+    for _ in range(STARTS):
+        port = _free_port()
+        process = _start(program, port, log)
+        deadline = time.monotonic() + STARTING
+        while process.poll() is None:
+            with contextlib.suppress(OSError):
+                socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+                return process, port
+            if time.monotonic() > deadline:
+                process.kill()
+                process.wait()
+                raise RuntimeError(f"{program} did not answer:\n{_said(log)}")
+            time.sleep(0.1)
+    raise RuntimeError(f"{program} did not start:\n{_said(log)}")
+
+
+def _said(log: Path) -> str:
+    return log.read_text(encoding="utf-8", errors="replace")[-2000:]
+
+
+def _start(program: str, port: int, log: Path) -> subprocess.Popen[bytes]:
     # Only the cloud makes rooms, as a deployment's server is set (docs/decisions/0021): a
     # token lets no one make one (LiveKit's config-sample.yaml, room.auto_create, v1.14.1).
     config = (
@@ -132,23 +169,4 @@ def livekit_server(log: Path) -> Iterator[Server]:
         config,
     ]
     with log.open("wb") as output:
-        process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
-    try:
-        deadline = time.monotonic() + STARTING
-        while True:
-            try:
-                socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
-                break
-            except OSError:
-                if process.poll() is not None or time.monotonic() > deadline:
-                    said = log.read_text(encoding="utf-8", errors="replace")[-2000:]
-                    raise RuntimeError(f"{shlex.join(command)} did not start:\n{said}") from None
-                time.sleep(0.1)
-        yield Server(f"ws://127.0.0.1:{port}", f"http://127.0.0.1:{port}")
-    finally:
-        process.terminate()
-        try:
-            process.wait(10)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
+        return subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)

@@ -43,6 +43,12 @@ x-cloud: &cloud
 x-cloud-environment: &cloud-environment
   AI_CLOUD_ENVIRONMENT: production
 
+# LiveKit's keys, which each process reads only where local.toml names a LiveKit server
+# (shared/livekit.py): deploy/secrets.sh leaves them empty until then.
+x-livekit-keys: &livekit-keys
+  AI_CLOUD_LIVEKIT_API_KEY_FILE: /run/secrets/livekit_api_key
+  AI_CLOUD_LIVEKIT_API_SECRET_FILE: /run/secrets/livekit_api_secret
+
 services:
   postgres:
     image: postgres:18.7-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
@@ -106,8 +112,8 @@ services:
     restart: unless-stopped
     logging: *logging
 
-  # Each module's tables at their newest migration, before the api and the worker start; it
-  # runs and exits. An upgrade stops them first (deploy/README.md).
+  # Each module's tables at their newest migration, before the api, the worker and the agent
+  # start; it runs and exits. An upgrade stops them first (deploy/README.md).
   migrate:
     <<: *cloud
     command: ["migrate"]
@@ -127,7 +133,7 @@ services:
     <<: *cloud
     command: ["api"]
     environment:
-      <<: *cloud-environment
+      <<: [*cloud-environment, *livekit-keys]
       AI_CLOUD_DATABASE_URL_FILE: /run/secrets/database_url
       AI_CLOUD_REDIS_URL_FILE: /run/secrets/redis_url
       AI_CLOUD_SIGNING_KEYS_FILE: /run/secrets/signing_keys
@@ -135,8 +141,10 @@ services:
       - database_url
       - redis_url
       - signing_keys
-    # data for the stores; edge for cloudflared, and for what the api fetches: Google's keys,
-    # the update channels' files.
+      - livekit_api_key
+      - livekit_api_secret
+    # data for the stores; edge for cloudflared, and for what the api reaches: LiveKit's server
+    # API, Google's keys, the update channels' files.
     networks:
       - data
       - edge
@@ -162,14 +170,18 @@ services:
     <<: *cloud
     command: ["worker"]
     environment:
-      <<: *cloud-environment
+      <<: [*cloud-environment, *livekit-keys]
       AI_CLOUD_DATABASE_URL_FILE: /run/secrets/database_url
       AI_CLOUD_REDIS_URL_FILE: /run/secrets/redis_url
     secrets:
       - database_url
       - redis_url
+      - livekit_api_key
+      - livekit_api_secret
+    # data for the stores; edge for LiveKit's server API, with which it closes the rooms.
     networks:
       - data
+      - edge
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -185,6 +197,48 @@ services:
       retries: 3
       start_period: 60s
       start_interval: 2s
+    restart: unless-stopped
+
+  # The agent of each conversation (docs/decisions/0032-the-agent-process.md). On only with the
+  # profile agent, which deploy/.env turns on once local.toml names a LiveKit server: without
+  # one, there is nowhere to register, and it does not start.
+  agent:
+    <<: *cloud
+    command: ["agent"]
+    profiles:
+      - agent
+    environment:
+      <<: [*cloud-environment, *livekit-keys]
+      AI_CLOUD_DATABASE_URL_FILE: /run/secrets/database_url
+    secrets:
+      - database_url
+      - livekit_api_key
+      - livekit_api_secret
+    # data for PostgreSQL; edge for LiveKit, to which it connects: nothing connects to it.
+    networks:
+      - data
+      - edge
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      # LiveKit Agents' own, on this container's loopback: 200 while it is registered.
+      test: ["CMD", "ai-cloud", "health", "agent"]
+      interval: 30s
+      # Longer than [agent] health_timeout, as the api's.
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+      start_interval: 2s
+    # Told to stop, it takes no conversation more, and those under way go on to their end:
+    # longer than [agent] drain_timeout and stop_timeout together, after which it has ended
+    # them itself (config/base.toml).
+    stop_grace_period: 1000s
+    mem_limit: 2048m
+    cpus: 2
+    pids_limit: 1000
     restart: unless-stopped
 
   # The tunnel's connector, remotely managed: its routes are set in Cloudflare's dashboard, to
@@ -229,10 +283,11 @@ services:
   # admin page; until then admin.orbitai.io.vn has no route (deploy/README.md).
 
 networks:
-  # The stores' network, which reaches nothing outside: the api, the worker and migrate only.
+  # The stores' network, which reaches nothing outside: the cloud's own processes only.
   data:
     internal: true
-  # Out to the internet: cloudflared, and the api, which cloudflared reaches here.
+  # Out to the internet: cloudflared, the api, which cloudflared reaches here, and the worker
+  # and the agent, which reach LiveKit.
   edge: {}
 
 volumes:
@@ -258,6 +313,11 @@ secrets:
     file: ./secrets/redis_url
   signing_keys:
     file: ./secrets/signing_keys
+  # LiveKit's, which are empty until the deployment names a LiveKit server.
+  livekit_api_key:
+    file: ./secrets/livekit_api_key
+  livekit_api_secret:
+    file: ./secrets/livekit_api_secret
   # Read only by cloudflared, with the profile tunnel.
   tunnel_token:
     file: ./secrets/tunnel_token

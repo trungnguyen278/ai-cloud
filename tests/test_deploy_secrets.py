@@ -19,6 +19,7 @@ import yaml
 
 from ai_cloud.shared.database import DATABASE_URL_ENV, database_url
 from ai_cloud.shared.jose import SIGNING_KEYS_ENV, SigningKeys, new_signing_key
+from ai_cloud.shared.livekit import LIVEKIT_API_KEY_ENV, LIVEKIT_API_SECRET_ENV
 from ai_cloud.shared.redis import REDIS_URL_ENV, redis_url
 from ai_cloud.shared.secrets import FILE_SUFFIX, read_secret
 
@@ -37,8 +38,14 @@ NAMES = [
     "redis_conf",
     "signing_keys",
     "tunnel_token",
+    "livekit_api_key",
+    "livekit_api_secret",
 ]
 TOKEN = "eyJhIjoiZXhhbXBsZSJ9"
+LIVEKIT_KEY = "APIexample"
+LIVEKIT_SECRET = "a-secret-of-the-tests-that-is-long-enough"
+# What the script asks for, each on a line, in its order.
+GIVEN = f"{TOKEN}\n{LIVEKIT_KEY}\n{LIVEKIT_SECRET}\n"
 # Those it makes before it asks Docker for the signing keys.
 BEFORE_THE_KEYS = NAMES[: NAMES.index("signing_keys")]
 # Those made from each password.
@@ -132,7 +139,7 @@ def _shows_no_secret(result: subprocess.CompletedProcess[str], secrets: dict[str
 
 
 def test_it_makes_every_secret_that_the_deployment_mounts(deployment: Deployment, run: Run) -> None:
-    result = run(f"{TOKEN}\n")
+    result = run(GIVEN)
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == [f"made {name}" for name in NAMES]
     assert result.stderr == ""
@@ -165,19 +172,23 @@ def test_the_urls_name_their_passwords_and_the_stores_services(
 
 
 def test_the_cloud_reads_each_of_its_secrets(deployment: Deployment, run: Run) -> None:
-    assert run(f"{TOKEN}\n").returncode == 0
+    assert run(GIVEN).returncode == 0
     files = {
         name + FILE_SUFFIX: str(deployment.secrets / secret)
         for name, secret in (
             (DATABASE_URL_ENV, "database_url"),
             (REDIS_URL_ENV, "redis_url"),
             (SIGNING_KEYS_ENV, "signing_keys"),
+            (LIVEKIT_API_KEY_ENV, "livekit_api_key"),
+            (LIVEKIT_API_SECRET_ENV, "livekit_api_secret"),
         )
     }
     database_url(read_secret(DATABASE_URL_ENV, files))
     redis_url(read_secret(REDIS_URL_ENV, files))
     assert read_secret(SIGNING_KEYS_ENV, files) == deployment.keys
     SigningKeys.from_jwk_set(read_secret(SIGNING_KEYS_ENV, files))
+    assert read_secret(LIVEKIT_API_KEY_ENV, files) == LIVEKIT_KEY
+    assert read_secret(LIVEKIT_API_SECRET_ENV, files) == LIVEKIT_SECRET
     assert deployment.read("tunnel_token") == f"{TOKEN}\n"
 
 
@@ -199,9 +210,9 @@ def test_only_their_owner_reaches_them(deployment: Deployment, run: Run) -> None
 
 
 def test_a_second_run_keeps_every_secret(deployment: Deployment, run: Run) -> None:
-    assert run(f"{TOKEN}\n").returncode == 0
+    assert run(GIVEN).returncode == 0
     before = deployment.contents()
-    again = run("another-token\n")
+    again = run("another-token\n" * 3)
     assert again.returncode == 0, again.stderr
     assert again.stdout.splitlines() == [f"kept {name}" for name in NAMES]
     assert deployment.contents() == before
@@ -251,11 +262,36 @@ def test_a_missing_secret_is_made_from_the_password_kept(
 def test_without_a_token_the_tunnel_s_is_left_out(deployment: Deployment, run: Run) -> None:
     result = run("")
     assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines()[-1].startswith("skipped tunnel_token: ")
+    [skipped] = [line for line in result.stdout.splitlines() if "tunnel_token" in line]
+    assert skipped.startswith("skipped tunnel_token: ")
     assert not (deployment.secrets / "tunnel_token").exists()
     # Given on a later run.
-    assert run(f"{TOKEN}").stdout.splitlines()[-1] == "made tunnel_token"
+    assert "made tunnel_token" in run(f"{TOKEN}").stdout.splitlines()
     assert deployment.read("tunnel_token") == f"{TOKEN}\n"
+
+
+def test_without_livekit_s_keys_the_services_mount_empty_ones(
+    deployment: Deployment, run: Run
+) -> None:
+    """The api and the worker mount them whether or not deploy/local.toml names a server, and
+    Docker makes no container that mounts a file that is not there."""
+    names = ["livekit_api_key", "livekit_api_secret"]
+    result = run(f"{TOKEN}\n")
+    assert result.returncode == 0, result.stderr
+    assert [line.split(":")[0] for line in result.stdout.splitlines()[-2:]] == [
+        f"skipped {name}" for name in names
+    ]
+    assert [deployment.read(name) for name in names] == ["", ""]
+    assert not [name for name in deployment.contents() if name.startswith(".")]
+    # Each is asked for until it is given: here the secret, a run after the key.
+    assert run(f"{LIVEKIT_KEY}\n").returncode == 0
+    given = run(f" {LIVEKIT_SECRET} \r\n")
+    assert given.stdout.splitlines()[-2:] == ["kept livekit_api_key", "made livekit_api_secret"]
+    assert deployment.read("livekit_api_key") == f"{LIVEKIT_KEY}\n"
+    assert deployment.read("livekit_api_secret") == f"{LIVEKIT_SECRET}\n"
+    if POSIX:
+        for name in names:
+            assert stat.S_IMODE((deployment.secrets / name).stat().st_mode) == 0o444, name
 
 
 def test_the_token_is_kept_without_its_blanks(deployment: Deployment, run: Run) -> None:
@@ -318,7 +354,7 @@ def test_a_token_typed_at_a_terminal_is_not_shown(deployment: Deployment) -> Non
         while termios.tcgetattr(controller)[3] & termios.ECHO:
             assert process.poll() is None and time.monotonic() < deadline
             time.sleep(0.01)
-        os.write(controller, f"{TOKEN}\n".encode())
+        os.write(controller, GIVEN.encode())
         out, err = process.communicate(timeout=60)
         assert process.returncode == 0, err
         # Its echo on again.
@@ -332,16 +368,20 @@ def test_a_token_typed_at_a_terminal_is_not_shown(deployment: Deployment) -> Non
         if terminal >= 0:
             os.close(terminal)
         os.close(controller)
-    assert TOKEN.encode() not in echoed + out + err
-    assert err.decode().startswith("The tunnel's token")
+    for given in (TOKEN, LIVEKIT_KEY, LIVEKIT_SECRET):
+        assert given.encode() not in echoed + out + err
+    asked = err.decode()
+    assert asked.index("The tunnel's token") < asked.index("LiveKit's API key")
+    assert asked.index("LiveKit's API key") < asked.index("LiveKit's API secret")
     assert deployment.read("tunnel_token") == f"{TOKEN}\n"
+    assert deployment.read("livekit_api_secret") == f"{LIVEKIT_SECRET}\n"
 
 
 @pytest.mark.skipif(not POSIX, reason="a terminal of POSIX's")
 def test_at_a_terminal_a_new_password_replaces_its_url_unasked(
     deployment: Deployment, run: Run
 ) -> None:
-    assert run(f"{TOKEN}\n").returncode == 0
+    assert run(GIVEN).returncode == 0
     deployment.remove("redis_password")
     controller, terminal = os.openpty()
     try:
@@ -368,4 +408,6 @@ def test_at_a_terminal_a_new_password_replaces_its_url_unasked(
         "made redis_conf",
         "kept signing_keys",
         "kept tunnel_token",
+        "kept livekit_api_key",
+        "kept livekit_api_secret",
     ]

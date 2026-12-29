@@ -74,6 +74,15 @@ def test_uvicorn_s_coloured_copy_is_not_a_field() -> None:
     assert fields(record(color_message="\x1b[1mdevice\x1b[0m", device="d1")) == {"device": "d1"}
 
 
+def test_what_a_person_said_is_not_a_field() -> None:
+    """LiveKit Agents marks the fields that hold it, such as a transcript, and logs them at
+    DEBUG (telemetry/pii.py, 1.9.7)."""
+    said = record(**{"lk.pii.user_transcript": "hunter2", "device": "d1"})
+    assert fields(said) == {"device": "d1"}
+    for formatter in (JsonFormatter(), TextFormatter()):
+        assert "hunter2" not in formatter.format(said)
+
+
 def test_text_puts_the_fields_after_the_message() -> None:
     assert (
         TextFormatter()
@@ -145,6 +154,41 @@ class Kept(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         self.records.append(record)
+
+
+def test_configure_keeps_out_webrtc_s_own_records(
+    root_logger: logging.Logger, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Which hold the passwords of a room's connections. Each comes as LiveKit's library logs
+    it (livekit 1.3.0, _ffi_client.py), or already formatted, straight to the handlers, from
+    a conversation's process (LiveKit Agents' ipc/log_queue.py, 1.9.7)."""
+    configure_logging(LoggingSettings(level="INFO", format="text"))
+    livekit = logging.getLogger("livekit")
+    record = logging.makeLogRecord(
+        {"name": "livekit", "levelno": logging.ERROR, "msg": "libwebrtc:67:webrtc - (hunter2)"}
+    )
+    livekit.warning("%s:%s:%s - %s", "libwebrtc", 67, "webrtc", "Cand[:0:hunter2]")
+    livekit.callHandlers(record)
+    livekit.warning("%s:%s:%s - %s", "livekit::room", 12, "livekit::room", "reconnecting")
+    logging.getLogger("livekit.agents").warning("libwebrtc: the agent's")
+    said = capsys.readouterr().err
+    assert "hunter2" not in said
+    assert "reconnecting" in said
+    assert "libwebrtc: the agent's" in said
+
+
+def test_configure_keeps_out_what_livekit_s_library_says_of_a_room_that_closes(
+    root_logger: logging.Logger, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """As it logged it in the deployment's CI, 2026-12-29; its other errors are kept."""
+    configure_logging(LoggingSettings(level="INFO", format="text"))
+    module = "livekit::rtc_engine::rtc_session"
+    livekit = logging.getLogger("livekit")
+    for message in ("publisher data channel '_lossy' closed unexpectedly", "it broke"):
+        livekit.error("%s:%s:%s - %s", module, 742, module, message)
+    said = capsys.readouterr().err
+    assert "_lossy" not in said
+    assert "it broke" in said
 
 
 def test_no_record_of_the_http_client_holds_a_request(root_logger: logging.Logger) -> None:

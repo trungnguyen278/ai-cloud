@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
-"""What the worker does for the conversations: it closes the room of each that ends, and has
-its device's session send the cloud's end; it ends those that nothing holds any more, and
-forgets those past ended_retention (docs/decisions/0016-sweeps.md,
+"""What the worker does for the conversations: it has the device's session send the end of each
+that the cloud ended, and closes the room of each that ended; it ends those that nothing holds
+any more, and forgets those past ended_retention (docs/decisions/0016-sweeps.md,
 docs/decisions/0031-conversations.md)."""
 
 import logging
@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 
 from ai_cloud.conversation.domain.events import ConversationEnded
 from ai_cloud.conversation.ports import Registry, Rooms, Store
+from ai_cloud.conversation.service.closing import close_once_left
 from ai_cloud.conversation.settings import ConversationSettings
 from ai_cloud.devices.api import EndReason
 from ai_cloud.shared.events import Event
@@ -21,21 +22,32 @@ def now() -> datetime:
 
 
 class Closings:
-    """The consumer of each conversation's end. ``rooms`` is None when the deployment names
-    no LiveKit server: no room is open there to close."""
+    """The consumers of each conversation's end: two, so that no device waits for its end while
+    the room of another's is closed. Each may run twice for one end, to the same effect.
+    ``rooms`` is None when the deployment names no LiveKit server: no room is open there to
+    close."""
 
-    def __init__(self, rooms: Rooms | None, registry: Registry) -> None:
+    def __init__(
+        self, settings: ConversationSettings, rooms: Rooms | None, registry: Registry
+    ) -> None:
+        self._settings = settings
         self._rooms = rooms
         self._registry = registry
 
-    async def conversation_ended(self, event: Event) -> None:
-        """Have the device's session checked, which sends the cloud's end of a conversation
-        that the cloud ended, then close its room, which the agent leaves: both sides leave it
-        (the cloud link, Ending). Each step may run twice, to the same end."""
+    async def check_session(self, event: Event) -> None:
+        """Have the device's session checked: it sends the end of a conversation that the
+        cloud ended (the cloud link, Ending)."""
         ended = ConversationEnded.from_data(event.data)
         await self._registry.check([ended.device_id])
+
+    async def close_room(self, event: Event) -> None:
+        """Close the conversation's room once the device left it: both sides leave it (the
+        cloud link, Ending)."""
+        ended = ConversationEnded.from_data(event.data)
         if self._rooms is not None:
-            await self._rooms.close_room(str(ended.conversation_id))
+            await close_once_left(
+                self._settings, self._rooms, ended.conversation_id, ended.device_id
+            )
 
 
 class Sweeps:
@@ -59,12 +71,14 @@ class Sweeps:
             return await store.sweep_ended(before=now() - self._retention, limit=limit)
 
     async def orphans(self, limit: int) -> int:
-        """End ``error`` the conversations that nothing holds any more: on a device that its
-        home no longer holds, when no session of the device was there to end it; in a room
-        that LiveKit closed once everyone left it, or that never opened, once past
-        opening_time; and, once the deployment names no LiveKit server, every one. All of
-        them, ``limit`` at a time, but those that another transaction holds, which a later
-        pass sees again (docs/decisions/0016-sweeps.md); how many ended."""
+        """End ``error`` the conversations that nothing holds any more: in a room that
+        LiveKit closed once everyone left it, or that never opened, once past opening_time;
+        and, once the deployment names no LiveKit server, every one. Those of a registration
+        that its home no longer holds are forgotten instead: an opening cut before it checked
+        its device's kept one after the removal forgot the others (the cloud link, leave:
+        "deletes what it keeps of the device"). All of them, ``limit`` at a time, but those
+        that another transaction holds, which a later pass sees again
+        (docs/decisions/0016-sweeps.md); how many were under way."""
         ended = 0
         after = None
         while True:
@@ -75,19 +89,25 @@ class Sweeps:
             after = unended[-1].id
             moment = now()
             registered = await self._registry.registered({c.device_id for c in unended})
-            # Those whose rooms should be open: younger ones may be opening still.
-            opened = {
-                str(c.id)
+            left = {
+                (c.device_id, c.registered)
                 for c in unended
-                if c.device_id in registered and c.create_time < moment - self._opening_time
+                if registered.get(c.device_id) != c.registered
             }
+            for device_id, registration in sorted(left):
+                async with self._store.transaction() as store:
+                    forgotten, _ = await store.forget_registration(
+                        device_id, registration, skip_locked=True
+                    )
+                ended += forgotten
+            kept = [c for c in unended if (c.device_id, c.registered) not in left]
+            # Those whose rooms should be open: younger ones may be opening still.
+            opened = {str(c.id) for c in kept if c.create_time < moment - self._opening_time}
             open_rooms = set() if self._rooms is None else await self._rooms.open_rooms(opened)
             ending = [
                 c
-                for c in unended
-                if self._rooms is None
-                or c.device_id not in registered
-                or (str(c.id) in opened and str(c.id) not in open_rooms)
+                for c in kept
+                if self._rooms is None or (str(c.id) in opened and str(c.id) not in open_rooms)
             ]
             if not ending:
                 continue

@@ -15,7 +15,8 @@ from rooms import KEYS as LIVEKIT_KEYS
 
 from ai_cloud.accounts.api import OUTBOX, HomeDeleted
 from ai_cloud.entry import worker
-from ai_cloud.entry.worker import STOP_SIGNALS, WorkerSecrets, serve
+from ai_cloud.entry.stopping import STOP_SIGNALS
+from ai_cloud.entry.worker import WorkerSecrets, serve
 from ai_cloud.shared.config import ConfigError
 from ai_cloud.shared.database import create_engine
 from ai_cloud.shared.events import Consumer, Event

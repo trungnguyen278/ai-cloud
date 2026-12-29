@@ -5,8 +5,10 @@ one; docs/decisions/0031-conversations.md): each answer, each end, what goes wit
 what the worker does with each end."""
 
 import asyncio
+import dataclasses
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Collection
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -22,6 +24,7 @@ from events_module import EVENTS, until
 from link import Link, linked, served, token
 from rooms import KEYS as LIVEKIT_KEYS
 from rooms import URL, Rooms
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from ai_cloud.accounts.api import HomeDeleted
@@ -35,6 +38,7 @@ from ai_cloud.devices.api import (
     Opened,
     Refused,
     Registrations,
+    Registry,
     Requested,
     consumers,
 )
@@ -160,7 +164,7 @@ def opening(
         registrations,
         rooms,
         agent=settings.agent_name,
-        room_timeout=settings.room_timeout,
+        open_timeout=settings.open_timeout,
     )
 
 
@@ -174,6 +178,26 @@ class Registered:
     async def holds(self, device_id: UUID, registered: datetime) -> bool:
         self.checked.append((device_id, registered))
         return self.holding
+
+
+class Unanswering(Registered):
+    """Registrations that answer no opening's check, and then hold the device or not."""
+
+    async def holds(self, device_id: UUID, registered: datetime) -> bool:
+        holding = await super().holds(device_id, registered)
+        if len(self.checked) == 1:
+            await asyncio.Event().wait()
+        return holding
+
+
+class Failing(Registered):
+    """Registrations whose first check PostgreSQL does not answer in time, as asyncpg says."""
+
+    async def holds(self, device_id: UUID, registered: datetime) -> bool:
+        holding = await super().holds(device_id, registered)
+        if len(self.checked) == 1:
+            raise TimeoutError
+        return holding
 
 
 class Leaving:
@@ -251,10 +275,10 @@ async def test_a_device_opens_a_conversation_with_the_agent_and_ends_it(make_clo
 async def test_a_room_that_does_not_open_ends_its_conversation_error(
     make_cloud, silent, caplog
 ) -> None:
-    """LiveKit cannot be reached, or does not answer within room_timeout: the device hears
+    """LiveKit cannot be reached, or does not answer within open_timeout: the device hears
     unavailable within its start_timeout, and the conversation ends."""
     rooms = Rooms(down=not silent, silent=silent)
-    timeouts = {"room_timeout": 0.5, "opening_time": 1}
+    timeouts = {"open_timeout": 0.5, "opening_time": 1}
     cloud, _, device = await ready(make_cloud, rooms=rooms, conversation=timeouts)
     conversation = uuid.uuid7()
     async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
@@ -264,11 +288,7 @@ async def test_a_room_that_does_not_open_ends_its_conversation_error(
     assert await why(cloud, conversation) == "error"
     assert await ends_written(cloud) == [str(conversation)]
     assert rooms.opened == rooms.tokens == []
-    said = (
-        "LiveKit did not open a conversation's room in time"
-        if silent
-        else ("a conversation's room did not open")
-    )
+    said = "a conversation did not open in time" if silent else "a conversation's room did not open"
     [record] = [r for r in caplog.records if r.getMessage() == said]
     assert (record.conversation, record.device) == (str(conversation), str(device.id))
 
@@ -387,6 +407,85 @@ async def test_an_opening_cancelled_as_its_room_opens_leaves_no_conversation_und
     await until(settled)
     assert await ends_written(cloud) == [str(requested.conversation)]
     assert rooms.opened == rooms.tokens == []
+
+
+@pytest.mark.parametrize("holding", [True, False], ids=["in its home", "removed"])
+async def test_an_opening_takes_open_timeout_at_most_wherever_it_waits(
+    make_cloud, store, caplog, holding
+) -> None:
+    """Not LiveKit's call alone: here, its device's registration is not read in time. The
+    device hears of it before its start_timeout, and the conversation, kept already, ends
+    error, or goes if its device left its home."""
+    cloud = await make_cloud(conversation={"open_timeout": 0.3})
+    rooms = Rooms()
+    conversations = opening(cloud, store, Unanswering(holding), rooms)
+    requested = requested_by(uuid.uuid7(), uuid.uuid7())
+    refusal = await asyncio.wait_for(conversations.open(requested), 5)
+    assert refusal == Refused(Code.UNAVAILABLE)
+    assert await why(cloud, requested.conversation) == ("error" if holding else "gone")
+    assert await ends_written(cloud) == [str(requested.conversation)]
+    assert rooms.opened == rooms.tokens == []
+    [said] = [r for r in caplog.records if r.getMessage() == "a conversation did not open in time"]
+    assert said.conversation == str(requested.conversation)
+
+
+async def test_a_store_that_fails_in_time_is_the_caller_s(cloud, store, caplog) -> None:
+    """Its own timeout is not open_timeout: the caller answers as it does for the store
+    (docs/decisions/0029-a-database-that-cannot-serve.md). The conversation, kept already, ends."""
+    conversations = opening(cloud, store, Failing(), Rooms())
+    requested = requested_by(uuid.uuid7(), uuid.uuid7())
+    with pytest.raises(TimeoutError):
+        await conversations.open(requested)
+    assert await why(cloud, requested.conversation) == "error"
+    assert "did not open in time" not in caplog.text
+
+
+async def test_an_opening_that_is_not_kept_in_time_keeps_nothing(make_cloud, store, engine) -> None:
+    """Another transaction holds the conversation that its device was in, for longer than
+    open_timeout."""
+    cloud = await make_cloud(conversation={"open_timeout": 0.3})
+    before = await added(store)
+    conversations = opening(cloud, store, Registered(), Rooms())
+    requested = requested_by(before.device_id, before.home_id)
+    async with engine.connect() as holder:
+        await holder.begin()
+        await holder.execute(
+            text("SELECT 1 FROM conversation.conversations WHERE id = :id FOR UPDATE"),
+            {"id": before.id},
+        )
+        refusal = await asyncio.wait_for(conversations.open(requested), 5)
+        await holder.rollback()
+    assert refusal == Refused(Code.UNAVAILABLE)
+    assert await why(cloud, requested.conversation) == "gone"
+    assert await why(cloud, before) is None
+    assert await ends_written(cloud) == []
+
+
+async def test_an_opening_cut_ends_no_other_device_s_conversation_of_its_identifier(
+    cloud, store
+) -> None:
+    """The identifier is the device's to choose, and another's may have it."""
+    theirs = await added(store)
+    asked = requested_by(uuid.uuid7(), uuid.uuid7())
+    requested = dataclasses.replace(asked, conversation=theirs.id)
+
+    class Failing(PostgresStore):
+        """A store that fails as it keeps the opening's conversation."""
+
+        failed = False
+
+        @asynccontextmanager
+        async def transaction(self) -> AsyncIterator[Any]:
+            if not self.failed:
+                self.failed = True
+                raise ConnectionError("the database is down")
+            async with super().transaction() as transaction:
+                yield transaction
+
+    conversations = opening(cloud, Failing(store._engine), Registered(), Rooms())
+    with pytest.raises(ConnectionError):
+        await conversations.open(requested)
+    assert await why(cloud, theirs) is None
 
 
 # The orders in which the opening, the conversations' consumer of the home's deletion and the
@@ -552,8 +651,14 @@ async def test_the_worker_closes_each_ended_room_and_forgets_a_deleted_home(
     cloud, store, make_settings, monkeypatch
 ) -> None:
     """A conversation that its device ended has its room closed; one on a device that no home
-    holds, the orphans sweep ends at once, and closes its room too; both go with their
-    home."""
+    holds, the orphans sweep forgets at once, and its room is closed too; the other goes with
+    its home. Each end has the device's session checked."""
+    checked: set[UUID] = set()
+
+    async def check(_registry: Registry, device_ids: Collection[UUID]) -> None:
+        checked.update(device_ids)
+
+    monkeypatch.setattr(Registry, "check", check)
     tokens = await cloud.sign_in()
     home = await cloud.create_home(tokens)
     home_id = UUID(home["id"])
@@ -569,10 +674,13 @@ async def test_the_worker_closes_each_ended_room_and_forgets_a_deleted_home(
     try:
 
         async def closed() -> bool:
-            return set(rooms.closed) == {str(ended.id), str(orphan.id)}
+            return set(rooms.closed) == {str(ended.id), str(orphan.id)} and checked == {
+                ended.device_id,
+                orphan.device_id,
+            }
 
         await until(closed)
-        assert await why(cloud, orphan) == "error"
+        assert await why(cloud, orphan) == "gone"
         response = await cloud.http.post(
             f"/app/v1/homes/{home['id']}:delete",
             json={"id_token": await cloud.id_token()},
@@ -581,7 +689,7 @@ async def test_the_worker_closes_each_ended_room_and_forgets_a_deleted_home(
         assert response.status_code == 204, response.text
 
         async def forgotten() -> bool:
-            return [await why(cloud, each) for each in (ended, orphan)] == ["gone", "gone"]
+            return await why(cloud, ended) == "gone"
 
         await until(forgotten)
     finally:
