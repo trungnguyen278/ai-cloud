@@ -13,6 +13,7 @@ them; in development, a line of text for a person.
 
 import json
 import logging
+import re
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -24,12 +25,28 @@ TEXT_FORMAT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
 _RECORD = frozenset(vars(logging.makeLogRecord({}))) | {"message", "asctime"}
 # uvicorn's copy of each of its messages, with colours.
 _NOT_FIELDS = frozenset({"color_message"})
+# How LiveKit Agents marks what holds a person's words among the fields of its records: its
+# console colours those fields, and its telemetry can drop them (telemetry/pii.py, 1.9.7).
+_PERSONAL = "lk.pii."
 # Libraries whose records below WARNING hold what no log may (SEC-5): httpx2 logs each
 # request's whole address at INFO (httpx2 2.16, _client.py, "HTTP Request: GET <url>"), a
 # password or a signed address's signature included; httpcore2, below it, logs each step of
 # a request at DEBUG with what the step took and gave (httpcore2 2.16, _trace.py): the host,
 # and the answer's header fields, a redirect's Location and a Set-Cookie included.
 _QUIET = ("httpx2", "httpcore2")
+# WebRTC's own records, which LiveKit's library hands on under its own logger, each after its
+# target (livekit 1.3.0, _ffi_client.py): none is kept. At WARNING, they give the addresses and
+# the passwords of a room's connections (WebRTC's peer_connection.cc, "Candidate has an unknown
+# component", its ICE pwd), and at ERROR, how each connection closed as it should. What goes
+# wrong for the cloud, the library says itself, or raises.
+_LIVEKIT, _WEBRTC = "livekit", "libwebrtc:"
+# What the library logs at ERROR, three times, as LiveKit closes a room, when it sees its
+# channels close before it reads that the room did: it means to say so only of a channel that
+# closes alone (livekit/rust-sdks, rtc_session.rs, `disconnecting`, read 2026-12-30). Rooms
+# close so after every conversation, and the agent hears of each by the room itself.
+_CHANNEL_CLOSED = re.compile(
+    r"livekit::rtc_engine\b.* - publisher data channel .* closed unexpectedly"
+)
 
 
 class LoggingSettings(Settings):
@@ -43,9 +60,19 @@ def configure_logging(settings: LoggingSettings) -> None:
     """Send this process's records to the standard error, as ``settings`` say."""
     handler = logging.StreamHandler()
     handler.setFormatter(JsonFormatter() if settings.format == "json" else TextFormatter())
+    # On the handler: the records of a conversation's process come to the agent's handlers past
+    # its loggers' filters (LiveKit Agents' ipc/log_queue.py, 1.9.7).
+    handler.addFilter(_kept)
     logging.basicConfig(level=settings.level, handlers=[handler], force=True)
     for name in _QUIET:
         logging.getLogger(name).setLevel(max(logging.WARNING, logging.getLogger().level))
+
+
+def _kept(record: logging.LogRecord) -> bool:
+    if record.name != _LIVEKIT:
+        return True
+    message = record.getMessage()
+    return not message.startswith(_WEBRTC) and not _CHANNEL_CLOSED.fullmatch(message)
 
 
 class JsonFormatter(logging.Formatter):
@@ -81,9 +108,9 @@ class TextFormatter(logging.Formatter):
 
 
 def fields(record: logging.LogRecord) -> dict[str, Any]:
-    """The fields ``extra`` gave a record."""
+    """The fields ``extra`` gave a record, but the personal ones."""
     return {
         key: value
         for key, value in vars(record).items()
-        if key not in _RECORD and key not in _NOT_FIELDS
+        if key not in _RECORD and key not in _NOT_FIELDS and not key.startswith(_PERSONAL)
     }

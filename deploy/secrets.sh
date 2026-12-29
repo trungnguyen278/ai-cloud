@@ -8,9 +8,9 @@
 # It makes each file that is missing and keeps each one there, so it may run again: remove a
 # file to make it anew, or run it after an upgrade, which may add one. The passwords are
 # random; the URLs, and Redis's configuration, hold them; the signing keys come from the
-# cloud's image, which must be built first; the tunnel's token is asked for, read from the
-# terminal without echo or from stdin, never from the command line, where any user of the
-# machine sees it. It prints the files' names only.
+# cloud's image, which must be built first; the tunnel's token and LiveKit's keys are asked
+# for, read from the terminal without echo or from stdin, never from the command line, where
+# any user of the machine sees them. It prints the files' names only.
 #
 # Each file is its owner's, readable by any user (0444, Docker's own default for a secret),
 # so that each service reads it whatever its user, as Compose mounts a file as it is
@@ -109,26 +109,59 @@ if ! kept signing_keys; then
     finish signing_keys
 fi
 
-if ! kept tunnel_token; then
+# ask NAME WHAT: NAME as it is given, on a line of the terminal, which does not show it, or of
+# stdin: WHAT it is. skipped says whether nothing was given. A file that holds nothing is asked
+# for again. (In no condition, where the shell would go on past what fails in it.)
+ask() {
+    skipped=
+    if [ -s "$dir/$1" ]; then
+        kept "$1"
+        return
+    fi
     if [ -t 0 ]; then
-        printf "The tunnel's token, from Cloudflare's dashboard (Enter to skip): " >&2
+        printf '%s (Enter to skip): ' "$2" >&2
         quiet=1
         stty -echo
     fi
-    token=
-    IFS= read -r token || :
+    given=
+    IFS= read -r given || :
     if [ -n "$quiet" ]; then
         stty echo
         quiet=
         echo >&2
     fi
-    token=$(printf '%s' "$token" | tr -d '[:space:]')
-    if [ -n "$token" ]; then
-        begin tunnel_token
-        printf '%s\n' "$token" >"$part"
-        token=
-        finish tunnel_token
-    else
-        echo "skipped tunnel_token: cloudflared needs it, with the profile tunnel (deploy/README.md)"
+    given=$(printf '%s' "$given" | tr -d '[:space:]')
+    if [ -z "$given" ]; then
+        skipped=1
+        return
     fi
+    begin "$1"
+    printf '%s\n' "$given" >"$part"
+    given=
+    finish "$1"
+}
+
+# without NAME: NAME, holding nothing, for the services that mount it and need it only when
+# their configuration says so.
+without() {
+    begin "$1"
+    chmod 444 -- "$part"
+    mv -f -- "$part" "$dir/$1"
+    part=
+}
+
+ask tunnel_token "The tunnel's token, from Cloudflare's dashboard"
+if [ -n "$skipped" ]; then
+    echo "skipped tunnel_token: cloudflared needs it, with the profile tunnel (deploy/README.md)"
 fi
+
+# LiveKit's, which the api, the worker and the agent read once deploy/local.toml names its
+# server.
+for each in "livekit_api_key API key" "livekit_api_secret API secret"; do
+    name=${each%% *}
+    ask "$name" "LiveKit's ${each#* }, from its project's settings"
+    if [ -n "$skipped" ]; then
+        without "$name"
+        echo "skipped $name: a LiveKit server in deploy/local.toml needs it (deploy/README.md)"
+    fi
+done

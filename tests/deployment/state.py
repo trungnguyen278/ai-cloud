@@ -18,7 +18,7 @@ COMPOSE = ["docker", "compose", "-f", "compose.production.yaml"]
 READ_ONLY = "read-only file system"
 # The cloud's own services, each of whose records is a JSON object on a line in production
 # (src/ai_cloud/shared/logs.py).
-CLOUD = ("migrate", "api", "worker")
+CLOUD = ("migrate", "api", "worker", "agent")
 
 
 def _run(*command: str) -> str:

@@ -57,6 +57,21 @@ class PostgresStore:
             yield PostgresTransaction(connection)
 
 
+class BriefStore(PostgresStore):
+    """The store of a process that uses it twice in a conversation, as it begins and as it
+    ends: it keeps no connection between the two, since a conversation's agent has a process
+    of its own, and each would hold one of the database's
+    (docs/decisions/0032-the-agent-process.md, decision 6)."""
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[PostgresTransaction]:
+        try:
+            async with super().transaction() as transaction:
+                yield transaction
+        finally:
+            await self._engine.dispose()
+
+
 class PostgresTransaction:
     def __init__(self, connection: AsyncConnection) -> None:
         self._db = connection
@@ -93,6 +108,12 @@ class PostgresTransaction:
             await self._db.execute(
                 select(*_COLUMNS).where(conversations.c.device_id == device_id, _UNENDED)
             )
+        ).first()
+        return None if row is None else _conversation(row)
+
+    async def conversation(self, conversation_id: UUID) -> Conversation | None:
+        row = (
+            await self._db.execute(select(*_COLUMNS).where(conversations.c.id == conversation_id))
         ).first()
         return None if row is None else _conversation(row)
 
@@ -142,9 +163,13 @@ class PostgresTransaction:
     async def forget_home(self, home_id: UUID) -> tuple[int, int]:
         return await self._forget(conversations.c.home_id == home_id)
 
-    async def forget_registration(self, device_id: UUID, registered: datetime) -> tuple[int, int]:
+    async def forget_registration(
+        self, device_id: UUID, registered: datetime, *, skip_locked: bool = False
+    ) -> tuple[int, int]:
         return await self._forget(
-            conversations.c.device_id == device_id, conversations.c.registered == registered
+            conversations.c.device_id == device_id,
+            conversations.c.registered == registered,
+            skip_locked=skip_locked,
         )
 
     async def sweep_ended(self, *, before: datetime, limit: int) -> int:
@@ -159,11 +184,12 @@ class PostgresTransaction:
         swept = await self._db.execute(delete(conversations).where(conversations.c.id.in_(past)))
         return swept.rowcount
 
-    async def _forget(self, *which: ColumnElement[bool]) -> tuple[int, int]:
-        """Forget the conversations that ``which`` picks, held first in the order of their
-        identifiers, with an end's event for each that had not ended: how many had not, and
-        how many went."""
-        held = await self._held(*which)
+    async def _forget(
+        self, *which: ColumnElement[bool], skip_locked: bool = False
+    ) -> tuple[int, int]:
+        """Forget the conversations that ``which`` picks, held first as ``_held`` does, with
+        an end's event for each that had not ended: how many had not, and how many went."""
+        held = await self._held(*which, skip_locked=skip_locked)
         gone = (
             await self._db.execute(
                 delete(conversations)

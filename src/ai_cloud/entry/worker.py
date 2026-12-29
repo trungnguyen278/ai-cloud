@@ -21,7 +21,6 @@ import signal
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from types import FrameType
 from typing import Self
 
 from redis.asyncio import Redis
@@ -40,6 +39,7 @@ from ai_cloud.drop_ins.api import consumers as drop_ins_consumers
 from ai_cloud.drop_ins.api import sweeps as drop_ins_sweeps
 from ai_cloud.entry.health import Heartbeat, heartbeat_path
 from ai_cloud.entry.settings import CloudSettings
+from ai_cloud.entry.stopping import when_told_to_stop
 from ai_cloud.shared.database import DATABASE_URL_ENV, create_engine, database_url
 from ai_cloud.shared.events import Consumer, Outbox
 from ai_cloud.shared.events.consumers import Subscription
@@ -67,7 +67,7 @@ def module_consumers(
     return [
         *devices_consumers(settings.devices, engine, redis),
         *drop_ins_consumers(engine, redis, livekit),
-        *conversation_consumers(engine, redis, livekit),
+        *conversation_consumers(settings.conversation, engine, redis, livekit),
     ]
 
 
@@ -83,11 +83,6 @@ def module_sweeps(
         *conversation_sweeps(settings.conversation, engine, redis, livekit),
     ]
 
-
-# What tells the process to stop. Windows sends no SIGTERM, but Ctrl+Break.
-STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM) + (
-    (signal.SIGBREAK,) if hasattr(signal, "SIGBREAK") else ()
-)
 
 log = logging.getLogger(__name__)
 
@@ -157,16 +152,11 @@ def run(settings: CloudSettings, secrets: WorkerSecrets) -> None:
 
 async def _until_stopped(settings: CloudSettings, secrets: WorkerSecrets) -> None:
     stop = asyncio.Event()
-    loop = asyncio.get_running_loop()
 
-    def stopping(signum: int, _frame: FrameType | None) -> None:
+    def told(signum: signal.Signals) -> None:
         if not stop.is_set():
-            log.info("the worker process stops", extra={"signal": signal.Signals(signum).name})
-        loop.call_soon_threadsafe(stop.set)
+            log.info("the worker process stops", extra={"signal": signum.name})
+        stop.set()
 
-    before = {each: signal.signal(each, stopping) for each in STOP_SIGNALS}
-    try:
+    with when_told_to_stop(told):
         await serve(settings, secrets, stop)
-    finally:
-        for each, handler in before.items():
-            signal.signal(each, handler)

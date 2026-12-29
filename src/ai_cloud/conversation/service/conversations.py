@@ -24,8 +24,8 @@ def now() -> datetime:
 
 class Conversations:
     """``rooms`` is None when the deployment names no LiveKit server: the cloud then opens no
-    conversation, and answers each request ``unavailable``. ``room_timeout``, the seconds an
-    opening waits for its room."""
+    conversation, and answers each request ``unavailable``. ``open_timeout``, the seconds that
+    the whole of an opening may take."""
 
     def __init__(
         self,
@@ -34,13 +34,13 @@ class Conversations:
         rooms: Rooms | None,
         *,
         agent: str,
-        room_timeout: float,
+        open_timeout: float,
     ) -> None:
         self._store = store
         self._registrations = registrations
         self._rooms = rooms
         self._agent = agent
-        self._room_timeout = room_timeout
+        self._open_timeout = open_timeout
 
     async def open(self, requested: Requested) -> Opened | Refused:
         """Open the conversation that ``requested`` asks for: kept first, in place of the one
@@ -49,12 +49,14 @@ class Conversations:
         agent finds the conversation kept as it joins (docs/decisions/0031-conversations.md,
         decisions 2 and 6). Once it is kept, the device's registration is checked again: a
         removal of the device since its session read it either finds the conversation, or
-        came before the check, which forgets it (decision 12). A room that does not open
-        within ``room_timeout`` ends it ``error``, and its event closes the room should it
-        open later; so does an opening that fails or is cancelled, as when its session ends.
+        came before the check, which forgets it (decision 12). A room that does not open ends
+        it ``error``, and its event closes the room; so does an opening that takes longer
+        than ``open_timeout``, that fails, or that is cancelled, as when its session ends,
+        wherever it was. A room that LiveKit makes later still, the agent closes, as it finds
+        that its conversation ended (docs/decisions/0032-the-agent-process.md, decision 5).
         Refused ``unavailable`` without a server, when the identifier is taken, when the
-        device left its home, or when the room does not open; the store's failure, the
-        caller's."""
+        device left its home, or when the room does not open in time; the store's failure,
+        the caller's."""
         if self._rooms is None:
             return Refused(Code.UNAVAILABLE)
         conversation = Conversation(
@@ -69,6 +71,22 @@ class Conversations:
             languages=requested.languages,
             create_time=now(),
         )
+        limit = asyncio.timeout(self._open_timeout)
+        try:
+            async with limit:
+                return await self._open(conversation, self._rooms)
+        except BaseException as error:
+            # An opening cut at any step, its COMMIT included, leaves no conversation waiting
+            # for it.
+            await asyncio.shield(self._forsake(conversation))
+            if isinstance(error, TimeoutError) and limit.expired():
+                log.warning("a conversation did not open in time", extra=_about(conversation))
+                return Refused(Code.UNAVAILABLE)
+            raise
+
+    async def _open(self, conversation: Conversation, rooms: Rooms) -> Opened | Refused:
+        """Keep ``conversation``, then open its room, while its device is in its home."""
+        about = _about(conversation)
         async with self._store.transaction() as store:
             await store.end_current(
                 conversation.device_id, EndReason.ERROR, conversation.create_time
@@ -78,33 +96,16 @@ class Conversations:
             log.warning(
                 "a conversation was not kept: its identifier is taken, or its device is in"
                 " another that a transaction kept meanwhile",
-                extra=_about(conversation),
+                extra=about,
             )
             return Refused(Code.UNAVAILABLE)
-        try:
-            return await self._open(conversation, self._rooms)
-        except BaseException:
-            # An opening that fails, or is cancelled, leaves no conversation waiting for it.
-            await asyncio.shield(self._forsake(conversation))
-            raise
-
-    async def _open(self, conversation: Conversation, rooms: Rooms) -> Opened | Refused:
-        """Open the room of ``conversation``, which is kept, while its device is in its
-        home."""
         if not await self._registered(conversation):
             return Refused(Code.UNAVAILABLE)
-        about = _about(conversation)
         room = str(conversation.id)
-        opened = False
         try:
-            async with asyncio.timeout(self._room_timeout):
-                await rooms.open_room(room, agent=self._agent)
-            opened = True
-        except TimeoutError:
-            log.warning("LiveKit did not open a conversation's room in time", extra=about)
+            await rooms.open_room(room, agent=self._agent)
         except Exception:
             log.exception("a conversation's room did not open", extra=about)
-        if not opened:
             async with self._store.transaction() as store:
                 await store.end(conversation.id, EndReason.ERROR, now())
             return Refused(Code.UNAVAILABLE)
@@ -113,11 +114,13 @@ class Conversations:
         return Opened(rooms.url, token)
 
     async def _forsake(self, conversation: Conversation) -> None:
-        """End ``conversation``, whose opening failed or was cancelled, ``error``, while its
-        device is in its home."""
+        """End ``conversation``, whose opening was cut, ``error``, while its device is in its
+        home, should it have been kept: another device's of its identifier stays."""
         if await self._registered(conversation):
             async with self._store.transaction() as store:
-                await store.end(conversation.id, EndReason.ERROR, now())
+                await store.end(
+                    conversation.id, EndReason.ERROR, now(), device_id=conversation.device_id
+                )
 
     async def _registered(self, conversation: Conversation) -> bool:
         """Whether the home of the device of ``conversation`` still holds it under the

@@ -22,7 +22,8 @@ from sqlalchemy import text
 from ai_cloud import software_version
 from ai_cloud.__main__ import ENVIRONMENT_ENV, main
 from ai_cloud.accounts.api import OUTBOX, HomeDeleted
-from ai_cloud.entry import api, migrate, worker
+from ai_cloud.entry import agent, api, migrate, worker
+from ai_cloud.entry.agent import NAME_OVERRIDE_ENV, AgentSecrets
 from ai_cloud.entry.health import Heartbeat, heartbeat_path
 from ai_cloud.entry.settings import ApiSettings
 from ai_cloud.entry.worker import WorkerSecrets
@@ -93,6 +94,15 @@ def worked(monkeypatch: pytest.MonkeyPatch) -> list[WorkerSecrets]:
     """What the worker would have worked with. Nothing works in the tests' own process."""
     calls: list[WorkerSecrets] = []
     monkeypatch.setattr(worker, "run", lambda _settings, secrets: calls.append(secrets))
+    return calls
+
+
+@pytest.fixture(autouse=True)
+def attended(monkeypatch: pytest.MonkeyPatch) -> list[AgentSecrets]:
+    """What the agent would have held conversations with. None is held in the tests' own
+    process."""
+    calls: list[AgentSecrets] = []
+    monkeypatch.setattr(agent, "run", lambda _settings, secrets: calls.append(secrets))
     return calls
 
 
@@ -215,6 +225,56 @@ def test_the_worker_needs_the_database_redis_and_livekit_only(
     assert worked == [WorkerSecrets(DATABASE, REDIS, LiveKitKeys("key", "hunter2"))]
 
 
+def test_the_agent_needs_livekit_and_the_database_only(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attended: list[AgentSecrets],
+) -> None:
+    for name, value in {**LIVEKIT, "AI_CLOUD_DATABASE_URL": DATABASE}.items():
+        assert main(["agent", "--environment", "development"]) == 2
+        error = capsys.readouterr().err
+        assert name in error
+        assert "hunter2" not in error
+        monkeypatch.setenv(name, value)
+    assert main(["agent", "--environment", "development"]) == 0
+    assert attended == [AgentSecrets(DATABASE, LiveKitKeys("key", "hunter2"))]
+    assert "hunter2" not in repr(attended)
+
+
+@pytest.mark.usefixtures("secrets")
+def test_the_agent_stops_where_it_could_not_serve(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    config_dir: Path,
+    attended: list[AgentSecrets],
+) -> None:
+    """Without a LiveKit server; and where another name than the api dispatches would be
+    given to it, with which no conversation would reach it."""
+    command = ["agent", "--environment", "development", "--config-dir", str(config_dir)]
+    monkeypatch.setenv(NAME_OVERRIDE_ENV, "another")
+    assert main(command) == 2
+    error = capsys.readouterr().err
+    assert NAME_OVERRIDE_ENV in error
+    assert "another" not in error
+    monkeypatch.delenv(NAME_OVERRIDE_ENV)
+    (config_dir / "local.toml").write_text('[livekit]\nurl = ""\napi_url = ""\n', encoding="utf-8")
+    assert main(command) == 2
+    assert "the agent needs a LiveKit server" in capsys.readouterr().err
+    assert attended == []
+
+
+def test_only_the_agent_loads_livekit_s_native_code() -> None:
+    """docs/decisions/0032-the-agent-process.md, decision 1."""
+    program = (
+        "import sys\n"
+        "import ai_cloud.__main__\n"
+        "print([each for each in ('livekit.rtc', 'livekit.agents') if each in sys.modules])\n"
+    )
+    command = [sys.executable, "-c", program]
+    ran = subprocess.run(command, capture_output=True, text=True, timeout=60, check=True)
+    assert ran.stdout.strip() == "[]"
+
+
 @pytest.mark.parametrize(
     "arguments",
     [
@@ -261,7 +321,7 @@ def test_a_bad_configuration_stops_before_serving(
     assert served == []
 
 
-@pytest.mark.parametrize("role", ["api", "worker"])
+@pytest.mark.parametrize("role", ["api", "worker", "agent"])
 def test_health_fails_with_1_whatever_fails_it(
     capsys: pytest.CaptureFixture[str], config_dir: Path, role: str
 ) -> None:
@@ -295,7 +355,7 @@ def test_health_names_the_process_it_checks(capsys: pytest.CaptureFixture[str]) 
     # The choices as the usage line gives them, which Python's patch releases quote alike.
     error = capsys.readouterr().err
     assert "argument role: invalid choice: 'relay'" in error
-    assert "{api,worker}" in error
+    assert "{api,worker,agent}" in error
 
 
 def test_version(capsys: pytest.CaptureFixture[str]) -> None:

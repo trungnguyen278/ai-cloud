@@ -83,9 +83,48 @@ class WorkerSettings(Settings):
     heartbeat_timeout: Annotated[float, Field(gt=0)]
 
 
+# Seconds that LiveKit Agents gives a conversation to end by itself, once its process is told to
+# stop, before it cancels it (ipc/job_proc_lazy_main.py, 1.9.7).
+_LIVEKIT_WAITS = 15
+
+
+class AgentSettings(Settings):
+    # The address that LiveKit Agents answers its health check on.
+    host: str
+    # Its TCP port.
+    port: Annotated[int, Field(ge=1, le=65535)]
+    # Seconds ``ai-cloud health agent`` waits for the process's answer, for its container's
+    # check.
+    health_timeout: Annotated[float, Field(gt=0)]
+    # Conversations that the process holds at once, each in a process of its own; past them,
+    # LiveKit offers the next to another agent.
+    max_conversations: Annotated[int, Field(ge=1)]
+    # Processes that wait, ready, each for a conversation: as many may begin at the same moment
+    # while the process holds none.
+    idle_processes: Annotated[int, Field(ge=1)]
+    # MiB that a conversation's process may hold before it is ended.
+    conversation_memory: Annotated[int, Field(ge=1)]
+    # Seconds a conversation's process may take to be ready.
+    ready_timeout: Annotated[float, Field(gt=0)]
+    # Seconds a conversation's process may take to stop, once it is told to, before it is
+    # killed: past those that LiveKit Agents waits before it cancels the conversation, which
+    # then says in the store that it ended.
+    stop_timeout: Annotated[float, Field(gt=_LIVEKIT_WAITS)]
+    # Seconds the process waits, as it stops, for the conversations under way to end, before it
+    # ends them.
+    drain_timeout: Annotated[int, Field(ge=1)]
+
+    @model_validator(mode="after")
+    def _no_process_waits_in_vain(self) -> Self:
+        if self.idle_processes > self.max_conversations:
+            raise ValueError("idle_processes must not be more than max_conversations")
+        return self
+
+
 class CloudSettings(Settings):
     api: ApiSettings
     worker: WorkerSettings
+    agent: AgentSettings
     logging: LoggingSettings
     database: DatabaseSettings
     redis: RedisSettings

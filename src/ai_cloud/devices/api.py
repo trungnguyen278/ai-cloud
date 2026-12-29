@@ -206,10 +206,11 @@ class Registry:
         self._store = PostgresStore(engine)
         self._hints = RedisHints(redis)
 
-    async def registered(self, device_ids: Collection[UUID]) -> set[UUID]:
-        """Those of ``device_ids`` that their homes still hold."""
+    async def registered(self, device_ids: Collection[UUID]) -> dict[UUID, datetime]:
+        """Those of ``device_ids`` that their homes still hold, and when each was registered:
+        its registration, as ``Requested`` has it."""
         async with self._store.transaction() as store:
-            return set(await store.registrations(device_ids))
+            return await store.registrations(device_ids)
 
     async def check(self, device_ids: Collection[UUID]) -> None:
         """Have the sessions of ``device_ids`` checked, wherever a replica holds them; raises

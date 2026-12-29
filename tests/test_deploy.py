@@ -20,6 +20,7 @@ from ai_cloud.entry.settings import CloudSettings
 from ai_cloud.shared.config import deep_merge, default_config_dir, load_config
 from ai_cloud.shared.database import DATABASE_URL_ENV
 from ai_cloud.shared.jose import SIGNING_KEYS_ENV
+from ai_cloud.shared.livekit import LIVEKIT_API_KEY_ENV, LIVEKIT_API_SECRET_ENV
 from ai_cloud.shared.logs import JsonFormatter
 from ai_cloud.shared.redis import REDIS_URL_ENV
 from ai_cloud.shared.secrets import FILE_SUFFIX
@@ -29,13 +30,21 @@ DEPLOY = ROOT / "deploy"
 PRODUCTION = yaml.safe_load((DEPLOY / "compose.production.yaml").read_text(encoding="utf-8"))
 DEVELOPMENT = yaml.safe_load((DEPLOY / "compose.development.yaml").read_text(encoding="utf-8"))
 SERVICES: dict[str, Any] = PRODUCTION["services"]
-# The cloud's own roles, and the secrets that each reads (entry/api.py, worker.py, migrate.py).
+LIVEKIT_KEYS = {LIVEKIT_API_KEY_ENV, LIVEKIT_API_SECRET_ENV}
+# The cloud's own roles, and the secrets that each reads (entry/api.py, worker.py, agent.py,
+# migrate.py).
 ROLES = {
-    "api": {DATABASE_URL_ENV, REDIS_URL_ENV, SIGNING_KEYS_ENV},
-    "worker": {DATABASE_URL_ENV, REDIS_URL_ENV},
+    "api": {DATABASE_URL_ENV, REDIS_URL_ENV, SIGNING_KEYS_ENV} | LIVEKIT_KEYS,
+    "worker": {DATABASE_URL_ENV, REDIS_URL_ENV} | LIVEKIT_KEYS,
+    "agent": {DATABASE_URL_ENV} | LIVEKIT_KEYS,
     "migrate": {DATABASE_URL_ENV},
 }
 SECRETS = "/run/secrets/"
+# MiB that the agent's process takes with those that wait ready, as measured, and that each
+# conversation adds, by LiveKit's own load test (docs/decisions/0032-the-agent-process.md, What
+# one conversation costs).
+AGENT_MB = 475
+CONVERSATION_MB = 95
 # An image by its full version, a suffix of its variant, and its digest.
 PINNED = re.compile(r"[\w./-]+:\d+(\.\d+)+(-[\w.-]+)?@sha256:[0-9a-f]{64}")
 # uv's image, whose release is CI's and a checkout's too (ADR-0023).
@@ -75,7 +84,8 @@ def test_the_stores_reach_nothing_outside() -> None:
         "redis": ["data"],
         "migrate": ["data"],
         "api": ["data", "edge"],
-        "worker": ["data"],
+        "worker": ["data", "edge"],
+        "agent": ["data", "edge"],
         "cloudflared": ["edge"],
     }
 
@@ -162,13 +172,13 @@ def test_redis_s_password_is_on_no_command_line() -> None:
 def test_what_serves_restarts_and_migrate_runs_once() -> None:
     restarts = {name: service["restart"] for name, service in SERVICES.items()}
     assert restarts == {name: "unless-stopped" for name in SERVICES} | {"migrate": "no"}
-    for role in ("api", "worker"):
+    for role in ("api", "worker", "agent"):
         assert SERVICES[role]["depends_on"]["migrate"] == {
             "condition": "service_completed_successfully"
         }
 
 
-def test_the_api_and_the_worker_each_have_their_check() -> None:
+def test_each_role_that_serves_has_its_check() -> None:
     checked = {
         name: service["healthcheck"]["test"]
         for name, service in SERVICES.items()
@@ -177,19 +187,40 @@ def test_the_api_and_the_worker_each_have_their_check() -> None:
     assert checked == {role: ["CMD", "ai-cloud", "health", role] for role in health.CHECKS}
 
 
-def test_the_api_check_outlasts_its_own_wait() -> None:
-    base = tomllib.loads((ROOT / "config" / "base.toml").read_text(encoding="utf-8"))
-    assert _seconds(SERVICES["api"]["healthcheck"]["timeout"]) > base["api"]["health_timeout"]
+def _base() -> dict[str, Any]:
+    return tomllib.loads((ROOT / "config" / "base.toml").read_text(encoding="utf-8"))
 
 
-def test_the_tunnel_starts_only_with_its_profile() -> None:
-    assert SERVICES["cloudflared"]["profiles"] == ["tunnel"]
+@pytest.mark.parametrize("role", ["api", "agent"])
+def test_a_check_outlasts_its_own_wait(role: str) -> None:
+    assert _seconds(SERVICES[role]["healthcheck"]["timeout"]) > _base()[role]["health_timeout"]
+
+
+def test_docker_waits_for_the_agent_s_conversations_as_long_as_the_agent_does() -> None:
+    agent = _base()["agent"]
+    needed = agent["drain_timeout"] + agent["stop_timeout"]
+    assert _seconds(SERVICES["agent"]["stop_grace_period"]) > needed
+
+
+def test_the_agent_has_room_for_its_conversations_and_no_more() -> None:
+    agent, service = _base()["agent"], SERVICES["agent"]
+    memory = re.fullmatch(r"(\d+)m", service["mem_limit"])
+    assert memory
+    # One that leaks is ended by itself, before the container's kernel ends any of them: what
+    # each takes, which docs/decisions/0032-the-agent-process.md measured, and that one's more.
+    usual = agent["max_conversations"] * CONVERSATION_MB + AGENT_MB
+    assert int(memory[1]) >= usual + agent["conversation_memory"]
+    assert service["cpus"] > 0
+    assert service["pids_limit"] > 0
+
+
+def test_the_tunnel_and_the_agent_start_only_with_their_profiles() -> None:
+    profiles = {name: each["profiles"] for name, each in SERVICES.items() if "profiles" in each}
+    assert profiles == {"cloudflared": ["tunnel"], "agent": ["agent"]}
+    # The agent has nowhere to register until local.toml names a LiveKit server.
     assert _env_example()["COMPOSE_PROFILES"] == "tunnel"
-    assert not [
-        name
-        for name, service in SERVICES.items()
-        if name != "cloudflared" and "profiles" in service
-    ]
+    example = tomllib.loads((DEPLOY / "local.toml.example").read_text(encoding="utf-8"))
+    assert "livekit" not in example
 
 
 def test_the_cloud_reads_the_deployments_local_toml() -> None:
@@ -238,7 +269,7 @@ def test_ci_fails_on_a_record_of_the_cloud_s_at_warning_or_worse() -> None:
     state = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(state)
     # Each service of the cloud's, as CI's Deployment job reads it.
-    assert set(state.CLOUD) == set(ROLES) == {"migrate", "api", "worker"}
+    assert set(state.CLOUD) == set(ROLES) == {"migrate", "api", "worker", "agent"}
 
     def record(level: int, message: str) -> str:
         made = logging.makeLogRecord({"levelno": level, "levelname": logging.getLevelName(level)})

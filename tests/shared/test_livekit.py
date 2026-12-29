@@ -57,6 +57,18 @@ def test_a_deployment_names_a_server_whole_or_none(changes: dict[str, Any]) -> N
         LiveKitSettings(**(NAMED | changes))
 
 
+@pytest.mark.parametrize(
+    ("api_url", "agent_url"),
+    [
+        ("https://media.cloud.example", "wss://media.cloud.example"),
+        ("http://127.0.0.1:7880", "ws://127.0.0.1:7880"),
+    ],
+)
+def test_the_agents_connect_where_the_cloud_calls_the_server(api_url: str, agent_url: str) -> None:
+    """Which may be nearer to the cloud than the devices' address (config/base.toml)."""
+    assert LiveKitSettings(**(NAMED | {"api_url": api_url})).agent_url == agent_url
+
+
 def test_the_keys_are_read_only_for_a_server_and_never_shown() -> None:
     named, none = LiveKitSettings(**NAMED), LiveKitSettings(**NONE)
     keys = LiveKitKeys.read(named, ENVIRON)

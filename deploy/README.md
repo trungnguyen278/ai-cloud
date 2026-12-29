@@ -13,14 +13,15 @@ The cloud runs on one machine that the owner has, under Docker Compose, and the 
 | `redis` | Redis 8.12, with a password, saving nothing to disk: it holds only what the cloud can lose ([ADR-0008](../docs/decisions/0008-data-and-tokens.md), [ADR-0009](../docs/decisions/0009-domain-events.md)) | `data` | `redis-cli ping` |
 | `migrate` | Each module's tables at their newest migration; it runs, then exits | `data` | its exit status |
 | `api` | The app API, the cloud link and the public pages, on port 8000 | `data`, `edge` | `ai-cloud health api` |
-| `worker` | The modules' events and sweeps | `data` | `ai-cloud health worker` |
+| `worker` | The modules' events and sweeps, which close the conversations' rooms at LiveKit | `data`, `edge` | `ai-cloud health worker` |
+| `agent` | The conversations' agent ([ADR-0032](../docs/decisions/0032-the-agent-process.md)), which connects out to LiveKit, only with the profile `agent` | `data`, `edge` | `ai-cloud health agent` |
 | `cloudflared` | The tunnel's connector, 2026.12.2, only with the profile `tunnel` | `edge` | `cloudflared tunnel ready` |
 
-- **`data` is internal:** it reaches nothing outside, and cloudflared is not on it. `edge` goes out to the internet, for cloudflared and for what the api fetches.
+- **`data` is internal:** it reaches nothing outside, and cloudflared is not on it. `edge` goes out to the internet, for cloudflared, for LiveKit, which the api, the worker and the agent reach, and for what the api fetches.
 - **The image** is the repository's [Dockerfile](../Dockerfile): one image for every role, which runs as a user of its own, with no capability and no new privilege: its code and configuration stay root's, so it changes neither.
 - **Nothing can change its own files:** each service runs on a read-only file system, and writes only to a small `tmpfs` that runs no program, or to PostgreSQL's volume: the cloud's `/tmp`, PostgreSQL's `/run/postgresql` for its socket. Redis writes nothing ([ADR-0018](../docs/decisions/0018-deployment-hardening.md)).
 - **Each image** is pinned by its version and its digest. Dependabot proposes each new release as a pull request once it is a week old ([.github/dependabot.yml](../.github/dependabot.yml)), but no new major of PostgreSQL or Redis, which is upgraded by hand.
-- **`ai-cloud health api`** asks the api for `/health` as one of the names that it serves, since the api answers `400` to any other. **`ai-cloud health worker`** reads how old the worker's heartbeat is, a file in its `/tmp` that it renews while it runs: older than `[worker] heartbeat_timeout`, 30 s, fails it. Each exits with `1` when it fails.
+- **`ai-cloud health api`** asks the api for `/health` as one of the names that it serves, since the api answers `400` to any other. **`ai-cloud health worker`** reads how old the worker's heartbeat is, a file in its `/tmp` that it renews while it runs: older than `[worker] heartbeat_timeout`, 30 s, fails it. **`ai-cloud health agent`** asks the agent's process, on its container's loopback, whether it is registered with LiveKit, which it is to be sent any conversation. Each exits with `1` when it fails.
 - **Logs** stay with Docker, rotated: 100 MB a container, compressed (Docker's `local` driver).
 
 ## The names
@@ -60,7 +61,9 @@ It needs Docker with Compose, a POSIX shell, and this repository cloned with its
 
    It writes each secret to a file of its own in `deploy/secrets/`, which git ignores: the passwords of PostgreSQL and Redis, random, the cloud's URLs of each, Redis's configuration, which holds its password off its command line, and the keys that sign the cloud's tokens, which the image of step 2 makes. Then it asks for the tunnel's token, which it does not show as you paste it: in Cloudflare's dashboard, **Networking** > **Tunnels**, the tunnel, its **Overview** tab, the **Tunnel token** card. "Anyone with access to the token will be able to run the tunnel" ([Tunnel permissions](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/remote-tunnel-permissions/), 2026-12-03): a token kept anywhere else, such as a `.env` of an earlier set-up, is given here, then deleted from there.
 
-   It prints only the names of the files it made, and keeps each file already there: run it again to give a token skipped with Enter. Each file is readable through Docker by the service that takes it, whatever its user, in a folder that only you may open. On Windows, the folder's permissions are what keeps other users out, and they come from where the checkout is:
+   Last, it asks for LiveKit's key and secret, below: skip them with Enter until the deployment has a LiveKit server.
+
+   It prints only the names of the files it made, and keeps each file already there: run it again to give what was skipped with Enter. Each file is readable through Docker by the service that takes it, whatever its user, in a folder that only you may open. On Windows, the folder's permissions are what keeps other users out, and they come from where the checkout is:
    - Docker Desktop shows each file as readable by anyone ([docker/for-win#4824](https://github.com/docker/for-win/issues/4824), 2020-06-16);
    - the script's `chmod` changes no permission there: Git Bash mounts the drives with `noacl` (its `/etc/fstab`), with which it "ignores filesystem ACLs and only fakes a subset of permission bits based on the DOS readonly attribute" ([The Cygwin Mount Table](https://cygwin.com/cygwin-ug-net/using.html), 2026-12-23);
    - your user folder lets in only you, the system and administrators, where a drive's root, such as `D:\`, lets every user who signs in to the machine change what is in it (`icacls D:\` shows Authenticated Users with Modify).
@@ -78,20 +81,34 @@ It needs Docker with Compose, a POSIX shell, and this repository cloned with its
 
    `--wait` returns once every service is healthy, and `migrate` has run. Then `https://api.orbitai.io.vn/health` answers `{"status":"ok"}`, and the dashboard shows the tunnel healthy.
 
-With `COMPOSE_PROFILES` empty, the cloud runs without its tunnel, reached by nothing: as the tests of the deployment run it (CI's Deployment job).
+Without `tunnel` in `COMPOSE_PROFILES`, the cloud runs reached by nothing: as the tests of the deployment run it (CI's Deployment job).
+
+## LiveKit
+
+The conversations and the Drop Ins go through a project of LiveKit Cloud's, on its Build plan ([ADR-0004](../docs/decisions/0004-hosting.md), decision 3). Until the deployment names it, the cloud opens no conversation and offers no Drop In. To name it:
+
+1. In `deploy/local.toml`, `[livekit]`: its two addresses, which are the project's one name by `wss://` and by `https://`.
+2. `sh deploy/secrets.sh`: its API key and secret, from the project's settings.
+3. In `deploy/.env`, `COMPOSE_PROFILES=tunnel,agent`.
+4. `docker compose -f deploy/compose.production.yaml up -d --wait --force-recreate api worker agent`, as the api and the worker read the addresses and the keys as they start.
+
+- **What it holds today:** an engine that says back what it hears (`[conversation] engine = "echo"`), with no key: the one that talks, Gemini Live, comes with its own change ([ADR-0017](../docs/decisions/0017-voice-models.md)).
+- **How many conversations at once:** `[agent] max_conversations`, for which its container has its memory and its CPUs ([ADR-0032](../docs/decisions/0032-the-agent-process.md) says what one takes): change them together. More agents share them, `up -d --scale agent=2`, or on more machines, as LiveKit sends each conversation to one that has room.
 
 ## Upgrading
 
-Stop the api and the worker, migrate, then start the new version:
+Stop the agent, once its conversations ended, then the api and the worker; migrate, then start the new version:
 
 ```sh
 git pull --recurse-submodules
 docker compose -f deploy/compose.production.yaml build
 sh deploy/secrets.sh
+docker compose -f deploy/compose.production.yaml stop agent
 docker compose -f deploy/compose.production.yaml stop api worker
 docker compose -f deploy/compose.production.yaml up -d --wait
 ```
 
+- **The agent goes first, while the rest still serves:** `stop agent` has it take no conversation more, and returns once those under way ended by themselves, 15 minutes at the longest that a device holds one, or 16 when it ends what is left (`[agent] drain_timeout`); at once when there is none. The api and the worker carry the ends of those conversations meanwhile. A device that starts one while no agent takes it ends it by itself. To wait no more, `docker compose -f deploy/compose.production.yaml kill --signal SIGTERM agent`, from another terminal: told a second time, it ends them.
 - **Why they stop first:** a migration must not run under the old processes. One that renames or removes what they still write could lose a write or deadlock with them (#57's review), and while a migration builds an index, writes to its table "will block until the index build is finished" ([PostgreSQL 18, CREATE INDEX](https://www.postgresql.org/docs/18/sql-createindex.html#SQL-CREATEINDEX-CONCURRENTLY)). `up -d` alone would not stop them before `migrate` runs: Compose recreates each service once those it depends on are done, and `migrate` comes first.
 - **The secrets:** a new version may add one, which `deploy/secrets.sh` makes from the passwords already there, keeping the rest. `up -d` then makes again each service whose definition changed, the names of its secrets included, as Running it says below.
 - **No going back:** `migrate` takes each module's migrations forward only. An earlier version does not start on a database that a later one migrated: its `migrate` fails on the revision that it does not know ("Can't locate revision identified by", Alembic 1.20.1's `alembic/script/base.py`, read 2026-12-25), and the api and the worker start only once it succeeds. The earlier code could not run there anyway: `accounts_0008`'s CHECK, for one, refuses the admin that the app API 1.17's handover makes of the old owner.
@@ -103,7 +120,7 @@ docker compose -f deploy/compose.production.yaml up -d --wait
 
 - **State:** `docker compose -f deploy/compose.production.yaml ps`.
 - **Logs:** `docker compose -f deploy/compose.production.yaml logs api`, or another service's.
-- **Stop:** `docker compose -f deploy/compose.production.yaml down` stops everything and keeps the data; with `--volumes`, it deletes the data too.
+- **Stop:** `docker compose -f deploy/compose.production.yaml down` stops everything and keeps the data; with `--volumes`, it deletes the data too. It waits for the agent's conversations, as Upgrading says.
 - **The tunnel alone:** `docker compose -f deploy/compose.production.yaml stop cloudflared` takes the cloud off the internet, and `start cloudflared` puts it back.
 - **Each service restarts** when it exits, and when Docker starts, unless it was stopped by hand.
 - **After any change to a secret,** `docker compose -f deploy/compose.production.yaml up -d --wait --force-recreate <services>`, naming each service that reads what changed. Each service reads its secrets as it starts, and Compose makes a container again only when its configuration's hash changes, which holds the names of its secrets, not their contents (compose's `internal/confighash` and `pkg/compose/reconcile.go`, read 2026-12-23): `up -d` alone keeps the old value running, such as a signing key removed after a leak.
@@ -113,7 +130,7 @@ docker compose -f deploy/compose.production.yaml up -d --wait
   docker compose -f deploy/compose.production.yaml exec postgres psql --username ai_cloud --dbname ai_cloud --command '\password ai_cloud'
   ```
 
-  It sends PostgreSQL the password hashed, where an `ALTER ROLE` that names it "might also be logged in the client's command history or the server log" ([PostgreSQL 18, ALTER ROLE](https://www.postgresql.org/docs/18/sql-alterrole.html); [psql](https://www.postgresql.org/docs/18/app-psql.html), `\password`, 2026-12-23). Then `up -d --wait --force-recreate migrate api worker`, as above.
+  It sends PostgreSQL the password hashed, where an `ALTER ROLE` that names it "might also be logged in the client's command history or the server log" ([PostgreSQL 18, ALTER ROLE](https://www.postgresql.org/docs/18/sql-alterrole.html); [psql](https://www.postgresql.org/docs/18/app-psql.html), `\password`, 2026-12-23). Then `up -d --wait --force-recreate migrate api worker agent`, as above, without `agent` where its profile is off.
 
 ## The admin page's place
 

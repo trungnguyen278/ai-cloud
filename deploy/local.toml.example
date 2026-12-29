@@ -20,9 +20,13 @@ app_id = "vn.io.orbitai.app"
 # apple_team = ""
 # android_fingerprints = []
 
-# No [livekit]: this deployment names no LiveKit server, so its cloud offers no Drop In,
-# whatever its switch. Where production's server runs, and how its keys reach the api and the
-# worker, is the owner's choice (docs/decisions/0021-livekit-rooms.md, Open).
+# LiveKit, which carries the sound of the conversations and of the Drop Ins: a project of
+# LiveKit Cloud's (docs/decisions/0021-livekit-rooms.md), by its two addresses. Until they are
+# given, the cloud opens no conversation and offers no Drop In, whatever its switch.
+# deploy/README.md, LiveKit, says where its keys go, and how its agent starts.
+# [livekit]
+# url = "wss://<project>.livekit.cloud"
+# api_url = "https://<project>.livekit.cloud"
 
 [devices]
 # The cloud link's, which devices keep from their set-up.
