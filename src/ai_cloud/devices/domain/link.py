@@ -66,7 +66,7 @@ from ai_cloud.shared.protocols import Schema, Unreadable, read_json
 
 # Fixed by the cloud link (platform/protocols/cloud/README.md).
 PROTOCOL = "cloud"  # its schema, platform/protocols/cloud/schema.json
-MAJOR, MINOR = 3, 18  # the version the cloud speaks
+MAJOR, MINOR = 3, 19  # the version the cloud speaks
 # Update required: the handshake of a major that the cloud no longer speaks gets 410 Gone.
 GONE = "This version of the cloud link is no longer spoken: update the device."
 
@@ -114,6 +114,7 @@ SILENT_PINGS = 3
 STALLED_PINGS = SILENT_PINGS
 MAX_ERROR = 1024  # $defs/error, message
 MAX_BYE = 256  # $defs/bye, message: $defs/short_text
+MAX_SECONDS = 86_400  # $defs/seconds
 # The versions that a session's notices named, which it keeps to send each once: as many as a
 # channel file lists releases (platform/protocols/updates/schema.json, $defs/channel_file,
 # releases' maxItems), past which the oldest is forgotten.
@@ -660,9 +661,10 @@ def bye(reason: Bye, message: str | None = None) -> dict[str, Any]:
 
 def error(reply_to: int, code: Code, text: str, retry_after: float | None = None) -> dict[str, Any]:
     """An error about the device's message ``reply_to``, to number and send, with the seconds
-    before the device may try again, if the cloud knows them (Errors)."""
+    before the device may try again, if the cloud knows them (Errors): a day at most, past which
+    it asks again and is told anew."""
     said = {"type": "error", "reply_to": reply_to, "code": str(code), "message": text[:MAX_ERROR]}
-    return said if retry_after is None else {**said, "retry_after": retry_after}
+    return said if retry_after is None else {**said, "retry_after": min(retry_after, MAX_SECONDS)}
 
 
 def conversation_start(reply_to: int, conversation: UUID, url: str, token: str) -> dict[str, Any]:

@@ -122,7 +122,10 @@ NEWEST = {
     ),
     UPDATES.schema: (["alembic_version", "link_lowests", "software_lowests"], "updates_0001"),
     DROP_INS.schema: (["alembic_version", "drop_ins", "outbox", "switch"], "drop_ins_0004"),
-    CONVERSATION.schema: (["alembic_version", "conversations", "outbox"], "conversation_0001"),
+    CONVERSATION.schema: (
+        ["alembic_version", "conversations", "model_use", "outbox"],
+        "conversation_0002",
+    ),
 }
 
 

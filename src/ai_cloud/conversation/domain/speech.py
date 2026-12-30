@@ -104,14 +104,18 @@ type SpeechEvent = (
     | LimitReached
 )
 
-# What the model says, and that it says no more.
-_OUTPUT = (ToolCalled, Voice, Said, Finished, Waits, Stopped)
+# What the model says; and that it says no more.
+_SAID = (ToolCalled, Voice, Said)
+_ENDS = (Finished, Waits, Stopped)
 
 
-def forget_output(events: asyncio.Queue[Any]) -> None:
+def forget_output(events: asyncio.Queue[Any], *, ends: bool) -> None:
     """Take the model's output out of ``events``, where it waits: what it said before it heard
-    that it was to stop. The rest stays, in its order."""
+    that it was to stop. With ``ends``, that it says no more goes too: without them for a speech
+    that is dropped, since they may be of the answer to one before, which would never end; its
+    own end nothing. The rest stays, in its order."""
+    output = (*_SAID, *_ENDS) if ends else _SAID
     for _ in range(events.qsize()):
         event = events.get_nowait()
-        if not isinstance(event, _OUTPUT):
+        if not isinstance(event, output):
             events.put_nowait(event)

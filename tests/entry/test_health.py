@@ -2,7 +2,9 @@
 """``ai-cloud health api`` asks the api on its own machine for ``/health``, as one of the names
 that the api serves, and fails with a message that names no value the api gave. ``ai-cloud
 health worker`` reads how old the worker's heartbeat is, which the worker renews while it
-runs. ``ai-cloud health agent`` asks the agent, for which LiveKit Agents answers."""
+runs. ``ai-cloud health agent`` asks the agent, for which LiveKit Agents answers, and tells
+what the models took of the day's budget
+(docs/decisions/0034-metering-and-the-daily-budget.md)."""
 
 import asyncio
 import errno
@@ -13,16 +15,23 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
+from datetime import timedelta
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 import pytest
+from conversation_rows import zone_of_another_day
 from events_module import until
 
+from ai_cloud.conversation.adapters.postgres import PostgresStore
 from ai_cloud.conversation.api import GEMINI_API_KEY_ENV
+from ai_cloud.conversation.domain.budget import Kind, Line
+from ai_cloud.conversation.service.metering import budget_of, now
 from ai_cloud.entry import health
 from ai_cloud.entry.health import HEARTBEAT_NAME, Heartbeat, Unhealthy
+from ai_cloud.shared.database import DATABASE_URL_ENV, create_engine
 
 # Production's three names, each its own, as a deployment's local.toml gives them.
 NAMES = {
@@ -220,29 +229,73 @@ def test_an_agent_that_answers_passes(api: Any, make_settings: Any) -> None:
     assert asked == [("/", f"127.0.0.1:{port}")]
 
 
-@pytest.mark.parametrize(
-    ("key", "engine", "said"),
-    [
-        ("", "gemini", "no model is configured (AI_CLOUD_GEMINI_API_KEY): "),
-        ("hunter2", "gemini", ""),
-        ("hunter2", "echo", "no model is configured (AI_CLOUD_GEMINI_API_KEY): "),
-    ],
-)
+@pytest.mark.parametrize(("key", "engine"), [("", "gemini"), ("hunter2", "echo")])
 def test_an_agent_without_a_model_passes_and_says_so(
-    api: Any,
-    make_settings: Any,
-    monkeypatch: pytest.MonkeyPatch,
-    key: str,
-    engine: str,
-    said: str,
+    api: Any, make_settings: Any, monkeypatch: pytest.MonkeyPatch, key: str, engine: str
 ) -> None:
     monkeypatch.setenv(GEMINI_API_KEY_ENV, key)
     port, _ = api(200)
     settings = make_settings(agent={"port": port}, conversation={"engine": engine})
     remark = health.check_agent(settings)
-    assert (remark or "").startswith(said)
-    assert bool(remark) == bool(said)
-    assert "hunter2" not in (remark or "")
+    assert remark.startswith("no model is configured (AI_CLOUD_GEMINI_API_KEY): ")
+    assert "hunter2" not in remark
+
+
+@pytest.mark.anyio
+async def test_an_agent_with_a_model_says_what_the_day_took_and_has_left(
+    api: Any, make_settings: Any, monkeypatch: pytest.MonkeyPatch, database: str
+) -> None:
+    """The operator reads it in the container's state (docker inspect): the day, in its zone,
+    what is spent of what it may take, and each model's units by kind, those that were estimated
+    apart. Of today alone."""
+    monkeypatch.setenv(GEMINI_API_KEY_ENV, "hunter2")
+    monkeypatch.setenv(DATABASE_URL_ENV, database)
+    port, _ = api(200)
+    zone = zone_of_another_day()
+    settings = make_settings(
+        agent={"port": port}, conversation={"budget": {"daily": 2, "hold": 0.1, "zone": zone}}
+    )
+    today = budget_of(settings.conversation).day(now())
+    day = f"the day of {today.isoformat()}, {zone}"
+    remark = await asyncio.to_thread(health.check_agent, settings)
+    assert remark == f"{day}: $0.0000 of $2.0000, $2.0000 left; no model was used"
+    engine = create_engine(database, settings.database, "ai-cloud tests")
+    try:
+        async with PostgresStore(engine).transaction() as store:
+            await store.record(
+                today,
+                [
+                    Line("google", "gemini-4-live", Kind.OUTPUT_AUDIO, 40, Decimal("0.00048")),
+                    Line("google", "gemini-4-live", Kind.INPUT_AUDIO, 1000, Decimal("0.4")),
+                    Line("google", "gemini-4-live", Kind.INPUT_AUDIO, 200, Decimal("0.1"), True),
+                ],
+            )
+            yesterday = today - timedelta(days=1)
+            await store.record(yesterday, [Line("google", "old", Kind.INPUT_TEXT, 7, Decimal(1))])
+    finally:
+        await engine.dispose()
+    remark = await asyncio.to_thread(health.check_agent, settings)
+    assert remark == (
+        f"{day}: $0.5005 of $2.0000, $1.4995 left; gemini-4-live input_audio_tokens 1000, "
+        "gemini-4-live input_audio_tokens 200 estimated, gemini-4-live output_audio_tokens 40"
+    )
+
+
+def test_an_agent_passes_though_the_day_s_use_cannot_be_read(
+    api: Any, raw: Any, make_settings: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The agent works, and PostgreSQL has its own check: this one says what failed, in its
+    time, and nothing of the database's address."""
+    monkeypatch.setenv(GEMINI_API_KEY_ENV, "hunter2")
+    port, _ = api(200)
+    settings = make_settings(agent={"port": port, "health_timeout": 0.5})
+    unread = "the day's use of the models cannot be read: "
+    assert health.check_agent(settings) == f"{unread}ConfigError"
+    silent = f"postgresql://ai_cloud:hunter2@127.0.0.1:{raw(None)}/ai_cloud"
+    monkeypatch.setenv(DATABASE_URL_ENV, silent)
+    asked = time.monotonic()
+    assert health.check_agent(settings) == f"{unread}TimeoutError"
+    assert time.monotonic() - asked < 2
 
 
 def test_an_agent_that_livekit_has_not_registered_fails_it(api: Any, make_settings: Any) -> None:

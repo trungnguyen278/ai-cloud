@@ -378,6 +378,18 @@ def test_an_error_s_message_is_as_long_as_the_cloud_link_allows() -> None:
     assert protocol_schema("cloud", "error").problem(error) is None
 
 
+@pytest.mark.parametrize(
+    ("known", "told"), [(12, 12), (24 * 3600, 24 * 3600), (25 * 3600, 24 * 3600)]
+)
+def test_an_error_has_a_device_wait_a_day_at_most(known: int, told: int) -> None:
+    """The cloud link's longest wait: the day of the budget on which clocks go back has 25
+    hours (tests/conversation/test_metering.py), and a device drops an error that breaks the
+    protocol."""
+    error = link.error(7, link.Code.LIMIT_REACHED, "no room", known)
+    assert error["retry_after"] == told
+    assert protocol_schema("cloud", "error").problem(error) is None
+
+
 def test_a_bye_s_message_is_as_long_as_the_cloud_link_allows() -> None:
     bye = link.bye(link.Bye.INVALID_MESSAGE, "x" * 2000)
     assert bye == {"type": "bye", "reason": "invalid_message", "message": "x" * 256}

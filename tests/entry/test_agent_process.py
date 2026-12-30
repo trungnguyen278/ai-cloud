@@ -18,12 +18,13 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import pytest
 from conversation_rows import added
-from gemini import activity, called, ended, live_api, voice
+from gemini import activity, called, content, ended, live_api, used, voice
 from livekit import api, rtc
 from robot import RATE, SOON, Robot, joined, loud, silence, tone
 from rooms import KEY, KEYS, SECRET, Server, livekit_server
@@ -35,6 +36,8 @@ from ai_cloud.conversation.adapters.postgres import PostgresStore
 from ai_cloud.conversation.api import GEMINI_API_KEY_ENV, NO_MODEL
 from ai_cloud.conversation.domain.model import Conversation
 from ai_cloud.conversation.service.agent import now
+from ai_cloud.conversation.service.metering import budget_of
+from ai_cloud.conversation.settings import ConversationSettings
 from ai_cloud.devices.api import EndReason, device_identity
 from ai_cloud.entry import health
 from ai_cloud.entry.agent import APPLICATION_NAME
@@ -102,7 +105,8 @@ def agent_process(
         f'[livekit]\nurl = "{server.url}"\napi_url = "{server.api_url}"\n'
         f"[agent]\nport = {port}\nidle_processes = 2\nmax_conversations = 4\n"
         f'[conversation]\nagent_name = "{name}"\nleave_timeout = {LEAVE}\n'
-        f'[conversation.gemini]\nurl = "{url}"\n'
+        # Time for the test to answer the engine's stop, on a slow machine: under engine_timeout.
+        f'[conversation.gemini]\nurl = "{url}"\ncount_timeout = 4\n'
         '[logging]\nformat = "json"\n',
         encoding="utf-8",
     )
@@ -222,6 +226,16 @@ class Cloud:
                 await asyncio.sleep(0.05)
         return reason
 
+    async def spent(self, settings: ConversationSettings, before: Decimal = Decimal(0)) -> Decimal:
+        """What the day took of its budget, once it took more than ``before``."""
+        day = budget_of(settings).day(now())
+        async with asyncio.timeout(SOON):
+            while True:
+                async with self._store.transaction() as store:
+                    if (spent := (await store.spending(day)).spent) > before:
+                        return spent
+                await asyncio.sleep(0.05)
+
     async def connections(self) -> int:
         """How many of the database's connections the agent's processes hold."""
         async with self._engine.connect() as database:
@@ -321,7 +335,7 @@ async def test_a_model_holds_the_conversations_where_there_is_a_key(
     tmp_path: Path, server: Server, postgres_url: str, database: str
 ) -> None:
     """From the robot's microphone to the model, and from the model to the robot's speaker,
-    until the person's goodbye."""
+    until the person's goodbye; and what the model says that it took, to the day's budget."""
     async with live_api(tmp_path) as model:
         live, certificate = model
         with agent_process(
@@ -335,16 +349,34 @@ async def test_a_model_holds_the_conversations_where_there_is_a_key(
                     await robot.hear(SPOKEN + PAUSE)
                     assert loud(session.sound) == pytest.approx(1, abs=0.2)
                     answer = tone(1, VOICE_RATE)
-                    await session.say(activity("START"), activity("END"), voice(answer), ended())
+                    over = used(
+                        ended(),
+                        promptTokensDetails={"AUDIO": 100},
+                        responseTokensDetails={"AUDIO": 25},
+                    )
+                    await session.say(activity("START"), activity("END"), voice(answer), over)
                     await told(robot, *ANSWERED)
+                    # 100 at $3 for a million, and 25 at $12.
+                    settings = agent.settings.conversation
+                    first = await cloud.spent(settings)
+                    assert first == Decimal("0.0006")
                     await asyncio.sleep(0.5)
                     assert loud(bytes(robot.played)) == pytest.approx(1, abs=0.2)
                     await session.say(
                         activity("START"), activity("END"), called("end_conversation")
                     )
+                    # The engine stops that turn as it closes, for its count: 200 more, at $3.
+                    assert await session.told() == {"clientContent": {"turnComplete": False}}
+                    goodbye = used(ended(), promptTokensDetails={"AUDIO": 200})
+                    await session.say(content(interrupted=True), goodbye)
                     assert await cloud.ended(conversation) == "user"
+                    assert await cloud.spent(settings, first) == Decimal("0.0012")
                 await cloud.livekit.close_room(str(conversation.id))
             agent.rest()
+            # Said once the engine let go of its model, up to count_timeout after the end.
+            async with asyncio.timeout(SOON):
+                while "the day's use of the models" not in agent.log.read_text(encoding="utf-8"):
+                    await asyncio.sleep(0.05)
             said = agent.log.read_text(encoding="utf-8")
             assert MODEL_KEY not in said
             assert NO_MODEL not in said

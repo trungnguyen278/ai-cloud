@@ -50,7 +50,7 @@
 - Positive: each module that opens conversations keeps its own, and the entry composes them for the devices, as it already did for Drop Ins.
 - Positive: what the cloud keeps of a removed device goes within the worker's delivery of the removal's event, which a crash between the deletion and the forgetting does not lose.
 - Negative / accepted trade-offs: a request that LiveKit answers after `open_timeout` loses its conversation, which the device asks for again at the next wake word; with LiveKit Cloud's failover, a region that is down for longer than `open_timeout` answers `unavailable` until it is back.
-- Negative / accepted trade-offs: the cloud opens no conversation of its own yet, such as a reminder's, and keeps no budget, so it never answers `limit_reached`: they come with the reminders and with the metering (ADR-0003, decision 3).
+- Negative / accepted trade-offs: the cloud opens no conversation of its own yet, such as a reminder's: they come with the reminders. It answers `limit_reached` when the day's budget has no room for one more ([ADR-0034](0034-metering-and-the-daily-budget.md), decision 4).
 - Negative / accepted trade-offs: an agent registered without a name would join every room that the cloud makes, each Drop In's included; the cloud's agent registers under `agent_name`, and no other runs in a deployment.
 - Follow-up: the agent itself, where it runs and how it scales ([ADR-0032](0032-the-agent-process.md)); the engine, Gemini Live in the manual mode of ADR-0017, decision 5, its key, and the metering that answers `limit_reached`.
 

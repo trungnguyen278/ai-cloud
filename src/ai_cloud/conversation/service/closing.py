@@ -15,8 +15,9 @@ async def close_once_left(
     settings: ConversationSettings, rooms: Rooms, conversation_id: UUID, device_id: UUID
 ) -> None:
     """Close the room of ``conversation_id`` once ``device_id`` left it, or after
-    ``leave_timeout``: a device whose room closes before the end came to it, on its control
-    channel, takes its media for lost, and tells the person so (the cloud link, The room)."""
+    ``leave_timeout``: a device of the cloud link 3.18 or before, whose room closes before the
+    end came to it on its control channel, takes its media for lost, and tells the person so; one
+    of 3.19 waits for the end (The room)."""
     room, device = str(conversation_id), device_identity(device_id)
     with suppress(TimeoutError):
         async with asyncio.timeout(settings.leave_timeout):

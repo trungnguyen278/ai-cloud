@@ -15,16 +15,22 @@ connection can be lost. The next resumes it by the handle that Google gave last 
 fails, is told what was said. What the person says meanwhile waits for it, and what they said that
 the lost one had not judged yet, the next is asked.
 
+Each model tells what it took in its ``usageMetadata``, which goes on as it is told. A turn
+of the model that ends with no such count is estimated instead, once the engine did what it can to
+have one: it stops the turn under way as the conversation ends
+(docs/decisions/0034-metering-and-the-daily-budget.md, decision 1).
+
 Nothing that anyone said reaches an exception's text or a log (PRIV-5), nor does a handle, which
 resumes what was said: what Google's SDK raises may hold a message whole.
 """
 
 import asyncio
 import logging
+import math
 import random
 import traceback
 from abc import ABC, abstractmethod
-from collections import deque
+from collections import Counter, deque
 from collections.abc import AsyncGenerator, Coroutine, Mapping, Sequence
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass
@@ -39,6 +45,7 @@ from google.genai import errors, types
 from google.genai.live import AsyncSession
 from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
 
+from ai_cloud.conversation.domain.budget import Kind, Use
 from ai_cloud.conversation.domain.model import Conversation
 from ai_cloud.conversation.domain.speech import (
     Finished,
@@ -55,13 +62,20 @@ from ai_cloud.conversation.domain.speech import (
     Waits,
     forget_output,
 )
+from ai_cloud.conversation.ports import Used
 from ai_cloud.conversation.settings import GeminiSettings
+
+# Who the models are of, as what they take is told.
+PROVIDER = "google"
 
 # Samples a second that the Live API hears, and that it speaks (Capabilities, Audio formats).
 HEARING_RATE = 16_000
 VOICE_RATE = 24_000
 _SAMPLE = 2
 _AUDIO = f"audio/pcm;rate={HEARING_RATE}"
+# Tokens that Google counts for a second of sound (Best practices, Pricing and billing, read
+# 2026-12-30).
+_TOKENS_A_SECOND = 25
 
 # The tool by which the model ends the conversation: the person's goodbye, which it understands
 # in whichever words and language they say it.
@@ -115,7 +129,9 @@ class GeminiEngine:
     hearing_rate = HEARING_RATE
     voice_rate = VOICE_RATE
 
-    def __init__(self, settings: GeminiSettings, key: str, conversation: Conversation) -> None:
+    def __init__(
+        self, settings: GeminiSettings, key: str, conversation: Conversation, used: Used
+    ) -> None:
         self.answer_wait = settings.answer_wait
         # Google's own API, whatever the environment says of another (GOOGLE_GENAI_USE_ENTERPRISE,
         # GOOGLE_GEMINI_BASE_URL): the key goes nowhere else.
@@ -130,9 +146,9 @@ class GeminiEngine:
             ),
         )
         self._events: asyncio.Queue[SpeechEvent | None] = asyncio.Queue()
-        self._model = _Model(settings, self._client, conversation, self._events)
+        self._model = _Model(settings, self._client, conversation, used, self._events)
         self._ears = (
-            _Ears(settings, self._client, conversation, self._model)
+            _Ears(settings, self._client, conversation, used, self._model)
             if settings.detection == "manual"
             else None
         )
@@ -164,9 +180,12 @@ class GeminiEngine:
 
     async def aclose(self) -> None:
         if self._running is not None:
-            self._running.cancel()
-            # Its failure, if any, was told by events(), or nobody reads it any more.
-            await asyncio.gather(self._running, return_exceptions=True)
+            try:
+                await self._model.finish()
+            finally:
+                self._running.cancel()
+                # Its failure, if any, was told by events(), or nobody reads it any more.
+                await asyncio.gather(self._running, return_exceptions=True)
         await self._client.aio.aclose()
 
 
@@ -178,12 +197,14 @@ class _Sessions(ABC):
         settings: GeminiSettings,
         client: genai.Client,
         conversation: Conversation,
+        used: Used,
         model: str,
         life: float | None = None,
     ) -> None:
         self._settings = settings
         self._client = client
         self._conversation = conversation
+        self._used = used
         self._name = model
         # Seconds after which a session is left, as Google closes it soon and says nothing.
         self._life = life
@@ -193,6 +214,8 @@ class _Sessions(ABC):
         self._pause = 0.0
         # Whether the session under way said anything of the conversation.
         self._spoke = False
+        # What it said last that its turn under way took.
+        self._usage: types.UsageMetadata | None = None
         # Whether Google said that it closes the session, and when it is left at the latest.
         self._closing = asyncio.Event()
         self._leave_by: float | None = None
@@ -222,6 +245,9 @@ class _Sessions(ABC):
                     await _until_one_ends(self._hear(session), self._send(session), self._leave())
             except _LOST as lost:
                 error = lost
+            finally:
+                # What a turn that did not end took.
+                self._count()
             lasted = began is not None and clock() - began >= self._settings.lasting
             if began is not None:
                 self._cut()
@@ -276,7 +302,23 @@ class _Sessions(ABC):
                     self._closing.set()
                 if message.server_content is not None or message.tool_call is not None:
                     self._spoke = True
+                if message.usage_metadata is not None:
+                    self._usage = message.usage_metadata
+                if message.server_content is not None and message.server_content.turn_complete:
+                    self._count()
                 await self._said(session, message)
+
+    def _count(self) -> None:
+        """Tell what the turn that ends took. Google charges each turn for all that its session
+        still holds, and says so in each one's last count, which comes with its turnComplete:
+        those before it in the same turn are of the turn so far, and are not added (ADR-0034,
+        decision 1)."""
+        if self._usage is not None:
+            self._tell(_units(self._usage))
+            self._usage = None
+
+    def _tell(self, units: Mapping[Kind, int], *, estimated: bool = False) -> None:
+        self._used(Use(PROVIDER, self._name, units, estimated))
 
     async def _leave(self) -> None:
         """Return once the session is to be left: when Google is to close it, as soon as nothing
@@ -334,9 +376,10 @@ class _Model(_Sessions):
         settings: GeminiSettings,
         client: genai.Client,
         conversation: Conversation,
+        used: Used,
         events: asyncio.Queue[SpeechEvent | None],
     ) -> None:
-        super().__init__(settings, client, conversation, settings.model)
+        super().__init__(settings, client, conversation, used, settings.model)
         self._events = events
         # What it is to hear, in its order.
         self._heard: asyncio.Queue[bytes | _Activity] = asyncio.Queue()
@@ -376,6 +419,16 @@ class _Model(_Sessions):
         self._early = ""
         self._half = b""
         self._zone = _zone(conversation)
+        # Set while no turn is under way that is still to be counted: one is from the first of its
+        # speech, or of what the model says, to its turnComplete.
+        self._counted = asyncio.Event()
+        self._counted.set()
+        # What that turn is estimated from: the last that was counted, before which the session
+        # held the instructions alone, of a token for each character at most; and the bytes that
+        # it was given of sound since, and that it gave.
+        self._last = Counter({Kind.INPUT_TEXT: len(settings.instructions)})
+        self._sound = 0
+        self._voiced = 0
 
     # What the agent, and the ears, have of it.
 
@@ -399,7 +452,7 @@ class _Model(_Sessions):
         self._events.put_nowait(LimitReached())
 
     async def interrupt(self) -> None:
-        forget_output(self._events)
+        forget_output(self._events, ends=True)
         if self._answering:
             self._mute()
             await self._stop()
@@ -413,10 +466,24 @@ class _Model(_Sessions):
         self._dropped = True
         if self._answering and not self._answers_last:
             return
-        forget_output(self._events)
+        forget_output(self._events, ends=False)
         if self._judging or self._answering:
             self._mute()
             await self._stop()
+
+    async def finish(self) -> None:
+        """The conversation is over: stop the turn under way, which nobody hears any more, for
+        Google to count it, and wait for that count, ``count_timeout`` at most. A goodbye is always
+        in one: the model waits for the result of its tool. A session that Google said it closes is
+        left at once, and its turn estimated."""
+        if self._counted.is_set():
+            return
+        self._speaking = False
+        self._mute()
+        with suppress(TimeoutError):
+            async with asyncio.timeout(self._settings.count_timeout):
+                await self._stop()
+                await self._counted.wait()
 
     def _mute(self) -> None:
         self._muted = True
@@ -430,6 +497,37 @@ class _Model(_Sessions):
             # A session that is lost generates nothing.
             with suppress(ConnectionClosed):
                 await self._session.send_client_content(turn_complete=False)
+
+    # What its turns take.
+
+    def _count(self) -> None:
+        super()._count()
+        if not self._counted.is_set():
+            # The turn ended, or its session did, and Google never counted it.
+            self._tell(self._estimated(), estimated=True)
+
+    def _tell(self, units: Mapping[Kind, int], *, estimated: bool = False) -> None:
+        super()._tell(units, estimated=estimated)
+        self._last = Counter(units)
+        self._voiced = 0
+        if not self._speaking:
+            # What a person says over the answer that this counts is of the next turn.
+            self._sound = 0
+        self._counted.set()
+
+    def _estimated(self) -> dict[Kind, int]:
+        """What the turn under way took, too much rather than too little: it was given what the last
+        one was, that one's answer, and all the sound since, silences too; it gave the voice that
+        came of it, and thought as much as the last."""
+        last = self._last
+        heard = _tokens(self._sound, HEARING_RATE)
+        return {
+            Kind.INPUT_TEXT: last[Kind.INPUT_TEXT] + last[Kind.OUTPUT_TEXT],
+            Kind.INPUT_AUDIO: last[Kind.INPUT_AUDIO] + last[Kind.OUTPUT_AUDIO] + heard,
+            Kind.INPUT_OTHER: last[Kind.INPUT_OTHER] + last[Kind.OUTPUT_OTHER],
+            Kind.OUTPUT_AUDIO: _tokens(self._voiced, VOICE_RATE),
+            Kind.THOUGHTS: last[Kind.THOUGHTS],
+        }
 
     # The speech and the model's turn.
 
@@ -484,7 +582,10 @@ class _Model(_Sessions):
         return True
 
     def _voices(self, data: bytes) -> None:
-        """A piece of its voice, in whole samples: what is cut within one waits for the next."""
+        """A piece of its voice, in whole samples: what is cut within one waits for the next. One
+        that is thrown away is paid for all the same."""
+        self._counted.clear()
+        self._voiced += len(data)
         if self._answers():
             data = self._half + data
             whole = len(data) - len(data) % _SAMPLE
@@ -561,9 +662,10 @@ class _Model(_Sessions):
             # The ears write down what the person says, when it has them.
             input_audio_transcription=types.AudioTranscriptionConfig() if automatic else None,
             output_audio_transcription=types.AudioTranscriptionConfig(),
-            # Without it, a session with sound ends after 15 minutes.
+            # Without it, a session with sound ends after 15 minutes. It bounds what a turn takes.
             context_window_compression=types.ContextWindowCompressionConfig(
-                sliding_window=types.SlidingWindow()
+                trigger_tokens=settings.context_trigger,
+                sliding_window=types.SlidingWindow(target_tokens=settings.context_target),
             ),
             session_resumption=types.SessionResumptionConfig(handle=self._handle),
             history_config=(
@@ -589,25 +691,32 @@ class _Model(_Sessions):
         if self._telling:
             await session.send_client_content(turns=self._telling, turn_complete=True)
         if self._judging and not self._waiting:
-            # The last session was lost with it. Its answer_wait begins again.
+            # The last session was lost with it. The turn waits, within its input_wait, which
+            # begins again.
+            self._counted.clear()
             await session.send_client_content(turns=_contents(self._unanswered), turn_complete=True)
             self._events.put_nowait(SpeechEnded())
 
     async def _send(self, session: AsyncSession) -> None:
         if self._activity:
             # The rest of a speech whose beginning another session heard.
-            await session.send_realtime_input(activity_start=types.ActivityStart())
+            await self._begin(session)
         while True:
             match await self._heard.get():
                 case _Activity.START:
                     self._activity = True
-                    await session.send_realtime_input(activity_start=types.ActivityStart())
+                    await self._begin(session)
                 case _Activity.END:
                     self._activity = False
                     await session.send_realtime_input(activity_end=types.ActivityEnd())
                     self._waiting -= 1
                 case pcm:
+                    self._sound += len(pcm)
                     await session.send_realtime_input(audio=_blob(pcm))
+
+    async def _begin(self, session: AsyncSession) -> None:
+        self._counted.clear()
+        await session.send_realtime_input(activity_start=types.ActivityStart())
 
     async def _said(self, session: AsyncSession, message: types.LiveServerMessage) -> None:
         update = message.session_resumption_update
@@ -616,6 +725,7 @@ class _Model(_Sessions):
         if message.voice_activity is not None:
             match message.voice_activity.voice_activity_type:
                 case types.VoiceActivityType.ACTIVITY_START:
+                    self._counted.clear()
                     self._started()
                 case types.VoiceActivityType.ACTIVITY_END:
                     self._ended()
@@ -655,8 +765,17 @@ class _Model(_Sessions):
             self._ends(Waits())
         elif ended and content.interaction_status is not types.InteractionStatus.IN_PROGRESS:
             self._ends(Finished())
+        if content.turn_complete:
+            # What came with the end was of the turn that it ended, counted already (_hear). A
+            # speech since, or more of the answer, is of another.
+            self._voiced = 0
+            if self._free.is_set():
+                self._counted.set()
+            else:
+                self._counted.clear()
 
     async def _called(self, session: AsyncSession, calls: Sequence[types.FunctionCall]) -> None:
+        self._counted.clear()
         for call in calls:
             # Not said to it by who speaks on over the answer in which it calls, nor in a speech
             # that is no more.
@@ -711,10 +830,11 @@ class _Ears(_Sessions):
         settings: GeminiSettings,
         client: genai.Client,
         conversation: Conversation,
+        used: Used,
         model: _Model,
     ) -> None:
         super().__init__(
-            settings, client, conversation, settings.transcriber, settings.transcriber_life
+            settings, client, conversation, used, settings.transcriber, settings.transcriber_life
         )
         self._model = model
         self._heard: asyncio.Queue[bytes] = asyncio.Queue()
@@ -798,6 +918,34 @@ async def _until_one_ends(*works: Coroutine[Any, Any, None]) -> None:
             task.cancel()
         # The errors of the others say nothing more, and asyncio would log them whole.
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _units(usage: types.UsageMetadata) -> dict[Kind, int]:
+    """What ``usage`` counts, by how Google charges for it: with the prompt, what its tools gave
+    the model; and beside the answer, what it thought. What Google does not break down, such as
+    the prompt's formatting, is of another kind. The words that it wrote down are in none of its
+    counts."""
+    prompt = [*(usage.prompt_tokens_details or []), *(usage.tool_use_prompt_tokens_details or [])]
+    prompted = (usage.prompt_token_count or 0) + (usage.tool_use_prompt_token_count or 0)
+    answer, answered = usage.response_tokens_details or [], usage.response_token_count or 0
+    units = {Kind.THOUGHTS: usage.thoughts_token_count or 0}
+    for text, audio, other, details, counted in (
+        (Kind.INPUT_TEXT, Kind.INPUT_AUDIO, Kind.INPUT_OTHER, prompt, prompted),
+        (Kind.OUTPUT_TEXT, Kind.OUTPUT_AUDIO, Kind.OUTPUT_OTHER, answer, answered),
+    ):
+        units[text] = _of(types.MediaModality.TEXT, details)
+        units[audio] = _of(types.MediaModality.AUDIO, details)
+        units[other] = max(0, counted - units[text] - units[audio])
+    return units
+
+
+def _of(modality: types.MediaModality, details: Sequence[types.ModalityTokenCount]) -> int:
+    return sum(each.token_count or 0 for each in details if each.modality is modality)
+
+
+def _tokens(sound: int, rate: int) -> int:
+    """What Google counts for ``sound`` bytes, at ``rate`` samples a second."""
+    return math.ceil(sound * _TOKENS_A_SECOND / (rate * _SAMPLE))
 
 
 def _blob(pcm: bytes) -> types.Blob:

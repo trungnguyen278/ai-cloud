@@ -3,11 +3,16 @@
 that ends a conversation, or forgets one that had not ended, writes its event in its
 transaction, to stand or fall with it (docs/decisions/0009-domain-events.md). A statement that
 holds more than one conversation holds them in the order of their identifiers first, or skips
-those that another holds, so that no two wait for each other."""
+those that another holds, so that no two wait for each other. What the conversations took of
+their models is each day's, and none of theirs
+(docs/decisions/0034-metering-and-the-daily-budget.md)."""
 
+import asyncio
+import hashlib
 from collections.abc import AsyncIterator, Collection
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
@@ -19,6 +24,7 @@ from sqlalchemy import (
     any_,
     bindparam,
     delete,
+    func,
     select,
     update,
 )
@@ -26,7 +32,8 @@ from sqlalchemy.dialects.postgresql import ARRAY, insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from ai_cloud.conversation.db.tables import OUTBOX, conversations
+from ai_cloud.conversation.db.tables import OUTBOX, conversations, model_use
+from ai_cloud.conversation.domain.budget import Kind, Line, Spending
 from ai_cloud.conversation.domain.events import ConversationEnded
 from ai_cloud.conversation.domain.model import Conversation
 
@@ -45,6 +52,9 @@ _COLUMNS = (
     conversations.c.end_reason,
 )
 _UNENDED = conversations.c.end_time.is_(None)
+# The advisory lock of the budget: a bigint, as PostgreSQL's locks are named by. Another of its
+# name would only wait for it.
+BUDGET_LOCK = int.from_bytes(hashlib.sha256(b"conversation.budget").digest()[:8], signed=True)
 
 
 class PostgresStore:
@@ -58,18 +68,24 @@ class PostgresStore:
 
 
 class BriefStore(PostgresStore):
-    """The store of a process that uses it twice in a conversation, as it begins and as it
-    ends: it keeps no connection between the two, since a conversation's agent has a process
-    of its own, and each would hold one of the database's
-    (docs/decisions/0032-the-agent-process.md, decision 6)."""
+    """The store of a process that uses it now and then in a conversation, as it begins, as each
+    turn was counted and as it ends: it keeps no connection between two uses, since a
+    conversation's agent has a process of its own, and each would hold one of the database's
+    (docs/decisions/0032-the-agent-process.md, decision 6). One transaction at a time, since each
+    lets go of the engine's connections as it ends."""
+
+    def __init__(self, engine: AsyncEngine) -> None:
+        super().__init__(engine)
+        self._one = asyncio.Lock()
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[PostgresTransaction]:
-        try:
-            async with super().transaction() as transaction:
-                yield transaction
-        finally:
-            await self._engine.dispose()
+        async with self._one:
+            try:
+                async with super().transaction() as transaction:
+                    yield transaction
+            finally:
+                await self._engine.dispose()
 
 
 class PostgresTransaction:
@@ -183,6 +199,55 @@ class PostgresTransaction:
         )
         swept = await self._db.execute(delete(conversations).where(conversations.c.id.in_(past)))
         return swept.rowcount
+
+    async def hold_budget(self) -> None:
+        # A statement of its own, so that what the transaction reads next sees what the one that
+        # it waited for wrote (drop_ins/adapters/postgres.py, switch). It goes with the
+        # transaction.
+        await self._db.execute(select(func.pg_advisory_xact_lock(BUDGET_LOCK)))
+
+    async def spending(self, day: date) -> Spending:
+        spent = await self._db.scalar(
+            select(func.sum(model_use.c.cost)).where(model_use.c.day == day)
+        )
+        under_way = await self._db.scalar(
+            select(func.count()).select_from(conversations).where(_UNENDED)
+        )
+        return Spending(spent or Decimal(0), under_way or 0)
+
+    async def record(self, day: date, lines: Collection[Line]) -> None:
+        given = insert(model_use).values(
+            [
+                {
+                    "day": day,
+                    "provider": line.provider,
+                    "model": line.model,
+                    "kind": line.kind.value,
+                    "estimated": line.estimated,
+                    "units": line.units,
+                    "cost": line.cost,
+                }
+                for line in lines
+            ]
+        )
+        await self._db.execute(
+            given.on_conflict_do_update(
+                index_elements=list(model_use.primary_key.columns),
+                set_={
+                    "units": model_use.c.units + given.excluded.units,
+                    "cost": model_use.c.cost + given.excluded.cost,
+                },
+            )
+        )
+
+    async def lines(self, day: date) -> list[Line]:
+        rows = await self._db.execute(
+            select(model_use).where(model_use.c.day == day).order_by(*model_use.primary_key.columns)
+        )
+        return [
+            Line(row.provider, row.model, Kind(row.kind), row.units, row.cost, row.estimated)
+            for row in rows
+        ]
 
     async def _forget(
         self, *which: ColumnElement[bool], skip_locked: bool = False

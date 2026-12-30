@@ -1,6 +1,6 @@
 # Providers: what is free, as of 2026-10-28
 
-The cloud's chains of providers ([ADR-0003](decisions/0003-conversation-pipeline.md)) take free tiers first: one key of the owner's per provider, never a pool of keys. Free tiers change often: two providers below ended theirs in 2026. This list is checked again every three months, and before a provider joins a chain, against its own pages.
+The cloud's chains of providers ([ADR-0003](decisions/0003-conversation-pipeline.md)) take free tiers first: one key of the owner's per provider, never a pool of keys. Free tiers change often: two providers below ended theirs in 2026. This list is checked again every three months, and before a provider joins a chain, against its own pages; and with it the prices that the day's budget is counted at, `[conversation.prices]` in `config/base.toml` ([ADR-0034](decisions/0034-metering-and-the-daily-budget.md)).
 
 - *Official*: from the provider's own page.
 - *Reported*: from third parties, to confirm on the provider's page before relying on it.
@@ -53,7 +53,7 @@ The cloud's chains of providers ([ADR-0003](decisions/0003-conversation-pipeline
 
 [ADR-0017](decisions/0017-voice-models.md) chooses the voice conversation's models and chains again, from the providers' pages of 2026-12-23, each model's id in configuration:
 
-1. **Realtime:** Gemini Live, `gemini-4-live` on the free tier and `gemini-live-1` on a paid project, through LiveKit's Google plugin; then the cascaded engine.
+1. **Realtime:** Gemini Live, `gemini-4-live` on the free tier and `gemini-live-1` on a paid project, by the cloud's own engine ([ADR-0033](decisions/0033-the-cloud-s-own-engine-over-gemini-live.md)); then the cascaded engine.
 2. **Recognition:** Gemini Transcribe Live, then Azure AI Speech's real-time recognition.
 3. **Language model:** Gemini 3.5 Flash-Lite, then Gemini Helium, then Groq's `openai/gpt-oss-120b`.
 4. **Synthesis:** Gemini 3.8 Flash-Lite TTS, then Azure's neural voices. The robot keeps one voice where it can: a change of provider changes the voice, so the chain prefers the same voice's provider first.

@@ -118,8 +118,9 @@ async def test_the_end_of_a_long_speech_is_said_back() -> None:
     assert loud(voice.pcm) == pytest.approx(2, abs=0.1)
 
 
-@pytest.mark.parametrize("cut", ["interrupt", "drop"])
-async def test_an_answer_cut_short_is_told_no_more(cut: str) -> None:
+@pytest.mark.parametrize(("cut", "ends"), [("interrupt", []), ("drop", [Finished()])])
+async def test_an_answer_cut_short_is_told_no_more(cut: str, ends: list[SpeechEvent]) -> None:
+    """But for its end, of a speech that is dropped: it may be of the answer to one before."""
     echo = engine()
     await hear(echo, tone(1) + silence(1))
     if cut == "interrupt":
@@ -127,7 +128,7 @@ async def test_an_answer_cut_short_is_told_no_more(cut: str) -> None:
     else:
         await echo.drop()
     # Of the speech it still tells, which was heard whatever its answer became.
-    assert await told(echo) == [SpeechStarted(), SpeechEnded(), NO_WORDS]
+    assert await told(echo) == [SpeechStarted(), SpeechEnded(), NO_WORDS, *ends]
     await hear(echo, tone(1) + silence(1))
     assert Voice(tone(1)) in await told(echo)
 
