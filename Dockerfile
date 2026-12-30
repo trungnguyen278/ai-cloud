@@ -13,7 +13,7 @@
 FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
 
 # The Python of .python-version, which a test holds this to.
-FROM python:3.14.11-slim-trixie@sha256:f184ac0582d6fbb935f7398493e0e2dc0a378afb0ee0ce9fe9cf42529e419f76 AS build
+FROM python:3.14.11-slim-trixie@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0 AS build
 COPY --from=uv /uv /bin/uv
 # Bytecode compiled once, here, rather than by each process as it starts; files copied out of
 # the cache that the build mounts; no development dependencies; the image's own Python.
@@ -33,7 +33,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # against its source when imported.
 RUN python -m compileall -q --invalidation-mode checked-hash src
 
-FROM python:3.14.11-slim-trixie@sha256:f184ac0582d6fbb935f7398493e0e2dc0a378afb0ee0ce9fe9cf42529e419f76
+FROM python:3.14.11-slim-trixie@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0
 # A user of its own, as uv's example makes one; the files stay root's, so it changes none.
 RUN groupadd --system --gid 999 ai-cloud \
     && useradd --system --gid 999 --uid 999 --no-create-home --shell /usr/sbin/nologin ai-cloud
