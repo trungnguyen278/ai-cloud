@@ -28,7 +28,7 @@
 5. **A room closes once its device left it,** or `leave_timeout`, 2 seconds, after its conversation's end: the device has heard of the end by then, and does not take the room's closing for a loss.
    - The worker does it after each end. Checking the device's session, by which the end reaches it, is a consumer of its own, `conversation.session_checks`, and closing the room another, `conversation.room_closings`: a wait for one device then holds back no other's end.
    - The agent does it, without joining, for a room whose conversation ended before it came. A room whose conversation the cloud does not hold, it closes at once. LiveKit made each after its opening gave it up, and would keep it for its `empty_timeout`, 5 minutes.
-6. **It holds no database connection while a conversation runs.** It reads the row as it begins, and writes the end: each conversation has its own process, so each would hold a connection of its own for minutes. It uses no Redis: the end's event goes through the outbox.
+6. **It holds no database connection while a conversation runs.** It reads the row as it begins, writes what each turn took of the model ([ADR-0034](0034-metering-and-the-daily-budget.md), decision 5) and writes the end, each over a connection that it closes after: each conversation has its own process, so each would hold one of its own for minutes. It uses no Redis: the end's event goes through the outbox.
 7. **It runs beside the rest,** in `deploy/`, in a profile that is on once the deployment names a LiveKit server. It needs no port: LiveKit reaches it over the connection that it opened.
    - **It grows by copies:** each takes `[agent] max_conversations`, 10, the low end of LiveKit's 10 to 25, and LiveKit shares the conversations among them, on one machine or many. Its load is that count, and not the machine's CPU, LiveKit Agents' default: the api and the stores share the machine, and their work says nothing of what the agent can take. The count is scaled so that the last conversation reaches LiveKit's 0.7: as a plain share, the eighth of ten would never have been offered.
    - **Four processes wait ready** (`idle_processes`), the most that LiveKit Agents has by default. While the agent holds none, it takes each conversation that begins for a fourth of all that it can hold, until it counts one: a fifth in the same moment finds no agent.
@@ -71,7 +71,7 @@ The limits count LiveKit's larger figures, since this is the first minute of con
 - Negative / accepted trade-offs: while an update waits, no agent takes a new conversation: its device gives it up by itself. A home's own cloud, updated when its owner likes, can take that.
 - Negative / accepted trade-offs: past ten conversations at once, the eleventh finds no agent, until another copy runs.
 - Negative / accepted trade-offs: a room whose device left without a word keeps its agent until LiveKit closes it, 20 seconds later (`departure_timeout`), as the device may come back.
-- Follow-up: the metering of what the models take, with its daily budget.
+- Follow-up: none left. What the models take is metered against a daily budget by [ADR-0034](0034-metering-and-the-daily-budget.md).
 
 ## References
 

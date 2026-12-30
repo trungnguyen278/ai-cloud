@@ -21,7 +21,7 @@ The cloud runs on one machine that the owner has, under Docker Compose, and the 
 - **The image** is the repository's [Dockerfile](../Dockerfile): one image for every role, which runs as a user of its own, with no capability and no new privilege: its code and configuration stay root's, so it changes neither.
 - **Nothing can change its own files:** each service runs on a read-only file system, and writes only to a small `tmpfs` that runs no program, or to PostgreSQL's volume: the cloud's `/tmp`, PostgreSQL's `/run/postgresql` for its socket. Redis writes nothing ([ADR-0018](../docs/decisions/0018-deployment-hardening.md)).
 - **Each image** is pinned by its version and its digest. Dependabot proposes each new release as a pull request once it is a week old ([.github/dependabot.yml](../.github/dependabot.yml)), but no new major of PostgreSQL or Redis, which is upgraded by hand.
-- **`ai-cloud health api`** asks the api for `/health` as one of the names that it serves, since the api answers `400` to any other. **`ai-cloud health worker`** reads how old the worker's heartbeat is, a file in its `/tmp` that it renews while it runs: older than `[worker] heartbeat_timeout`, 30 s, fails it. **`ai-cloud health agent`** asks the agent's process, on its container's loopback, whether it is registered with LiveKit, which it is to be sent any conversation. Each exits with `1` when it fails.
+- **`ai-cloud health api`** asks the api for `/health` as one of the names that it serves, since the api answers `400` to any other. **`ai-cloud health worker`** reads how old the worker's heartbeat is, a file in its `/tmp` that it renews while it runs: older than `[worker] heartbeat_timeout`, 30 s, fails it. **`ai-cloud health agent`** asks the agent's process, on its container's loopback, whether it is registered with LiveKit, which it is to be sent any conversation; and it says what the day took of the budget ([The model](#the-model)). Each exits with `1` when it fails.
 - **Logs** stay with Docker, rotated: 100 MB a container, compressed (Docker's `local` driver).
 
 ## The names
@@ -104,7 +104,15 @@ The agent answers with Gemini Live, by a key of the Gemini API ([ADR-0033](../do
 2. `rm -f deploy/secrets/gemini_api_key`, if there is one to replace, then `sh deploy/secrets.sh`, which asks for it.
 3. `docker compose -f deploy/compose.production.yaml up -d --wait --force-recreate agent`, once its conversations ended, as Upgrading says: the agent reads the key as it starts.
 
-`[conversation.gemini]` holds the model, its voice, its instructions and its waits, which `deploy/local.toml` can change; `[conversation] engine = "echo"` keeps the echo with a key there.
+`[conversation.gemini]` holds the model, its voice, its instructions and its waits, which `deploy/local.toml` can change; `[conversation] engine = "echo"` keeps the echo with a key there. A model of another name needs its prices too, `[conversation.prices]`.
+
+**What it costs** is counted at each turn, against the day's budget for the whole cloud ([ADR-0034](../docs/decisions/0034-metering-and-the-daily-budget.md)). Past it, a device that asks for a conversation is told `limit_reached`, and those under way end so.
+
+- **The day's use:** `docker compose -f deploy/compose.production.yaml exec agent ai-cloud health agent`, the agent's own check: what the day took and what is left, in dollars, and each model's tokens by kind. `estimated` marks the tokens of turns that were cut, which Google did not count and the cloud reckons, rather too many than too few. Each conversation needs $0.10 left to open (`[conversation.budget] hold`), so the day can have some left and refuse every one. The agent's log says how the day stands at the end of each conversation, `the day's use of the models`, and warns when the budget ends one; the api's, when it refuses one.
+- **Choose the budget before the key is a paid one:** `[conversation.budget] daily`, in US dollars at Google's list prices, in `deploy/local.toml`; then recreate the api and the agent, which both read it as they start. As shipped it is 5. On the free tier nothing is charged, and it is counted all the same.
+- **A day begins** at midnight in California, as Google's own do.
+- **A second guard** for a paid key is Google's own spend cap, by the month, in AI Studio.
+- **`the use of a conversation's models was not recorded`** in the agent's log means that PostgreSQL did not take it, even at the conversation's end: the line has its units, `lost`, which are in no total, and which nothing adds later. The day can take that much more than `daily`, some $0.30 for a conversation at most; Google's own figures, in AI Studio, have it.
 
 ## Upgrading
 

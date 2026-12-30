@@ -9,7 +9,8 @@ gives it. The worker serves nothing: it renews a file's time while its tasks run
 liveness command does with ``touch`` ("Configure Liveness, Readiness and Startup Probes",
 kubernetes.io, 2026-12-23). The agent's check asks LiveKit Agents, which answers for it. A check
 that passes may still have something to say of its process, which its container's state keeps
-(``docker inspect``)."""
+(``docker inspect``): the agent's, what the models took of the day's budget
+(docs/decisions/0034-metering-and-the-daily-budget.md, decision 6)."""
 
 import asyncio
 import http.client
@@ -21,11 +22,14 @@ from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 
-from ai_cloud.conversation.api import NO_MODEL, model_key
+from ai_cloud.conversation.api import NO_MODEL, model_key, use_of_the_day
 from ai_cloud.entry.hosts import addresses, names
 from ai_cloud.entry.settings import CloudSettings
+from ai_cloud.shared.database import DATABASE_URL_ENV, create_engine
+from ai_cloud.shared.secrets import read_secret
 
 PATH = "/health"
+APPLICATION_NAME = "ai-cloud health"  # how its connection appears in PostgreSQL
 
 # The worker's heartbeat, in the directory that Python's tempfile takes: /tmp in the
 # container, a tmpfs of its own (deploy/compose.production.yaml).
@@ -72,10 +76,27 @@ def check_worker(
 def check_agent(settings: CloudSettings) -> str | None:
     """Return once the agent answers ``200``: it is registered with LiveKit, or lost it less
     than 30 seconds ago (LiveKit Agents' health check, worker.py, 1.9.7); ``Unhealthy``
-    otherwise. An agent without a model works, as it can: this says so."""
+    otherwise. An agent without a model works, as it can: this says so. Of one that has a model,
+    it says what the models took of the day's budget; or that it could not tell, which is
+    PostgreSQL's to answer for, and not the agent's."""
     agent = settings.agent
+    due = time.monotonic() + agent.health_timeout
     _ask("agent", agent.host, agent.port, "/", agent.health_timeout, {})
-    return NO_MODEL if model_key(settings.conversation) is None else None
+    if model_key(settings.conversation) is None:
+        return NO_MODEL
+    try:
+        return asyncio.run(_use_of_the_day(settings, due - time.monotonic()))
+    except Exception as error:
+        return f"the day's use of the models cannot be read: {type(error).__name__}"
+
+
+async def _use_of_the_day(settings: CloudSettings, timeout: float) -> str:
+    engine = create_engine(read_secret(DATABASE_URL_ENV), settings.database, APPLICATION_NAME)
+    try:
+        async with asyncio.timeout(timeout):
+            return await use_of_the_day(settings.conversation, engine)
+    finally:
+        await engine.dispose()
 
 
 # Each process's check, by the role that ``ai-cloud health`` names: what it has to say of one

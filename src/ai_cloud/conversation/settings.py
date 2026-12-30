@@ -4,6 +4,7 @@ docs/decisions/0031-conversations.md, docs/decisions/0032-the-agent-process.md).
 
 from collections.abc import Mapping
 from typing import Annotated, Literal, Self
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, field_validator, model_validator
 
@@ -81,6 +82,9 @@ class GeminiSettings(Settings):
     # Seconds a session may take to open, and Google to answer its close.
     connect_timeout: Annotated[float, Field(gt=0)]
     close_timeout: Annotated[float, Field(gt=0)]
+    # Seconds that the model has to tell what the turn under way took, as the conversation ends and
+    # the engine stops it.
+    count_timeout: Annotated[float, Field(gt=0)]
     # Seconds that a session is held for it to have lasted; the sessions that fail with none
     # between them that lasted, as the conversation ends; and the seconds before the one that
     # follows a session that did not last, which double each time, up to retry_delay_max.
@@ -90,6 +94,10 @@ class GeminiSettings(Settings):
     retry_delay_max: Annotated[float, Field(ge=0)]
     # Seconds before Google closes a session at which it is left, though something is under way.
     leave_margin: Annotated[float, Field(ge=0)]
+    # Tokens of what was said that a session holds, past which it forgets the oldest of them;
+    # and those that it then keeps. Google charges each turn for all that its session holds.
+    context_trigger: Annotated[int, Field(gt=0)]
+    context_target: Annotated[int, Field(gt=0)]
 
     @field_validator("instructions")
     @classmethod
@@ -99,6 +107,47 @@ class GeminiSettings(Settings):
         except LookupError, ValueError:
             raise ValueError("may name {languages} and {now} alone, and {{ and }}") from None
         return value
+
+    @model_validator(mode="after")
+    def _forgets_down_to_less(self) -> Self:
+        if self.context_target >= self.context_trigger:
+            raise ValueError("context_target must be less than context_trigger")
+        return self
+
+
+class BudgetSettings(Settings):
+    # What the conversations of a day may take of their models, for the whole cloud
+    # (docs/decisions/0034-metering-and-the-daily-budget.md).
+    #
+    # In US dollars, at [conversation.prices]: what a day may cost; and what one turn of a
+    # conversation costs at most, which each conversation under way holds of it.
+    daily: Annotated[float, Field(gt=0)]
+    hold: Annotated[float, Field(gt=0)]
+    # Whose midnight a day begins at, by its name in tzdata.
+    zone: str
+
+    @field_validator("zone")
+    @classmethod
+    def _zone_is_known(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except ZoneInfoNotFoundError, ValueError, OSError:
+            raise ValueError("must be a time zone that the cloud's tzdata has") from None
+        return value
+
+    @model_validator(mode="after")
+    def _a_day_has_room_for_a_turn(self) -> Self:
+        if self.daily < self.hold:
+            raise ValueError("daily must be hold at least, or no conversation ever opens")
+        return self
+
+
+class PriceSettings(Settings):
+    # What a model costs, in US dollars for a million tokens of each kind.
+    input_text: Annotated[float, Field(ge=0)]
+    input_audio: Annotated[float, Field(ge=0)]
+    output_text: Annotated[float, Field(ge=0)]
+    output_audio: Annotated[float, Field(ge=0)]
 
 
 class ConversationSettings(Settings):
@@ -138,12 +187,29 @@ class ConversationSettings(Settings):
     room: RoomSettings
     gemini: GeminiSettings
     echo: EchoSettings
+    budget: BudgetSettings
+    # By the model's name.
+    prices: dict[str, PriceSettings]
 
     @model_validator(mode="after")
     def _rooms_open_within_their_opening_time(self) -> Self:
         if self.opening_time <= self.open_timeout:
             # Otherwise the sweep would end a conversation whose room is still being made.
             raise ValueError("opening_time must be longer than open_timeout")
+        return self
+
+    @model_validator(mode="after")
+    def _each_model_has_a_price(self) -> Self:
+        gemini = self.gemini
+        for name in ("model", "transcriber"):
+            if getattr(gemini, name) not in self.prices:
+                # What it takes would count for nothing.
+                raise ValueError(f"prices must have a table of gemini.{name}'s name")
+        prices = self.prices[gemini.model]
+        dearest = max(prices.input_text, prices.input_audio)
+        if self.budget.hold * 1_000_000 < gemini.context_trigger * dearest:
+            # Otherwise the day could take more than daily.
+            raise ValueError("budget.hold must pay for gemini.context_trigger tokens of input")
         return self
 
 

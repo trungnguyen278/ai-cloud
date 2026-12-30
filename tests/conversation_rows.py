@@ -19,6 +19,12 @@ from ai_cloud.conversation.domain.model import Conversation
 REGISTERED = datetime(2026, 12, 27, 8, 0, tzinfo=UTC)
 
 
+def zone_of_another_day() -> str:
+    """A time zone whose day is not UTC's now, whatever the hour: what the budget's day is taken
+    from shows in it. One is 14 hours ahead, and the other 11 behind."""
+    return "Pacific/Kiritimati" if datetime.now(UTC).hour >= 10 else "Pacific/Pago_Pago"
+
+
 async def added(
     store: PostgresStore,
     device_id: UUID | None = None,

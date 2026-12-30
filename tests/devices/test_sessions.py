@@ -1595,7 +1595,9 @@ REPLAYED = {
     ),
     "resume-older-version.json": HERE + "test_the_resume_older_version_example_runs_as_it_says",
     "resume-older-drop-in.json": HERE + "test_the_resume_older_drop_in_example_runs_as_it_says",
+    "room-closed.json": HERE + "test_the_examples_of_turns_run_as_they_say",
     "takeover.json": HERE + "test_the_takeover_example_runs_as_it_says",
+    "turns.json": HERE + "test_the_examples_of_turns_run_as_they_say",
     "update.json": HERE + "test_the_update_example_runs_as_it_says",
     "update-hello.json": HERE + "test_the_update_hello_example_runs_as_it_says",
     "update-requests.json": HERE + "test_the_update_requests_example_runs_as_it_says",
@@ -1608,8 +1610,8 @@ REPLAYED = {
 # The examples whose parts the cloud does not take, and why.
 LEFT_OUT = {
     "reminder.json": (
-        "The cloud opens no conversation of its own, and keeps no budget, yet: they come with "
-        "the reminders and the metering (docs/decisions/0003-conversation-pipeline.md)."
+        "The cloud opens no conversation of its own: that comes with the reminders "
+        "(docs/decisions/0003-conversation-pipeline.md)."
     ),
     "session.json": (
         "The cloud makes no MCP calls and takes no events: they come with the modules that "
@@ -4572,6 +4574,40 @@ async def test_the_conversation_example_runs_as_it_says() -> None:
     channel.say(run.device(12))
     channel.say(run.device(24))
     await until(lambda: conversations.kept == [(opening.device_id, conversation, "idle")])
+    assert session.conversation is None
+    channel.gone()
+    await serving
+    assert channel.sent.empty()
+
+
+@pytest.mark.parametrize(
+    ("name", "call", "end"),
+    [
+        pytest.param("turns.json", 11, 21, id="turns.json"),
+        pytest.param("room-closed.json", None, 9, id="room-closed.json"),
+    ],
+)
+async def test_the_examples_of_turns_run_as_they_say(name: str, call: int | None, end: int) -> None:
+    """The cloud link's examples of how turns close, and of a room that closes before the
+    conversation's end came: their control channel's part, whose conversation the agent ends. The
+    room's part is the agent's (tests/conversation/test_agent.py)."""
+    run = Example(name)
+    store, conversations = Store(), Conversations()
+    conversations.answer = opened_as(run, 3)
+    replica = links(store, conversations=conversations)
+    channel = Channel()
+    serving = asyncio.create_task(replica.serve(channel, held(store)))  # type: ignore[arg-type]
+    channel.say(run.device(0))
+    run.check(await channel.hear(), 1)
+    channel.say(run.device(2))
+    run.check(await channel.hear(), 3)
+    session = session_of(replica, channel)
+    if call is not None:
+        session._send(run.cloud(call))
+        run.check(await channel.hear(), call)
+        channel.say(run.device(call + 1))
+    session.end_conversation(UUID(run.device(2)["conversation"]), run.cloud(end)["reason"])
+    run.check(await channel.hear(), end)
     assert session.conversation is None
     channel.gone()
     await serving

@@ -401,3 +401,25 @@ async def test_the_agent_s_store_keeps_no_connection_between_its_uses(cloud, fai
         assert await why(cloud, conversation) is None
     finally:
         await engine.dispose()
+
+
+async def test_the_agent_s_store_makes_one_transaction_at_a_time(cloud) -> None:
+    """A turn is counted as its conversation ends: the end of either would let go of the other's
+    connection, too."""
+    engine = create_engine(cloud.database, cloud.settings.database, "ai-cloud tests")
+    store = BriefStore(engine)
+    under_way = 0
+
+    async def use() -> None:
+        nonlocal under_way
+        async with store.transaction() as transaction:
+            under_way += 1
+            assert under_way == 1
+            await transaction.conversation(uuid.uuid7())
+            under_way -= 1
+
+    try:
+        async with asyncio.timeout(5):
+            await asyncio.gather(*(use() for _ in range(5)))
+    finally:
+        await engine.dispose()

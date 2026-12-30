@@ -11,8 +11,10 @@ from collections.abc import Collection
 from datetime import UTC, datetime
 from uuid import UUID
 
+from ai_cloud.conversation.domain.budget import Budget
 from ai_cloud.conversation.domain.model import Conversation
 from ai_cloud.conversation.ports import Registrations, Rooms, Store
+from ai_cloud.conversation.service.metering import standing
 from ai_cloud.devices.api import Code, EndReason, Held, Opened, Refused, Requested, device_identity
 
 log = logging.getLogger(__name__)
@@ -34,12 +36,14 @@ class Conversations:
         rooms: Rooms | None,
         *,
         agent: str,
+        budget: Budget,
         open_timeout: float,
     ) -> None:
         self._store = store
         self._registrations = registrations
         self._rooms = rooms
         self._agent = agent
+        self._budget = budget
         self._open_timeout = open_timeout
         # The endings of the openings that ran out of time.
         self._forsaking: set[asyncio.Task[None]] = set()
@@ -57,8 +61,10 @@ class Conversations:
         wherever it was. A room that LiveKit makes later still, the agent closes, as it finds
         that its conversation ended (docs/decisions/0032-the-agent-process.md, decision 5).
         Refused ``unavailable`` without a server, when the identifier is taken, when the
-        device left its home, or when the room does not open in time; the store's failure,
-        the caller's."""
+        device left its home, or when the room does not open in time, and ``limit_reached``
+        when the day's budget has no room for it, with the seconds to the next day if nothing
+        can open before (docs/decisions/0034-metering-and-the-daily-budget.md, decision 4);
+        the store's failure, the caller's."""
         if self._rooms is None:
             return Refused(Code.UNAVAILABLE)
         conversation = Conversation(
@@ -93,11 +99,20 @@ class Conversations:
     async def _open(self, conversation: Conversation, rooms: Rooms) -> Opened | Refused:
         """Keep ``conversation``, then open its room, while its device is in its home."""
         about = _about(conversation)
+        opened = conversation.create_time
+        day = self._budget.day(opened)
         async with self._store.transaction() as store:
-            await store.end_current(
-                conversation.device_id, EndReason.ERROR, conversation.create_time
+            await store.hold_budget()
+            await store.end_current(conversation.device_id, EndReason.ERROR, opened)
+            spending = await store.spending(day)
+            admitted = self._budget.admits(spending)
+            added = admitted and await store.add(conversation)
+        if not admitted:
+            log.warning(
+                "a conversation was refused: the day's budget has no room for it",
+                extra={**about, **standing(self._budget, day, spending)},
             )
-            added = await store.add(conversation)
+            return Refused(Code.LIMIT_REACHED, self._budget.wait(spending, opened))
         if not added:
             log.warning(
                 "a conversation was not kept: its identifier is taken, or its device is in"

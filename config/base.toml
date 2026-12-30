@@ -506,9 +506,10 @@ opening_time = 60
 # the cloud does (platform/protocols/cloud/README.md, Ending).
 ended_retention = 3600
 # Seconds the cloud waits for the device to leave the room of a conversation that ended, before
-# it closes the room: the end comes to the device on its control channel, and one whose room
-# closes first takes its media for lost. Two, for a hint through Redis, a look at the database
-# and a message to the device, each a fraction of one; past them, its channel is down.
+# it closes the room: the end comes to the device on its control channel, and one of the cloud
+# link 3.18 or before, whose room closes first, takes its media for lost. Two, the link's
+# close_delay: for a hint through Redis, a look at the database and a message to the device, each
+# a fraction of one; past them, its channel is down.
 leave_timeout = 2
 # Seconds between two looks at whether it left, as [drop_ins] join_poll_interval.
 leave_poll_interval = 0.25
@@ -556,7 +557,9 @@ model = "gemini-4-live"
 transcriber = "gemini-transcribe-live-1"
 # What finds where each speech begins and ends. automatic: the model, which says so in its
 # voiceActivity messages. manual: the transcriber, for a model that sends none before its answer,
-# or that cuts Vietnamese short.
+# or that cuts Vietnamese short. Not manual with a paid key, before the live test has shown that
+# the transcriber tells what it takes: the day's budget sees nothing of it otherwise, and its hold
+# covers a turn of the model alone (docs/decisions/0034-metering-and-the-daily-budget.md).
 detection = "automatic"
 # Seconds of silence that end a speech, for the automatic detection: Google's default, of the
 # half to 0.8 of a second that it recommends (Capabilities, Automatic activity detection).
@@ -599,6 +602,13 @@ connect_timeout = 5
 # the person's words wait for them at a GoAway, and the agent as the conversation ends. An answer
 # takes one round trip; websockets would wait 10 (websockets 17.4, asyncio/client.py).
 close_timeout = 1
+# Seconds that the model has to end the turn under way, once the engine told it to stop as the
+# conversation ended: Google tells what a turn took with its end alone, and a goodbye is always in
+# one. Nobody waits for it. In what others recorded of gemini-3.8-live, the count came 0.02 to 0.31
+# seconds after the stop, 15 times of 15 (chrislazar25/stopbench, October 2026). Past them the turn
+# is estimated (docs/decisions/0034-metering-and-the-daily-budget.md, decision 1). Less than
+# engine_timeout.
+count_timeout = 0.5
 # Seconds that a session is held for it to have lasted: one that did makes up for those that failed
 # before it. A minute, over which Google counts the free tier's quota (Rate limits).
 lasting = 60
@@ -615,6 +625,12 @@ retry_delay_max = 8
 # answers: Google says how long is left in its GoAway, and the session is left at once when nothing
 # is under way.
 leave_margin = 1
+# Tokens of what was said past which a session forgets the oldest of them, and those that it then
+# keeps: Google's own example of a bound on what a turn costs, since it charges each for all that
+# the session holds (Best practices, Pricing and billing). A quarter of an hour of sound, the
+# longest that a robot converses, is 22,500 of them, at 25 a second (the same guide).
+context_trigger = 25000
+context_target = 8000
 
 [conversation.gemini.language_codes]
 # Google's code of each language that a device may name, by its primary subtag: as the guide lists
@@ -645,6 +661,39 @@ shortest = 0.3
 longest = 30
 # Seconds from the end of a speech to its answer, at most: it has nothing to wait for.
 answer_wait = 1
+
+[conversation.budget]
+# What the conversations of a day may take of their models, for the whole cloud
+# (docs/decisions/0034-metering-and-the-daily-budget.md). Past it a device that asks for one is
+# told limit_reached, and one under way ends so once it said its answer. On Google's free tier it
+# takes nothing, and is counted all the same.
+#
+# In US dollars, at [conversation.prices]. Five are some 85 conversations of two minutes, or nearly
+# 3 of a quarter of an hour, as the decision reckons. To be chosen by who pays, before the key is a
+# paid one.
+daily = 5
+# What one turn costs at most, which each conversation under way holds of the day's: all that a
+# session can hold, context_trigger, as sound, 0.075, and an answer of more than a minute.
+hold = 0.1
+# Whose midnight a day begins at: Google's own, for its quotas (Rate limits, "reset at midnight
+# Pacific time", read 2026-12-30) and in its bills.
+zone = "America/Los_Angeles"
+
+[conversation.prices.gemini-4-live]
+# What each model costs, in US dollars for a million tokens, by its name: Google's prices of the
+# paid tier (Gemini Developer API pricing, Standard, read 2026-12-30). Another model needs a table
+# of its own.
+input_text = 0.75
+input_audio = 3
+output_text = 4.5
+output_audio = 12
+
+[conversation.prices.gemini-transcribe-live-1]
+# It hears sound, and answers text: the two that it has no price for are as those.
+input_text = 2.5
+input_audio = 2.5
+output_text = 15
+output_audio = 15
 
 [conversation.sweeps]
 # Seconds between two of each of the worker's sweeps of the conversations.

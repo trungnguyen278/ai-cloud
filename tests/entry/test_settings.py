@@ -149,3 +149,54 @@ def test_a_conversation_has_the_time_to_say_that_it_ended(make_settings: Any) ->
     assert make_settings(agent={"stop_timeout": 15.5}).agent.stop_timeout == 15.5
     with pytest.raises(ConfigError, match=r"agent\.stop_timeout: .* greater than 15"):
         make_settings(agent={"stop_timeout": 15})
+
+
+@pytest.mark.parametrize("target", [25000, 30000])
+def test_a_session_of_gemini_forgets_down_to_less_than_it_holds(
+    make_settings: Any, target: int
+) -> None:
+    """Google: a sliding window's target is to be less than what triggers it."""
+    context = {"context_trigger": 25000, "context_target": 24999}
+    make_settings(conversation={"gemini": context})
+    with pytest.raises(ConfigError, match="context_target must be less than context_trigger"):
+        make_settings(conversation={"gemini": context | {"context_target": target}})
+
+
+@pytest.mark.parametrize("zone", ["Mars/Olympus", "", "../etc", "/etc/localtime"])
+def test_a_day_begins_in_a_zone_that_the_cloud_knows(make_settings: Any, zone: str) -> None:
+    budget = make_settings(conversation={"budget": {"zone": "UTC"}}).conversation.budget
+    assert budget.zone == "UTC"
+    with pytest.raises(ConfigError, match=r"conversation\.budget\.zone: .* a time zone"):
+        make_settings(conversation={"budget": {"zone": zone}})
+
+
+def test_a_day_has_room_for_a_conversation(make_settings: Any) -> None:
+    make_settings(conversation={"budget": {"daily": 0.1, "hold": 0.1}})
+    with pytest.raises(ConfigError, match="daily must be hold at least"):
+        make_settings(conversation={"budget": {"daily": 0.09, "hold": 0.1}})
+
+
+@pytest.mark.parametrize("name", ["model", "transcriber"])
+def test_each_model_has_a_price(make_settings: Any, name: str) -> None:
+    """What one without a price takes would count for nothing, and no budget would end it."""
+    with pytest.raises(ConfigError, match=rf"a table of gemini\.{name}'s name"):
+        make_settings(conversation={"gemini": {name: "gemini-5-live"}})
+    price = {"input_text": 1, "input_audio": 1, "output_text": 1, "output_audio": 1}
+    settings = make_settings(
+        conversation={"gemini": {name: "gemini-5-live"}, "prices": {"gemini-5-live": price}}
+    )
+    assert settings.conversation.prices["gemini-5-live"].input_text == 1
+
+
+@pytest.mark.parametrize("dearer", ["input_text", "input_audio"])
+def test_a_hold_pays_for_all_that_a_session_can_hold(make_settings: Any, dearer: str) -> None:
+    """Or a day could take more than daily: a turn costs all that its session holds."""
+    price = {"input_text": 1, "input_audio": 1, "output_text": 0, "output_audio": 0, dearer: 4}
+
+    def conversation(hold: float) -> dict[str, Any]:
+        gemini = {"model": "gemini-5-live", "context_trigger": 25000}
+        return {"gemini": gemini, "prices": {"gemini-5-live": price}, "budget": {"hold": hold}}
+
+    assert make_settings(conversation=conversation(0.1)).conversation.budget.hold == 0.1
+    with pytest.raises(ConfigError, match=r"hold must pay for gemini\.context_trigger tokens"):
+        make_settings(conversation=conversation(0.099))

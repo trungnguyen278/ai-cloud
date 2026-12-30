@@ -33,6 +33,7 @@ from gemini import (
     live_api,
     resumes,
     said,
+    used,
     voice,
     waits,
     wrote,
@@ -43,6 +44,7 @@ from pydantic import ValidationError
 from ai_cloud.conversation import agent
 from ai_cloud.conversation.adapters.echo import EchoEngine
 from ai_cloud.conversation.adapters.gemini import GeminiEngine, GeminiFailed
+from ai_cloud.conversation.domain.budget import Kind, Use
 from ai_cloud.conversation.domain.model import Conversation
 from ai_cloud.conversation.domain.speech import (
     Finished,
@@ -71,6 +73,7 @@ KEY = "a-key-of-the-tests"
 PCM = bytes(range(256)) * 10
 SPEECH = (activity("START"), activity("END"))
 STARTED, ENDED = SpeechStarted(), SpeechEnded()
+MODEL = "gemini-4-live"
 TRANSCRIBER = "gemini-transcribe-live-1"
 STOP = {"clientContent": {"turnComplete": False}}
 # The loop's own, though a test has the engine's pauses take no time.
@@ -93,11 +96,12 @@ def asked(*lines: tuple[str, str]) -> dict[str, Any]:
 
 
 class Talk:
-    """A conversation that the engine holds, and what it told of it."""
+    """A conversation that the engine holds, and what it told of it, and of its ``uses``."""
 
-    def __init__(self, api: LiveApi, engine: GeminiEngine) -> None:
+    def __init__(self, api: LiveApi, engine: GeminiEngine, uses: list[Use]) -> None:
         self.api = api
         self.engine = engine
+        self.uses = uses
         self.events: asyncio.Queue[SpeechEvent] = asyncio.Queue()
         self.listening = asyncio.create_task(self._listen())
         # Clear while its agent is behind with what it told.
@@ -109,6 +113,22 @@ class Talk:
         async for event in self.engine.events():
             self.events.put_nowait(event)
             await self.reading.wait()
+
+    def took(self, *, estimated: bool = False) -> list[tuple[str, dict[Kind, int]]]:
+        """The model of each use, and what Google counted of it, or what the engine estimated."""
+        assert all(each.provider == "google" for each in self.uses)
+        return [
+            (each.model, {kind: units for kind, units in each.units.items() if units})
+            for each in self.uses
+            if each.estimated is estimated
+        ]
+
+    async def hears(self, session: Session, seconds: float) -> None:
+        """The person makes a sound of ``seconds``, which ``session`` was given."""
+        sound = b"\1\0" * round(seconds * self.engine.hearing_rate)
+        before = session.sound
+        await self.engine.hear(sound)
+        await session.heard(before + sound)
 
     async def next(self) -> SpeechEvent:
         async with asyncio.timeout(SOON):
@@ -161,12 +181,14 @@ def conversation(*languages: str, time_zone: str = "Asia/Ho_Chi_Minh") -> Conver
 async def talk(
     api: LiveApi, *languages: str, time_zone: str = "Asia/Ho_Chi_Minh", **changes: Any
 ) -> AsyncIterator[Talk]:
-    """A conversation with the engine as shipped, but for ``changes``, and with no wait between
-    two sessions."""
+    """A conversation with the engine as shipped, but for ``changes``, with no wait between two
+    sessions, and hardly any for the count of the turn that it leaves."""
     settings = GeminiSettings.model_validate(
-        {**SHIPPED, "url": api.url, "retry_delay": 0} | changes
+        {**SHIPPED, "url": api.url, "retry_delay": 0, "count_timeout": 0.01} | changes
     )
-    talk = Talk(api, GeminiEngine(settings, KEY, conversation(*languages, time_zone=time_zone)))
+    uses: list[Use] = []
+    held = conversation(*languages, time_zone=time_zone)
+    talk = Talk(api, GeminiEngine(settings, KEY, held, uses.append), uses)
     try:
         yield talk
     finally:
@@ -184,7 +206,7 @@ async def test_the_model_holds_the_conversations_once_it_has_its_key(
     make_settings: Any, key: str | None, engine: type
 ) -> None:
     engines = agent._engines(make_settings().conversation, key)
-    holds = engines(conversation())
+    holds = engines(conversation(), lambda _: None)
     try:
         assert type(holds) is engine
     finally:
@@ -210,7 +232,11 @@ async def test_a_session_opens_as_configured_with_the_key_in_its_header(api: Liv
         "automaticActivityDetection": {"silenceDurationMs": 800}
     }
     assert setup["inputAudioTranscription"] == setup["outputAudioTranscription"] == {}
-    assert setup["contextWindowCompression"] == {"slidingWindow": {}}
+    # What a turn takes is bound so, too.
+    assert setup["contextWindowCompression"] == {
+        "triggerTokens": 25_000,
+        "slidingWindow": {"targetTokens": 8_000},
+    }
     assert setup["sessionResumption"] == {}
     assert "historyConfig" not in setup
     (told,) = setup["systemInstruction"]["parts"]
@@ -286,6 +312,323 @@ def test_the_instructions_name_only_what_there_is() -> None:
     for wrong in ("{languages} {home}", "{", "{0}"):
         with pytest.raises(ValidationError, match="may name"):
             GeminiSettings.model_validate({**SHIPPED, "instructions": wrong})
+
+
+# What its models take (docs/decisions/0034-metering-and-the-daily-budget.md, decision 1).
+
+
+async def test_a_turn_is_counted_once_by_what_its_end_says(api: LiveApi) -> None:
+    """Google counts a turn whole each time that it tells of it, and the next turn anew, with all
+    that the session still holds."""
+    async with talk(api) as conversation:
+        session = await api.session()
+        heard = used(voice(PCM), promptTokensDetails={"AUDIO": 100}, promptTokenCount=100)
+        await conversation.after(session, *SPEECH, heard, heard)
+        assert conversation.uses == []
+        last = {"promptTokenCount": 100, "promptTokensDetails": {"AUDIO": 100}}
+        answer = {"responseTokenCount": 30, "responseTokensDetails": {"AUDIO": 30}}
+        await conversation.after(session, used(ended(), **last, **answer))
+        first = (MODEL, {Kind.INPUT_AUDIO: 100, Kind.OUTPUT_AUDIO: 30})
+        assert conversation.took() == [first]
+        grown = {"promptTokenCount": 180, "promptTokensDetails": {"AUDIO": 180}}
+        await conversation.after(session, *SPEECH, voice(PCM), used(ended(), **grown))
+        assert conversation.took() == [first, (MODEL, {Kind.INPUT_AUDIO: 180})]
+    assert len(conversation.uses) == 2
+
+
+@pytest.mark.parametrize(
+    "last",
+    [(content(interrupted=True), ended()), (ended("IN_PROGRESS"),), (ended_waiting(),)],
+    ids=["interrupted", "a turn of a longer answer", "it waits"],
+)
+async def test_a_turn_that_ends_otherwise_is_counted_too(
+    api: LiveApi, last: tuple[dict[str, Any], ...]
+) -> None:
+    async with talk(api) as conversation:
+        session = await api.session()
+        *before, end = last
+        await conversation.after(session, *SPEECH, voice(PCM), *before)
+        await conversation.after(session, used(end, responseTokenCount=9))
+        assert conversation.took() == [(MODEL, {Kind.OUTPUT_OTHER: 9})]
+
+
+@pytest.mark.parametrize("ends", ["lost", "over"])
+async def test_a_turn_that_never_ended_counts_as_far_as_it_was_told(
+    api: LiveApi, ends: str
+) -> None:
+    """As its session is lost, or as the conversation is over: once."""
+    async with talk(api) as conversation:
+        session = await api.session()
+        for tokens in (5, 7):
+            await conversation.after(session, used(voice(PCM), responseTokenCount=tokens))
+        assert conversation.uses == []
+        if ends == "lost":
+            session.break_off()
+            await api.session()
+            assert len(conversation.uses) == 1
+    assert conversation.took() == [(MODEL, {Kind.OUTPUT_OTHER: 7})]
+
+
+# What Google never counts is estimated: 25 tokens for a second of sound.
+
+# What a turn took, by its last count; and what the next was given, at least: that and its answer.
+COUNT = {
+    "promptTokensDetails": {"TEXT": 300, "AUDIO": 1000},
+    "promptTokenCount": 1310,
+    "responseTokensDetails": {"TEXT": 2, "AUDIO": 200},
+    "responseTokenCount": 205,
+    "thoughtsTokenCount": 30,
+}
+BEFORE = {
+    Kind.INPUT_TEXT: 302,
+    Kind.INPUT_AUDIO: 1200,
+    Kind.INPUT_OTHER: 13,
+    Kind.THOUGHTS: 30,
+}
+INSTRUCTIONS = {Kind.INPUT_TEXT: len(SHIPPED["instructions"])}
+GOODBYE = (*SPEECH, called("end_conversation"))
+
+
+def spoken(seconds: float) -> dict[str, Any]:
+    """The model says ``seconds`` of voice."""
+    return voice(b"\1\0" * round(seconds * 24_000))
+
+
+@pytest.mark.parametrize(
+    "cut",
+    [GOODBYE, (*SPEECH, voice(PCM)), SPEECH, (activity("START"),)],
+    ids=["goodbye", "answer", "judged", "speech"],
+)
+async def test_the_turn_under_way_is_stopped_for_its_count_as_the_conversation_ends(
+    api: LiveApi, cut: tuple[dict[str, Any], ...]
+) -> None:
+    """Google counts a turn as it ends alone, and a goodbye's never does: the model waits for a
+    result. The count comes a while after the stop, once."""
+    async with talk(api, count_timeout=SOON) as conversation:
+        session = await api.session()
+        await conversation.after(session, *cut)
+        closing = asyncio.create_task(conversation.engine.aclose())
+        assert await session.told() == STOP
+        await session.say(content(interrupted=True))
+        await asyncio.sleep(0.1)
+        assert not closing.done() and conversation.uses == []
+        await session.say(used(ended(), responseTokenCount=9))
+        async with asyncio.timeout(1):
+            await closing
+    assert conversation.took() == [(MODEL, {Kind.OUTPUT_OTHER: 9})]
+    assert conversation.took(estimated=True) == []
+
+
+@pytest.mark.parametrize("more", [voice(PCM), called("end_conversation")], ids=["voice", "call"])
+async def test_what_the_model_does_unasked_is_a_turn_to_be_counted_too(
+    api: LiveApi, more: dict[str, Any]
+) -> None:
+    async with talk(api, count_timeout=SOON) as conversation:
+        session = await api.session()
+        await conversation.after(session, *SPEECH, voice(PCM), used(ended(), **COUNT), more)
+        closing = asyncio.create_task(conversation.engine.aclose())
+        assert await session.told() == STOP
+        await session.say(used(ended(), responseTokenCount=9))
+        await closing
+    assert conversation.took()[1:] == [(MODEL, {Kind.OUTPUT_OTHER: 9})]
+    assert conversation.took(estimated=True) == []
+
+
+async def test_a_conversation_that_ends_between_two_turns_is_let_go_of_at_once(
+    api: LiveApi,
+) -> None:
+    async with talk(api, count_timeout=60) as conversation:
+        session = await api.session()
+        await conversation.after(session, *SPEECH, voice(PCM), used(ended(), **COUNT))
+        async with asyncio.timeout(1):
+            await conversation.engine.aclose()
+        assert session.told_nothing
+    assert conversation.took(estimated=True) == []
+
+
+async def test_what_comes_with_the_end_of_a_turn_is_of_that_turn(api: LiveApi) -> None:
+    """The reference lets one message hold the last of the voice, the end and the count."""
+    async with talk(api, count_timeout=60) as conversation:
+        session = await api.session()
+        last = content(**voice(PCM)["serverContent"], **ended()["serverContent"])
+        await conversation.after(session, *SPEECH, voice(PCM), used(last, **COUNT))
+        async with asyncio.timeout(1):
+            await conversation.engine.aclose()
+        assert session.told_nothing
+    assert len(conversation.took()) == 1 and conversation.took(estimated=True) == []
+
+
+async def test_the_voice_that_comes_with_the_end_of_a_turn_is_in_no_later_estimate(
+    api: LiveApi,
+) -> None:
+    async with talk(api) as conversation:
+        session = await api.session()
+        last = content(**spoken(3)["serverContent"], **ended()["serverContent"])
+        await conversation.after(session, *SPEECH, used(last, **COUNT))
+        await conversation.after(session, *SPEECH, spoken(1))
+        await conversation.engine.aclose()
+    assert len(conversation.took()) == 1
+    [(_, estimate)] = conversation.took(estimated=True)
+    assert estimate[Kind.OUTPUT_AUDIO] == 25
+
+
+async def test_a_turn_that_google_does_not_end_is_estimated_once_its_time_is_over(
+    api: LiveApi,
+) -> None:
+    async with talk(api, count_timeout=0.3) as conversation:
+        session = await api.session()
+        await conversation.after(session, *SPEECH, voice(PCM), used(ended(), **COUNT))
+        await conversation.after(session, activity("START"))
+        await conversation.hears(session, 2)
+        await conversation.after(session, activity("END"), spoken(3), spoken(1))
+        begun = asyncio.get_running_loop().time()
+        await conversation.engine.aclose()
+        assert 0.3 <= asyncio.get_running_loop().time() - begun < SOON
+    assert len(conversation.took()) == 1
+    assert conversation.took(estimated=True) == [
+        (MODEL, BEFORE | {Kind.INPUT_AUDIO: 1200 + 50, Kind.OUTPUT_AUDIO: 100})
+    ]
+
+
+async def test_an_engine_that_is_told_to_make_haste_estimates_the_turn(api: LiveApi) -> None:
+    """As the process stops, or past engine_timeout: before it lets the conversation go."""
+    async with talk(api, count_timeout=60) as conversation:
+        await conversation.after(await api.session(), *SPEECH, spoken(1))
+        closing = asyncio.create_task(conversation.engine.aclose())
+        await asyncio.sleep(0.1)
+        closing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+        assert conversation.took(estimated=True) == [
+            (MODEL, INSTRUCTIONS | {Kind.OUTPUT_AUDIO: 25})
+        ]
+
+
+async def test_a_turn_whose_session_is_lost_is_estimated_and_the_next_from_it(
+    api: LiveApi,
+) -> None:
+    """The next session is asked what the lost one was judging: another turn, whose own count
+    is Google's again, or none."""
+    async with talk(api, attempts=4) as conversation:
+        first = await api.session()
+        await conversation.hears(first, 1)
+        await conversation.after(first, *SPEECH, wrote("mấy giờ"))
+        first.break_off()
+        second = await api.session()
+        assert await second.told() == asked(("user", "mấy giờ"))
+        assert conversation.took(estimated=True) == [(MODEL, INSTRUCTIONS | {Kind.INPUT_AUDIO: 25})]
+        second.break_off()
+        third = await api.session()
+        await third.told()
+        assert conversation.took(estimated=True)[1:] == conversation.took(estimated=True)[:1]
+        await conversation.after(third, voice(PCM), used(ended(), **COUNT))
+        third.break_off()
+        await api.session()
+    # Nothing was under way in the third, nor in the last.
+    assert len(conversation.took()) == 1 and len(conversation.uses) == 3
+
+
+async def test_a_turn_that_ends_with_no_count_is_estimated(api: LiveApi) -> None:
+    async with talk(api) as conversation:
+        session = await api.session()
+        await conversation.after(session, *SPEECH, spoken(1), ended())
+        turn = (MODEL, INSTRUCTIONS | {Kind.OUTPUT_AUDIO: 25})
+        assert conversation.took(estimated=True) == [turn]
+        # An end of no turn is none.
+        await conversation.after(session, ended())
+        assert conversation.took(estimated=True) == [turn]
+    assert conversation.took() == []
+
+
+async def test_what_is_said_over_an_answer_is_of_the_turn_after(api: LiveApi) -> None:
+    """Its count comes once the person speaks already, and nothing of what they said in it."""
+    async with talk(api) as conversation:
+        session = await api.session()
+        await conversation.after(session, *SPEECH, spoken(1), activity("START"))
+        await conversation.hears(session, 1)
+        cut = [content(interrupted=True), used(ended(), **COUNT)]
+        await conversation.after(session, *cut)
+        await conversation.hears(session, 1)
+    assert conversation.took(estimated=True) == [(MODEL, BEFORE | {Kind.INPUT_AUDIO: 1200 + 50})]
+
+
+async def test_the_turns_of_a_longer_answer_are_each_counted(api: LiveApi) -> None:
+    """The next is under way as one says that more follows."""
+    async with talk(api) as conversation:
+        session = await api.session()
+        await conversation.after(session, *SPEECH, voice(PCM))
+        await conversation.after(session, used(ended("IN_PROGRESS"), **COUNT))
+    assert conversation.took(estimated=True) == [(MODEL, BEFORE)]
+
+
+async def test_a_speech_that_the_model_is_given_is_a_turn_from_its_beginning(
+    api: LiveApi,
+) -> None:
+    """By the manual detection, in each session that is given a part of it. What the transcriber
+    takes is not estimated."""
+    async with manual(api) as (conversation, model, ears):
+        await ears.say(interim("mấy giờ"))
+        assert await conversation.next() == STARTED
+        await model.told()
+        model.break_off()
+        second = await api.session()
+        assert await second.told() == {"realtimeInput": {"activityStart": {}}}
+        assert conversation.took(estimated=True) == [(MODEL, INSTRUCTIONS)]
+    assert conversation.took(estimated=True) == [(MODEL, INSTRUCTIONS)] * 2
+
+
+async def test_what_a_turn_took_is_told_by_how_google_charges_for_it(api: LiveApi) -> None:
+    """What its tools gave the model is of its prompt, and what Google does not break down is of
+    neither text nor sound. What it kept from before is of the prompt already."""
+    async with talk(api) as conversation:
+        end = used(
+            ended(),
+            promptTokenCount=120,
+            promptTokensDetails={"TEXT": 50, "AUDIO": 60},
+            cachedContentTokenCount=40,
+            cacheTokensDetails={"AUDIO": 40},
+            toolUsePromptTokenCount=10,
+            toolUsePromptTokensDetails={"TEXT": 8},
+            responseTokenCount=40,
+            responseTokensDetails={"TEXT": 5, "AUDIO": 32},
+            thoughtsTokenCount=7,
+            totalTokenCount=177,
+        )
+        await conversation.after(await api.session(), end)
+        assert conversation.took() == [
+            (
+                MODEL,
+                {
+                    Kind.INPUT_TEXT: 58,
+                    Kind.INPUT_AUDIO: 60,
+                    Kind.INPUT_OTHER: 12,
+                    Kind.OUTPUT_TEXT: 5,
+                    Kind.OUTPUT_AUDIO: 32,
+                    Kind.OUTPUT_OTHER: 3,
+                    Kind.THOUGHTS: 7,
+                },
+            )
+        ]
+
+
+async def test_a_breakdown_without_its_sum_is_counted_as_it_is(api: LiveApi) -> None:
+    """And takes nothing off what another turn is counted for."""
+    async with talk(api) as conversation:
+        end = used(ended(), promptTokensDetails={"TEXT": 50, "AUDIO": 60})
+        await conversation.after(await api.session(), end)
+        assert conversation.took() == [(MODEL, {Kind.INPUT_TEXT: 50, Kind.INPUT_AUDIO: 60})]
+
+
+async def test_the_transcriber_s_use_is_its_own(api: LiveApi) -> None:
+    async with manual(api) as (conversation, model, ears):
+        heard = content(inputTranscription={"text": "mấy giờ"}, turnComplete=True)
+        await ears.say(used(heard, promptTokensDetails={"AUDIO": 50}, promptTokenCount=50))
+        assert await conversation.nexts(3) == [STARTED, Heard("mấy giờ", final=True), ENDED]
+        await conversation.after(model, used(ended(), responseTokenCount=3))
+        assert conversation.took() == [
+            (TRANSCRIBER, {Kind.INPUT_AUDIO: 50}),
+            (MODEL, {Kind.OUTPUT_OTHER: 3}),
+        ]
 
 
 # A speech and its answer, the model finding where the speech is.
@@ -663,6 +1006,36 @@ async def test_an_answer_to_a_speech_before_outlives_a_dropped_turn(api: LiveApi
         assert await conversation.after(session, ended(), voice(PCM), ended()) == [Finished()]
 
 
+async def test_the_end_of_an_answer_before_a_dropped_speech_is_told(api: LiveApi) -> None:
+    """Its agent waits for it, and had not read it yet as it dropped the speech after it, which
+    the model answered already."""
+    async with talk(api) as conversation:
+        session = await api.session()
+        await conversation.after(session, *SPEECH, voice(PCM), *SPEECH)
+        conversation.reading.clear()
+        await session.say(voice(PCM), ended(), voice(PCM), called("lights"))
+        await session.told()
+        await conversation.engine.drop()
+        conversation.reading.set()
+        # The first was read before.
+        assert await conversation.after(session) == [Voice(PCM), Finished()]
+
+
+async def test_the_end_of_an_answer_that_the_device_cut_short_is_not_told(api: LiveApi) -> None:
+    """Its agent had not read it yet, and would take it for a silence on what the person said
+    over it."""
+    async with talk(api) as conversation:
+        session = await api.session()
+        await conversation.after(session, *SPEECH, voice(PCM), *SPEECH)
+        conversation.reading.clear()
+        await session.say(voice(PCM), ended(), voice(PCM), called("lights"))
+        await session.told()
+        await conversation.engine.interrupt(0.02)
+        conversation.reading.set()
+        # The first was read before.
+        assert await conversation.after(session) == [Voice(PCM)]
+
+
 async def test_a_turn_that_is_dropped_as_the_person_goes_on_takes_nothing_from_the_next(
     api: LiveApi,
 ) -> None:
@@ -813,14 +1186,14 @@ async def test_a_session_whose_turn_is_dropped_is_left_at_once(api: LiveApi) -> 
 async def test_a_session_is_left_before_google_closes_it_whatever_is_under_way(
     api: LiveApi,
 ) -> None:
-    async with talk(api, leave_margin=0.2) as conversation:
+    async with talk(api, leave_margin=1.8) as conversation:
         first = await api.session()
         await conversation.after(first, resumes("handle"), *SPEECH, voice(PCM))
         begun = asyncio.get_running_loop().time()
-        await first.say(leaves(0.5))
+        await first.say(leaves(2))
         # The answer ends with what it said.
         assert await conversation.next() == Finished()
-        assert 0.25 < asyncio.get_running_loop().time() - begun < 0.5
+        assert 0.15 < asyncio.get_running_loop().time() - begun < 2
         second = await api.session()
         assert await conversation.after(second, *SPEECH) == [STARTED, ENDED]
 
