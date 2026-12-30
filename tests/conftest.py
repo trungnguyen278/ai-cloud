@@ -23,6 +23,7 @@ from testcontainers.community.postgres import PostgresContainer
 from testcontainers.community.redis import RedisContainer
 
 from ai_cloud.__main__ import ENVIRONMENT_ENV
+from ai_cloud.conversation.api import GEMINI_API_KEY_ENV
 from ai_cloud.entry import api
 from ai_cloud.entry.api import ApiSecrets, create_app
 from ai_cloud.entry.migrate import MODULES, migrate
@@ -36,7 +37,7 @@ from ai_cloud.shared.redis import REDIS_URL_ENV
 from ai_cloud.shared.secrets import FILE_SUFFIX
 
 COMPOSE = Path(__file__).resolve().parents[1] / "deploy" / "compose.development.yaml"
-SECRETS = (DATABASE_URL_ENV, REDIS_URL_ENV, SIGNING_KEYS_ENV)
+SECRETS = (DATABASE_URL_ENV, REDIS_URL_ENV, SIGNING_KEYS_ENV, GEMINI_API_KEY_ENV)
 
 type MakeSettings = Callable[..., CloudSettings]
 type MakeCloud = Callable[..., Awaitable[Cloud]]

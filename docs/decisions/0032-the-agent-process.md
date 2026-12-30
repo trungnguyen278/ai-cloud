@@ -12,7 +12,7 @@
   - "LiveKit recommends 4 cores and 8GB per agent server as a starting rule for most voice AI apps. This agent server can handle 10-25 concurrent jobs"; 30 agents in its load test, on such a machine, peaked at about 3.8 cores and 2.8 GB, or 0.13 of a core and 93 MB each;
   - "Agent servers stop accepting jobs upon SIGINT or SIGTERM. Any job still running … continues to run to completion", for which "voice AI apps might require a 10+ minute grace period";
   - `load_fnc` and `load_threshold` say when a server is full.
-- **LiveKit's server has a threshold of its own:** it offers no job to a server of agents whose load is `[agents] target_load` or more, 0.7 by default, whatever that server's own threshold (`JobRequestAffinity`, `pkg/service/agenthandler.go`; `selectServerUntil`, psrpc's `pkg/client/rpc.go`; read 2026-12-30). A job that no server takes is not offered again.
+- **LiveKit's server has a threshold of its own:** it offers no job to a server of agents whose load is `[agents] target_load` or more, 0.7 by default, whatever that server's own threshold (`JobRequestAffinity`, `pkg/service/agenthandler.go`; `selectServerUntil`, psrpc's `pkg/client/rpc.go`; read 2026-12-30). Its open-source server does not offer again a job that no server takes; LiveKit Cloud's keeps offering it: "Dispatch has no timeout" (docs.livekit.io, Agent dispatch, read 2026-12-30).
 - **A conversation lasts** `longest` at most, 15 minutes as a starting point (the cloud link, Ending), which the device keeps.
 - **The device learns of the end** of a conversation by `conversation.end`, on its control channel. LiveKit disconnects it when the room is deleted, and it takes its media for lost if the end has not come (ai-robot 2547d25, read 2026-12-29).
 
@@ -20,9 +20,11 @@
 
 1. **A role of the cloud's one image, `ai-cloud agent`,** beside `api` and `worker`. It alone loads LiveKit's real-time library, whose native code takes memory and time that the others have no use for: the conversation module offers it `agent.py`, beside the `api.py` that the other processes call, and the import contracts and a test keep the library there.
 2. **It runs LiveKit Agents' server, and not its `AgentSession`.** The server gives what a fleet needs: registration, the offers, a process for each conversation, its memory's bound, the draining. `AgentSession` holds turns of its own, which it says in messages of its own; the cloud link's turns are ADR-0026's, which a pure state machine, `Turns`, makes of what the engine hears and says. The agent sends them on the topic `conversation`, takes the device's microphone alone, and what the device heard before it came.
+   - **Nothing of a conversation goes to LiveKit Cloud from it.** A project with "Agent observability" asks LiveKit Agents to send each conversation's sound, log and transcript, and LiveKit Agents does, for an agent that has not said otherwise (`job.py`, 1.9.7). The agent refuses all of it before anything else, whatever the project says, and `deploy/README.md` has the owner turn it off there too.
    - It registers under `[conversation] agent_name`, and does not start without a name, nor where LiveKit Agents' environment variable would give it another (ADR-0031, Consequences).
-3. **The engine is a port,** `Engine`: it hears samples, and tells of speech, words, voice, and the ends of each. `[conversation] engine` names it. **The one engine so far, `echo`,** says back what it hears, with no key and no network: development, the tests and the deployment's CI run it, and Gemini Live takes its place in the next change.
-4. **Every conversation that the agent leaves has an end.** It decides `user`, on a goodbye, `done`, as nothing was meant for the device, and `limit_reached`; whatever else takes it out of a conversation ends it `error`. Each is ADR-0031's one conditional `UPDATE`, so the device's own end, if it came first, stands, and one end is recorded.
+3. **The engine is a port,** `Engine`: it hears samples, and tells of speech, words, voice, and the ends of each. `[conversation] engine` names it: `gemini`, Gemini Live (ADR-0033), or `echo`, which says back what it hears, with no key and no network. Development, the tests and the deployment's CI run the echo, and so does a deployment that has no key.
+   - **An engine that hangs ends its conversation:** each stop, drop and close has `engine_timeout`. The end is written before the engine is closed.
+4. **Every conversation that the agent leaves has an end, and one agent.** LiveKit starts a job again whose process crashed, by default (`JRP_ON_FAILURE`, `livekit_agent_dispatch.proto`): the cloud asks it not to (`JRP_NEVER`), as the device was told of the loss, and a second agent would speak in the room of a conversation that ended. It decides `user`, on a goodbye, `done`, as nothing was meant for the device, and `limit_reached`; whatever else takes it out of a conversation ends it `error`. Each is ADR-0031's one conditional `UPDATE`, so the device's own end, if it came first, stands, and one end is recorded.
 5. **A room closes once its device left it,** or `leave_timeout`, 2 seconds, after its conversation's end: the device has heard of the end by then, and does not take the room's closing for a loss.
    - The worker does it after each end. Checking the device's session, by which the end reaches it, is a consumer of its own, `conversation.session_checks`, and closing the room another, `conversation.room_closings`: a wait for one device then holds back no other's end.
    - The agent does it, without joining, for a room whose conversation ended before it came. A room whose conversation the cloud does not hold, it closes at once. LiveKit made each after its opening gave it up, and would keep it for its `empty_timeout`, 5 minutes.
@@ -38,18 +40,18 @@
 
 ## What one conversation costs
 
-Measured on 2026-12-30 on a runner of GitHub's with 4 cores (Ubuntu), with the `echo` engine and four processes waiting, while a device in each room spoke without a pause for 20 seconds. The memory is Linux's PSS, which counts what processes share once.
+Measured on 2026-12-30 on a runner of GitHub's with 4 cores (Ubuntu), four processes waiting, for 25 seconds in the middle of each number of conversations. In each room a device spoke 3 seconds, then was silent for 4, again and again. The model was the tests' own Live API on the same machine, over TLS, which answered each speech with 3 seconds of voice. The memory is Linux's PSS, which counts what processes share once.
 
-| Conversations | Memory | CPU | Processes | Threads |
-|---|---|---|---|---|
-| 0 | 474 MiB | 0.02 core | 7 | 30 |
-| 1 | 508 MiB | 0.06 core | 8 | 49 |
-| 5 | 632 MiB | 0.26 core | 12 | 125 |
-| 10 | 748 MiB | 0.52 core | 14 | 205 |
+| Conversations | Processes | Threads | `echo` | Gemini, `automatic` | Gemini, `manual` |
+|---|---|---|---|---|---|
+| 0 | 7 | 30 | 503 MiB, 0.02 core | 492 MiB, 0.02 core | 491 MiB, 0.02 core |
+| 1 | 8 | 49 | 537 MiB, 0.05 core | 540 MiB, 0.06 core | 541 MiB, 0.06 core |
+| 5 | 12 | 125 | 665 MiB, 0.17 core | 714 MiB, 0.22 core | 715 MiB, 0.23 core |
+| 10 | 14 | 205 | 787 MiB, 0.33 core | 889 MiB, 0.42 core | 897 MiB, 0.51 core |
 
-So the server takes about 475 MiB with those that wait, and each conversation adds about 34 MiB and 0.05 core, before a model's client. LiveKit's own load test, of 30 conversations with a model's plugins, peaked at about 2.8 GB and 3.8 cores (docs.livekit.io, Self-hosted deployments, read 2026-12-30): 93 MB and 0.13 core each.
+So the server takes about 500 MiB with those that wait, and ten conversations with a model add about 41 MiB and 0.05 core each. LiveKit's own load test, of 30 conversations with a model's plugins, peaked at about 2.8 GB and 3.8 cores (docs.livekit.io, Self-hosted deployments, read 2026-12-30): 93 MB and 0.13 core each.
 
-The limits count LiveKit's larger figures, since the engine to come adds its client: ten conversations of 95 MiB, 475 MiB for the rest and 500 MiB for one that leaks make 1,925 MiB, so the container has 2 GiB; ten of 0.13 core make 1.3, so it has 2 CPUs; and 1,000 processes and threads are over four times what ten take.
+The limits count LiveKit's larger figures, since this is the first minute of conversations that can last a quarter of an hour (`longest`). Ten of 95 MiB, 500 MiB for the rest and 500 MiB for one that leaks make 1,950 MiB, so the container has 2 GiB; ten of 0.13 core make 1.3, so it has 2 CPUs; and 1,000 processes and threads are over four times what ten take.
 
 ## Alternatives considered
 
@@ -69,7 +71,7 @@ The limits count LiveKit's larger figures, since the engine to come adds its cli
 - Negative / accepted trade-offs: while an update waits, no agent takes a new conversation: its device gives it up by itself. A home's own cloud, updated when its owner likes, can take that.
 - Negative / accepted trade-offs: past ten conversations at once, the eleventh finds no agent, until another copy runs.
 - Negative / accepted trade-offs: a room whose device left without a word keeps its agent until LiveKit closes it, 20 seconds later (`departure_timeout`), as the device may come back.
-- Follow-up: Gemini Live's engine, its key, its metering, and its cost measured as above, by which the limits are set again.
+- Follow-up: the metering of what the models take, with its daily budget.
 
 ## References
 

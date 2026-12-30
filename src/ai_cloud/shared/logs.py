@@ -33,7 +33,12 @@ _PERSONAL = "lk.pii."
 # password or a signed address's signature included; httpcore2, below it, logs each step of
 # a request at DEBUG with what the step took and gave (httpcore2 2.16, _trace.py): the host,
 # and the answer's header fields, a redirect's Location and a Set-Cookie included.
-_QUIET = ("httpx2", "httpcore2")
+# aiohttp logs each request to the agent's health check at INFO, one every half a minute
+# (LiveKit Agents' utils/http_server.py, 1.9.7), as uvicorn would the api's ([api] access_log).
+# websockets, which Google's SDK opens its Live API's sessions with, logs at DEBUG each header of a
+# connection, the key's included, and the beginning of each message, which holds what someone said
+# (websockets 17.4, client.py, protocol.py).
+_QUIET = ("httpx2", "httpcore2", "aiohttp.access", "websockets")
 # WebRTC's own records, which LiveKit's library hands on under its own logger, each after its
 # target (livekit 1.3.0, _ffi_client.py): none is kept. At WARNING, they give the addresses and
 # the passwords of a room's connections (WebRTC's peer_connection.cc, "Candidate has an unknown

@@ -139,9 +139,18 @@ class LiveKit:
         """Make ``room``; with ``agent``, the agent that registered under that name joins it,
         which LiveKit dispatches to it as it makes the room: "a RoomAgentDispatch object can be
         passed to automatically dispatch a named agent to a room" (docs.livekit.io, RoomService
-        APIs, read 2026-12-27; docs/decisions/0031-conversations.md, decision 2). Without, no
-        agent joins it."""
-        agents = [] if agent is None else [api.RoomAgentDispatch(agent_name=agent)]
+        APIs, read 2026-12-27; docs/decisions/0031-conversations.md, decision 2). It is not sent
+        there again if it fails, as LiveKit Cloud does by default: the conversation that it held
+        ended with it. Without, no agent joins it."""
+        agents = (
+            []
+            if agent is None
+            else [
+                api.RoomAgentDispatch(
+                    agent_name=agent, restart_policy=api.JobRestartPolicy.JRP_NEVER
+                )
+            ]
+        )
         await self._client().room.create_room(api.CreateRoomRequest(name=room, agents=agents))
 
     async def close_room(self, room: str) -> None:

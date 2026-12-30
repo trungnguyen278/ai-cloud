@@ -7,7 +7,9 @@ answers 400 to any other (``entry/hosts.py``), at the address and port that its 
 gives it. The worker serves nothing: it renews a file's time while its tasks run, its
 ``Heartbeat``, and its check reads how old that time is, as Kubernetes' own example of a
 liveness command does with ``touch`` ("Configure Liveness, Readiness and Startup Probes",
-kubernetes.io, 2026-12-23). The agent's check asks LiveKit Agents, which answers for it."""
+kubernetes.io, 2026-12-23). The agent's check asks LiveKit Agents, which answers for it. A check
+that passes may still have something to say of its process, which its container's state keeps
+(``docker inspect``)."""
 
 import asyncio
 import http.client
@@ -19,6 +21,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 
+from ai_cloud.conversation.api import NO_MODEL, model_key
 from ai_cloud.entry.hosts import addresses, names
 from ai_cloud.entry.settings import CloudSettings
 
@@ -66,16 +69,18 @@ def check_worker(
         raise Unhealthy(f"the worker's heartbeat is {age:.0f} s old")
 
 
-def check_agent(settings: CloudSettings) -> None:
+def check_agent(settings: CloudSettings) -> str | None:
     """Return once the agent answers ``200``: it is registered with LiveKit, or lost it less
     than 30 seconds ago (LiveKit Agents' health check, worker.py, 1.9.7); ``Unhealthy``
-    otherwise."""
+    otherwise. An agent without a model works, as it can: this says so."""
     agent = settings.agent
     _ask("agent", agent.host, agent.port, "/", agent.health_timeout, {})
+    return NO_MODEL if model_key(settings.conversation) is None else None
 
 
-# Each process's check, by the role that ``ai-cloud health`` names.
-CHECKS: dict[str, Callable[[CloudSettings], None]] = {
+# Each process's check, by the role that ``ai-cloud health`` names: what it has to say of one
+# that works, if anything.
+CHECKS: dict[str, Callable[[CloudSettings], str | None]] = {
     "api": check_api,
     "worker": check_worker,
     "agent": check_agent,

@@ -94,12 +94,14 @@ def test_text_puts_the_fields_after_the_message() -> None:
 
 # The HTTP client's loggers: httpx2's, and httpcore2's below it.
 CLIENT = ("httpx2", "httpcore2")
+# Those, the requests' to the agent's health check, and the sessions with Google's models.
+QUIET = (*CLIENT, "aiohttp.access", "websockets")
 
 
 @pytest.fixture
 def root_logger() -> Iterator[logging.Logger]:
     """The root logger, put back as it was, and the HTTP client's levels."""
-    root, quiet = logging.getLogger(), [logging.getLogger(name) for name in CLIENT]
+    root, quiet = logging.getLogger(), [logging.getLogger(name) for name in QUIET]
     handlers, level, levels = root.handlers[:], root.level, [each.level for each in quiet]
     yield root
     root.handlers[:] = handlers
@@ -124,8 +126,8 @@ def test_configure_sets_the_level_and_the_form(
     ("level", "kept"),
     [("DEBUG", logging.WARNING), ("INFO", logging.WARNING), ("ERROR", logging.ERROR)],
 )
-@pytest.mark.parametrize("library", CLIENT)
-def test_configure_keeps_out_what_the_http_client_logs(
+@pytest.mark.parametrize("library", QUIET)
+def test_configure_keeps_out_what_these_libraries_log(
     root_logger: logging.Logger, level: str, kept: int, library: str
 ) -> None:
     configure_logging(LoggingSettings(level=level, format="json"))  # type: ignore[arg-type]

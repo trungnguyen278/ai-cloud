@@ -12,7 +12,10 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from livekit import api, rtc
+from livekit.protocol import models
 from pydantic import ValidationError
 from rooms import KEYS, Server, livekit_server
 
@@ -156,6 +159,33 @@ async def test_a_device_has_joined_once_its_media_connects(
     client = SimpleNamespace(room=SimpleNamespace(get_participant=get_participant))
     monkeypatch.setattr(livekit, "_client", lambda: client)
     assert await livekit.joined("bi", "device-1") is joined
+
+
+async def test_the_agent_that_fails_is_not_replaced() -> None:
+    """LiveKit Cloud sends another to the room by default, once the conversation ended."""
+    asked = []
+
+    async def make(request: web.Request) -> web.Response:
+        asked.append(api.CreateRoomRequest.FromString(await request.read()))
+        return web.Response(
+            body=models.Room().SerializeToString(), content_type="application/protobuf"
+        )
+
+    application = web.Application()
+    application.router.add_post("/twirp/livekit.RoomService/CreateRoom", make)
+    async with TestServer(application) as server:
+        livekit = LiveKit(
+            LiveKitSettings(**(NAMED | {"api_url": str(server.make_url("")).rstrip("/")})), KEYS
+        )
+        try:
+            await livekit.open_room("hai", agent="conversation")
+        finally:
+            await livekit.aclose()
+    [request] = asked
+    assert request.name == "hai"
+    [dispatch] = request.agents
+    assert dispatch.agent_name == "conversation"
+    assert dispatch.restart_policy == api.JobRestartPolicy.JRP_NEVER
 
 
 @pytest.fixture

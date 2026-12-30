@@ -22,9 +22,10 @@ from sqlalchemy import text
 from ai_cloud import software_version
 from ai_cloud.__main__ import ENVIRONMENT_ENV, main
 from ai_cloud.accounts.api import OUTBOX, HomeDeleted
+from ai_cloud.conversation.api import GEMINI_API_KEY_ENV
 from ai_cloud.entry import agent, api, migrate, worker
 from ai_cloud.entry.agent import NAME_OVERRIDE_ENV, AgentSecrets
-from ai_cloud.entry.health import Heartbeat, heartbeat_path
+from ai_cloud.entry.health import CHECKS, Heartbeat, heartbeat_path
 from ai_cloud.entry.settings import ApiSettings
 from ai_cloud.entry.worker import WorkerSecrets
 from ai_cloud.shared.catalog import LOCALES_DIR_ENV
@@ -238,6 +239,10 @@ def test_the_agent_needs_livekit_and_the_database_only(
         monkeypatch.setenv(name, value)
     assert main(["agent", "--environment", "development"]) == 0
     assert attended == [AgentSecrets(DATABASE, LiveKitKeys("key", "hunter2"))]
+    # A model's key, it can do without.
+    monkeypatch.setenv(GEMINI_API_KEY_ENV, "hunter2")
+    assert main(["agent", "--environment", "development"]) == 0
+    assert attended[1:] == [AgentSecrets(DATABASE, LiveKitKeys("key", "hunter2"), "hunter2")]
     assert "hunter2" not in repr(attended)
 
 
@@ -263,12 +268,13 @@ def test_the_agent_stops_where_it_could_not_serve(
     assert attended == []
 
 
-def test_only_the_agent_loads_livekit_s_native_code() -> None:
+def test_only_the_agent_loads_livekit_s_native_code_and_a_model_s_sdk() -> None:
     """docs/decisions/0032-the-agent-process.md, decision 1."""
     program = (
         "import sys\n"
         "import ai_cloud.__main__\n"
-        "print([each for each in ('livekit.rtc', 'livekit.agents') if each in sys.modules])\n"
+        "others = ('livekit.rtc', 'livekit.agents', 'google.genai')\n"
+        "print([each for each in others if each in sys.modules])\n"
     )
     command = [sys.executable, "-c", program]
     ran = subprocess.run(command, capture_output=True, text=True, timeout=60, check=True)
@@ -344,6 +350,15 @@ def test_health_checks_the_worker_by_its_heartbeat(
     assert capsys.readouterr().err == "error: the worker has no heartbeat\n"
     Heartbeat(heartbeat_path(), 30).beat()
     assert main(health) == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_health_says_what_a_process_that_works_lacks(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(CHECKS, "agent", lambda _settings: "no model")
+    assert main(["health", "agent", "--environment", "development"]) == 0
+    assert capsys.readouterr().out == "no model\n"
 
 
 def test_health_names_the_process_it_checks(capsys: pytest.CaptureFixture[str]) -> None:

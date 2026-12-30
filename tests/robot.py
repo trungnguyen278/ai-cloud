@@ -63,6 +63,7 @@ class Robot:
         self._attributes = {"sampleRate": str(RATE), "channels": "1"} | attributes
         self._agents: set[str] = set()
         self._tasks: set[asyncio.Task[None]] = set()
+        self._leaving = False
         # Read one after another, in the order that they were sent.
         self._texts: asyncio.Queue[rtc.TextStreamReader] = asyncio.Queue()
         room = self.room
@@ -96,6 +97,7 @@ class Robot:
             self._joined(participant)
 
     async def leave(self) -> None:
+        self._leaving = True
         for task in self._tasks:
             task.cancel()
         if self._tasks:
@@ -125,6 +127,10 @@ class Robot:
         )
 
     def _spawn(self, coroutine: Any) -> None:
+        if self._leaving:
+            # Such as a voice that it came to hear as it left: its room is closing.
+            coroutine.close()
+            return
         task = asyncio.create_task(coroutine)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)

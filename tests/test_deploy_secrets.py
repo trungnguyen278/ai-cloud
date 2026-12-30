@@ -17,11 +17,12 @@ from pathlib import Path
 import pytest
 import yaml
 
+from ai_cloud.conversation.api import GEMINI_API_KEY_ENV
 from ai_cloud.shared.database import DATABASE_URL_ENV, database_url
 from ai_cloud.shared.jose import SIGNING_KEYS_ENV, SigningKeys, new_signing_key
 from ai_cloud.shared.livekit import LIVEKIT_API_KEY_ENV, LIVEKIT_API_SECRET_ENV
 from ai_cloud.shared.redis import REDIS_URL_ENV, redis_url
-from ai_cloud.shared.secrets import FILE_SUFFIX, read_secret
+from ai_cloud.shared.secrets import FILE_SUFFIX, read_optional_secret, read_secret
 
 ROOT = Path(__file__).resolve().parents[1]
 PRODUCTION = yaml.safe_load(
@@ -40,12 +41,14 @@ NAMES = [
     "tunnel_token",
     "livekit_api_key",
     "livekit_api_secret",
+    "gemini_api_key",
 ]
 TOKEN = "eyJhIjoiZXhhbXBsZSJ9"
 LIVEKIT_KEY = "APIexample"
 LIVEKIT_SECRET = "a-secret-of-the-tests-that-is-long-enough"
+GEMINI_KEY = "a-key-of-the-tests"
 # What the script asks for, each on a line, in its order.
-GIVEN = f"{TOKEN}\n{LIVEKIT_KEY}\n{LIVEKIT_SECRET}\n"
+GIVEN = f"{TOKEN}\n{LIVEKIT_KEY}\n{LIVEKIT_SECRET}\n{GEMINI_KEY}\n"
 # Those it makes before it asks Docker for the signing keys.
 BEFORE_THE_KEYS = NAMES[: NAMES.index("signing_keys")]
 # Those made from each password.
@@ -181,6 +184,7 @@ def test_the_cloud_reads_each_of_its_secrets(deployment: Deployment, run: Run) -
             (SIGNING_KEYS_ENV, "signing_keys"),
             (LIVEKIT_API_KEY_ENV, "livekit_api_key"),
             (LIVEKIT_API_SECRET_ENV, "livekit_api_secret"),
+            (GEMINI_API_KEY_ENV, "gemini_api_key"),
         )
     }
     database_url(read_secret(DATABASE_URL_ENV, files))
@@ -189,6 +193,7 @@ def test_the_cloud_reads_each_of_its_secrets(deployment: Deployment, run: Run) -
     SigningKeys.from_jwk_set(read_secret(SIGNING_KEYS_ENV, files))
     assert read_secret(LIVEKIT_API_KEY_ENV, files) == LIVEKIT_KEY
     assert read_secret(LIVEKIT_API_SECRET_ENV, files) == LIVEKIT_SECRET
+    assert read_secret(GEMINI_API_KEY_ENV, files) == GEMINI_KEY
     assert deployment.read("tunnel_token") == f"{TOKEN}\n"
 
 
@@ -212,7 +217,7 @@ def test_only_their_owner_reaches_them(deployment: Deployment, run: Run) -> None
 def test_a_second_run_keeps_every_secret(deployment: Deployment, run: Run) -> None:
     assert run(GIVEN).returncode == 0
     before = deployment.contents()
-    again = run("another-token\n" * 3)
+    again = run("another-token\n" * 4)
     assert again.returncode == 0, again.stderr
     assert again.stdout.splitlines() == [f"kept {name}" for name in NAMES]
     assert deployment.contents() == before
@@ -270,23 +275,31 @@ def test_without_a_token_the_tunnel_s_is_left_out(deployment: Deployment, run: R
     assert deployment.read("tunnel_token") == f"{TOKEN}\n"
 
 
-def test_without_livekit_s_keys_the_services_mount_empty_ones(
+def test_without_livekit_s_keys_and_gemini_s_the_services_mount_empty_ones(
     deployment: Deployment, run: Run
 ) -> None:
-    """The api and the worker mount them whether or not deploy/local.toml names a server, and
-    Docker makes no container that mounts a file that is not there."""
-    names = ["livekit_api_key", "livekit_api_secret"]
+    """The api and the worker mount LiveKit's whether or not deploy/local.toml names a server,
+    as the agent does Gemini's without a model, and Docker makes no container that mounts a file
+    that is not there."""
+    names = ["livekit_api_key", "livekit_api_secret", "gemini_api_key"]
     result = run(f"{TOKEN}\n")
     assert result.returncode == 0, result.stderr
-    assert [line.split(":")[0] for line in result.stdout.splitlines()[-2:]] == [
+    assert [line.split(":")[0] for line in result.stdout.splitlines()[-3:]] == [
         f"skipped {name}" for name in names
     ]
-    assert [deployment.read(name) for name in names] == ["", ""]
+    assert [deployment.read(name) for name in names] == ["", "", ""]
+    # As the agent reads it.
+    empty = {GEMINI_API_KEY_ENV + FILE_SUFFIX: str(deployment.secrets / "gemini_api_key")}
+    assert read_optional_secret(GEMINI_API_KEY_ENV, empty) is None
     assert not [name for name in deployment.contents() if name.startswith(".")]
     # Each is asked for until it is given: here the secret, a run after the key.
     assert run(f"{LIVEKIT_KEY}\n").returncode == 0
-    given = run(f" {LIVEKIT_SECRET} \r\n")
-    assert given.stdout.splitlines()[-2:] == ["kept livekit_api_key", "made livekit_api_secret"]
+    given = run(f" {LIVEKIT_SECRET} \r\n{GEMINI_KEY}\n")
+    assert given.stdout.splitlines()[-3:] == [
+        "kept livekit_api_key",
+        "made livekit_api_secret",
+        "made gemini_api_key",
+    ]
     assert deployment.read("livekit_api_key") == f"{LIVEKIT_KEY}\n"
     assert deployment.read("livekit_api_secret") == f"{LIVEKIT_SECRET}\n"
     if POSIX:
@@ -368,11 +381,12 @@ def test_a_token_typed_at_a_terminal_is_not_shown(deployment: Deployment) -> Non
         if terminal >= 0:
             os.close(terminal)
         os.close(controller)
-    for given in (TOKEN, LIVEKIT_KEY, LIVEKIT_SECRET):
+    for given in (TOKEN, LIVEKIT_KEY, LIVEKIT_SECRET, GEMINI_KEY):
         assert given.encode() not in echoed + out + err
     asked = err.decode()
     assert asked.index("The tunnel's token") < asked.index("LiveKit's API key")
     assert asked.index("LiveKit's API key") < asked.index("LiveKit's API secret")
+    assert asked.index("LiveKit's API secret") < asked.index("The Gemini API's key")
     assert deployment.read("tunnel_token") == f"{TOKEN}\n"
     assert deployment.read("livekit_api_secret") == f"{LIVEKIT_SECRET}\n"
 
@@ -410,4 +424,5 @@ def test_at_a_terminal_a_new_password_replaces_its_url_unasked(
         "kept tunnel_token",
         "kept livekit_api_key",
         "kept livekit_api_secret",
+        "kept gemini_api_key",
     ]

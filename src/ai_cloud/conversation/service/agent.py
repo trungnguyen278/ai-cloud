@@ -96,14 +96,27 @@ class Agent:
             )
             return
         reason: str = EndReason.ERROR
+        engine: Engine | None = None
         try:
-            async with aclosing(self._engines(conversation)) as engine:
-                reason = await _Exchange(conversation, stage, engine, self._from_device).run()
+            engine = self._engines(conversation)
+            exchange = _Exchange(conversation, stage, engine, self._from_device, self._settings)
+            reason = await exchange.run()
         except Exception:
             log.exception("the agent failed in a conversation", extra=about)
         finally:
-            # Kept though the process stops.
+            # Kept though the process stops, and before the engine lets go of its model, which
+            # takes a while, or never does.
             await asyncio.shield(self._end(conversation, reason))
+            if engine is not None:
+                await self._close(engine, about)
+
+    async def _close(self, engine: Engine, about: dict[str, str]) -> None:
+        try:
+            async with asyncio.timeout(self._settings.engine_timeout):
+                await engine.aclose()
+        except Exception:
+            # What it holds goes with the conversation's process.
+            log.exception("the agent could not close a conversation's engine", extra=about)
 
     async def _end(self, conversation: Conversation, reason: str) -> None:
         """End ``conversation`` for ``reason``, unless it ended: its event has the device's
@@ -126,14 +139,22 @@ class _Exchange:
     order."""
 
     def __init__(
-        self, conversation: Conversation, stage: Stage, engine: Engine, from_device: Schema
+        self,
+        conversation: Conversation,
+        stage: Stage,
+        engine: Engine,
+        from_device: Schema,
+        settings: ConversationSettings,
     ) -> None:
         self._about = _about(conversation)
         self._device = device_identity(conversation.device_id)
         self._stage = stage
         self._engine = engine
         self._from_device = from_device
-        self._turns = Turns(conversation.languages, engine.answer_wait)
+        self._turns = Turns(
+            conversation.languages, engine.answer_wait, settings.input_wait, settings.verdict_wait
+        )
+        self._engine_timeout = settings.engine_timeout
         # The engine's events, the device's messages, and None once the agent is out of the
         # room.
         self._inbox: asyncio.Queue[SpeechEvent | str | None] = asyncio.Queue()
@@ -206,7 +227,8 @@ class _Exchange:
             case TurnTaken(turn):
                 await self._stage.send({"type": "turn.speech_end", "turn": str(turn)})
             case TurnDropped(turn, reason):
-                await self._engine.drop()
+                async with asyncio.timeout(self._engine_timeout):
+                    await self._engine.drop()
                 if not self._turns.answering:
                     forget_output(self._inbox)
                 log.info("the agent dropped a turn", extra={**self._about, "reason": str(reason)})
@@ -241,7 +263,8 @@ class _Exchange:
                 # The device stopped it already, as the person spoke over it (PERF-3).
                 if (cut := await speaker.hush()) is None:
                     return
-                await self._engine.interrupt(cut.heard)
+                async with asyncio.timeout(self._engine_timeout):
+                    await self._engine.interrupt(cut.heard)
                 forget_output(self._inbox)
                 for step in self._turns.interrupted():
                     await self._take(step, speaker)

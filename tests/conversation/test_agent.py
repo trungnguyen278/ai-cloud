@@ -11,13 +11,16 @@ from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
 import pytest
 from examples import steps
+from gemini import LiveApi, activity, ended, ended_waiting, live_api, voice, waits, wrote
 from rooms import Rooms
 
+from ai_cloud.conversation.adapters.gemini import GeminiEngine
 from ai_cloud.conversation.domain.model import Conversation
 from ai_cloud.conversation.domain.speech import (
     Finished,
@@ -31,6 +34,7 @@ from ai_cloud.conversation.domain.speech import (
     Stopped,
     ToolCalled,
     Voice,
+    Waits,
 )
 from ai_cloud.conversation.service import Agent
 from ai_cloud.shared.protocols import protocol_schema
@@ -59,6 +63,8 @@ class Engine:
         self.interrupted: list[float] = []
         self.dropped = 0
         self.closed = False
+        # What it never comes back from: a method's name.
+        self.hangs = ""
         # What it was saying as it is told to stop, or that a turn was dropped, which reaches
         # the agent before it does.
         self.stale: list[SpeechEvent] = []
@@ -77,10 +83,12 @@ class Engine:
         self.heard.put_nowait(pcm)
 
     async def interrupt(self, heard: float) -> None:
+        await self._hang("interrupt")
         await self._finish_saying()
         self.interrupted.append(heard)
 
     async def drop(self) -> None:
+        await self._hang("drop")
         await self._finish_saying()
         self.dropped += 1
 
@@ -94,6 +102,11 @@ class Engine:
 
     async def aclose(self) -> None:
         self.closed = True
+        await self._hang("aclose")
+
+    async def _hang(self, method: str) -> None:
+        if self.hangs == method:
+            await asyncio.Event().wait()
 
 
 class Room:
@@ -166,9 +179,12 @@ class Kept:
         self.reasons: list[str] = []
         # What its transactions fail with.
         self.failing: Exception | None = None
+        # Those begun.
+        self.transactions = 0
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[Kept]:
+        self.transactions += 1
         # A transaction takes a while.
         await asyncio.sleep(0)
         if self.failing is not None:
@@ -207,7 +223,7 @@ class Held:
     """A conversation that the agent holds."""
 
     conversation: Conversation
-    engine: Engine
+    engine: Any
     room: Room
     store: Kept
     task: asyncio.Task[None]
@@ -221,13 +237,15 @@ class Held:
 
 
 @asynccontextmanager
-async def held(make_settings: Any, engine: Engine | None = None) -> AsyncIterator[Held]:
+async def held(
+    make_settings: Any, engine: Engine | GeminiEngine | None = None, **settings: Any
+) -> AsyncIterator[Held]:
     """An agent in a conversation, which leaves it as the block ends."""
     engine, room = engine or Engine(), Room()
     kept = Kept(conversation())
     assert kept.kept is not None
     agent = Agent(
-        make_settings().conversation,
+        make_settings(conversation=settings).conversation,
         kept,  # type: ignore[arg-type]
         Rooms(),
         lambda _: engine,
@@ -572,7 +590,7 @@ async def test_a_message_of_a_type_that_the_agent_does_not_know_is_ignored(
         # A goodbye, whose answer is not spoken: its turn is closed.
         ([*SPEECH, Goodbye(), Said("Bye!")], ["turn.start", "turn.speech_end"], "user"),
         (
-            [*SPEECH, Heard("so I told her", final=True), Finished(), *SPEECH],
+            [*SPEECH, Heard("so I told her", final=True), Finished()],
             ["turn.start", "turn.cancel"],
             "done",
         ),
@@ -620,6 +638,46 @@ async def test_an_engine_that_stops_working_ends_it_error(
     assert record.conversation == str(talk.conversation.id)
 
 
+@pytest.mark.parametrize("method", ["interrupt", "drop"])
+async def test_an_engine_that_never_answers_ends_it_error(
+    make_settings: Any, caplog: pytest.LogCaptureFixture, method: str
+) -> None:
+    """Told to stop, it keeps the agent for engine_timeout, and not the conversation for ever."""
+    async with held(make_settings, engine_timeout=0.05) as talk:
+        talk.engine.hangs = method
+        talk.engine.say(*SPEECH)
+        if method == "drop":
+            talk.engine.say(Heard("", final=True), Finished())
+        else:
+            talk.engine.say(Voice(bytes(24_000)))
+            *_, answer = [await talk.room.hear() for _ in range(3)]
+            talk.room.interrupted(answer["response"])
+        assert await talk.over() == "error"
+    [record] = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert record.getMessage() == "the agent failed in a conversation"
+
+
+async def test_a_conversation_ends_though_its_engine_never_closes(
+    make_settings: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The device waits for the end: it is kept first."""
+    async with held(make_settings, engine_timeout=0.2) as talk:
+        talk.engine.hangs = "aclose"
+        talk.engine.say(*SPEECH, Goodbye())
+        await until(lambda: talk.engine.closed)
+        assert talk.store.reasons == ["user"]
+        assert not talk.task.done()
+        assert await talk.over() == "user"
+    [record] = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert record.getMessage() == "the agent could not close a conversation's engine"
+
+
+async def test_a_turn_that_the_model_waits_for_is_dropped(make_settings: Any) -> None:
+    async with held(make_settings, input_wait=0.05) as talk:
+        talk.engine.say(*SPEECH, Heard("", final=True), Waits())
+        assert await talk.room.hear_types(2) == ["turn.start", "turn.cancel"]
+
+
 async def test_a_room_that_the_agent_cannot_join_ends_it_error(
     make_settings: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -659,10 +717,11 @@ async def test_an_agent_told_to_stop_ends_its_conversation(make_settings: Any) -
         talk.engine.say(SpeechStarted())
         await talk.room.hear()
         talk.task.cancel()
-        # It is in its last transaction, or about to be.
+        # It is in its last transaction.
         async with asyncio.timeout(SOON):
-            while not talk.engine.closed:
+            while talk.store.transactions < 2:
                 await asyncio.sleep(0)
+        assert talk.store.reasons == []
         talk.task.cancel()
         await asyncio.wait([talk.task], timeout=SOON)
         assert talk.task.cancelled()
@@ -758,3 +817,100 @@ async def test_a_store_that_fails_as_it_begins_fails_the_agent(make_settings: An
     with pytest.raises(ConnectionError):
         await agent.attend(str(uuid.uuid7()), room)
     assert rooms.closed == [] and room.joined is None
+
+
+# With Gemini's engine, over a Live API of the tests' own (tests/gemini.py).
+
+
+@asynccontextmanager
+async def held_by_gemini(
+    make_settings: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **settings: Any
+) -> AsyncIterator[tuple[Held, LiveApi]]:
+    async with live_api(tmp_path) as (api, certificate):
+        monkeypatch.setenv("SSL_CERT_FILE", str(certificate))
+        shipped = make_settings().conversation.gemini
+        gemini = shipped.model_copy(update={"url": api.url, "retry_delay": 0})
+        engine = GeminiEngine(gemini, "a-key-of-the-tests", conversation())
+        async with held(make_settings, engine, **settings) as talk:
+            yield talk, api
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ([waits()], [ended()]),
+        ([], [waits(), ended()]),
+        ([], [ended_waiting()]),
+        ([ended()], [waits()]),
+        ([ended(), waits()], []),
+    ],
+    ids=["around", "after", "after, in one", "around, the end first", "before, the end first"],
+)
+async def test_a_person_who_goes_on_after_a_pause_is_heard(
+    make_settings: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    before: list[dict[str, Any]],
+    after: list[dict[str, Any]],
+) -> None:
+    """Though the model ends the turn in which it waits: they are neither cut off nor, in the
+    conversation's first turn, hung up on, in whichever order Google says so."""
+    async with held_by_gemini(make_settings, tmp_path, monkeypatch, verdict_wait=0.1) as (
+        talk,
+        api,
+    ):
+        session = await api.session()
+        await session.say(activity("START"), wrote("bật đèn", finished=True), activity("END"))
+        await session.say(*before)
+        if waits() in before:
+            await asyncio.sleep(0.2)
+        await session.say(activity("START"), *after)
+        assert (await talk.room.hear())["type"] == "turn.start"
+        await asyncio.sleep(0.2)
+        await session.say(wrote("phòng khách", finished=True), activity("END"))
+        await session.say(voice(bytes(480)), ended())
+        told = [await talk.room.hear() for _ in range(3 if waits() in before else 4)]
+        assert [each["type"] for each in told][-3:] == [
+            "turn.speech_end",
+            "response.start",
+            "response.end",
+        ]
+        # A turn that the model waited in goes on; else their words are of a new one, which ends it.
+        assert all(each["type"] == "turn.start" for each in told[:-3])
+        assert talk.store.reasons == []
+
+
+@pytest.mark.parametrize("answered", [True, False])
+async def test_a_first_question_whose_session_is_lost_ends_nothing(
+    make_settings: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answered: bool
+) -> None:
+    """The next is asked it; and a turn that nobody judged is not one that was not for the
+    device."""
+    async with held_by_gemini(make_settings, tmp_path, monkeypatch, input_wait=0.5) as (talk, api):
+        session = await api.session()
+        question = wrote("mấy giờ rồi", finished=True)
+        await session.say(activity("START"), question, activity("END"))
+        assert (await talk.room.hear())["type"] == "turn.start"
+        session.break_off()
+        session = await api.session()
+        assert "mấy giờ rồi" in str(await session.told())
+        if answered:
+            await session.say(voice(bytes(480)), ended())
+            types = await talk.room.hear_types(3)
+            assert types == ["turn.speech_end", "response.start", "response.end"]
+        else:
+            dropped = await talk.room.hear()
+            assert (dropped["type"], dropped["reason"]) == ("turn.cancel", "unfinished")
+        assert talk.store.reasons == []
+
+
+async def test_a_quota_that_runs_out_ends_the_conversation_for_it(
+    make_settings: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with held_by_gemini(make_settings, tmp_path, monkeypatch) as (talk, api):
+        session = await api.session()
+        await session.say(activity("START"), wrote("mấy giờ rồi"))
+        await session.close(1011, "Resource has been exhausted (e.g. check quota).")
+        await asyncio.wait_for(talk.task, SOON)
+        assert talk.store.reasons == ["limit_reached"]
+        assert api.connections == 1

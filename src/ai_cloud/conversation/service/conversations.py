@@ -41,6 +41,8 @@ class Conversations:
         self._rooms = rooms
         self._agent = agent
         self._open_timeout = open_timeout
+        # The endings of the openings that ran out of time.
+        self._forsaking: set[asyncio.Task[None]] = set()
 
     async def open(self, requested: Requested) -> Opened | Refused:
         """Open the conversation that ``requested`` asks for: kept first, in place of the one
@@ -78,10 +80,14 @@ class Conversations:
         except BaseException as error:
             # An opening cut at any step, its COMMIT included, leaves no conversation waiting
             # for it.
-            await asyncio.shield(self._forsake(conversation))
+            forsaking = asyncio.create_task(self._forsake(conversation))
             if isinstance(error, TimeoutError) and limit.expired():
+                # The device is answered first: what took so long may do so again.
+                self._forsaking.add(forsaking)
+                forsaking.add_done_callback(self._forsaken)
                 log.warning("a conversation did not open in time", extra=_about(conversation))
                 return Refused(Code.UNAVAILABLE)
+            await asyncio.shield(forsaking)
             raise
 
     async def _open(self, conversation: Conversation, rooms: Rooms) -> Opened | Refused:
@@ -121,6 +127,12 @@ class Conversations:
                 await store.end(
                     conversation.id, EndReason.ERROR, now(), device_id=conversation.device_id
                 )
+
+    def _forsaken(self, forsaking: asyncio.Task[None]) -> None:
+        self._forsaking.discard(forsaking)
+        if not forsaking.cancelled() and (error := forsaking.exception()) is not None:
+            # Its sweep ends it (docs/decisions/0031-conversations.md, decision 9).
+            log.warning("a conversation that did not open was not ended", exc_info=error)
 
     async def _registered(self, conversation: Conversation) -> bool:
         """Whether the home of the device of ``conversation`` still holds it under the

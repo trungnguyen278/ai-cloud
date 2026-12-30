@@ -40,6 +40,10 @@ from ai_cloud.conversation.domain.turns import (
 
 # How long the tests' engine takes to say something of a speech, in seconds.
 WAIT = 4.0
+# How long the person takes to go on, at most, once the model waits for them.
+INPUT_WAIT = 8.0
+# How long the model may take to say that it waits, once it said that it says no more.
+VERDICT_WAIT = 0.25
 PCM = b"\x01\x00" * 8
 SPEECH = (SpeechStarted(), SpeechEnded())
 
@@ -55,7 +59,13 @@ class Talk:
 
     def __init__(self, *languages: str) -> None:
         numbers = itertools.count(1)
-        self.turns = Turns(languages or ("vi", "en"), WAIT, new_id=lambda: number(next(numbers)))
+        self.turns = Turns(
+            languages or ("vi", "en"),
+            WAIT,
+            INPUT_WAIT,
+            VERDICT_WAIT,
+            new_id=lambda: number(next(numbers)),
+        )
         self.now = 0.0
 
     def after(self, *events: SpeechEvent) -> list[Step]:
@@ -64,6 +74,13 @@ class Talk:
         for event in events:
             self.now += 1
             steps += self.turns.after(event, self.now)
+        return steps
+
+    def judged(self, silent: float) -> list[Step]:
+        """The steps of a turn that is dropped for the model's silence, at ``silent``."""
+        assert self.turns.deadline == silent + VERDICT_WAIT
+        steps = self.turns.expired()
+        assert self.turns.deadline is None
         return steps
 
 
@@ -146,12 +163,13 @@ def test_a_turn_that_the_engine_ends_in_silence_is_dropped_for_its_words(said, r
     any; the transcript and the silence come in no order."""
     pieces = [Heard(each) for each in said[:-1]] + [Heard(said[-1], final=True)]
     for events in ([*pieces, Finished()], [Finished(), *pieces]):
+        silent = 7 + events.index(Finished())
         talk = Talk()
         # After a turn that was answered: a first turn's drop may end the conversation.
         talk.after(*SPEECH, Voice(PCM), Finished())
         assert talk.after(*SPEECH) == [TurnStarted(number(3))]
-        assert talk.after(*events) == [TurnDropped(number(3), reason)]
-        assert talk.turns.deadline is None
+        assert talk.after(*events) == []
+        assert talk.judged(silent) == [TurnDropped(number(3), reason)]
         assert talk.after(Finished()) == []
 
 
@@ -172,15 +190,26 @@ def test_a_silence_waits_for_no_more_words_once_there_are_some() -> None:
     """d1.4: any words make it a speech that was not for the device."""
     talk = Talk()
     talk.after(*SPEECH, Voice(PCM), Finished(), *SPEECH, Heard("pass the"))
-    assert talk.after(Finished()) == [TurnDropped(number(3), DropReason.NOT_FOR_DEVICE)]
+    assert talk.after(Finished()) == []
+    assert talk.judged(talk.now) == [TurnDropped(number(3), DropReason.NOT_FOR_DEVICE)]
+
+
+def test_a_silence_moves_no_deadline_back() -> None:
+    """d1.2: answer_wait from the end of the speech, whatever the model said of it since."""
+    talk = Talk()
+    talk.after(*SPEECH, Heard("pass the", final=True), Heard(""), Heard(""))
+    ended = talk.now - 3
+    assert talk.after(Finished()) == []
+    assert talk.turns.deadline == ended + WAIT < talk.now + VERDICT_WAIT
 
 
 def test_a_silence_before_the_speech_ended_judges_none_of_it() -> None:
     """It is the one that the model kept of what came before."""
     talk = Talk()
     talk.after(SpeechStarted(), Heard("pass the"))
-    assert talk.after(Finished()) == []
-    assert talk.after(SpeechEnded(), Voice(PCM))[0] == TurnTaken(number(1))
+    assert talk.after(Finished(), SpeechEnded()) == []
+    assert talk.turns.deadline == talk.now + WAIT
+    assert talk.after(Voice(PCM))[0] == TurnTaken(number(1))
 
 
 def test_a_speech_that_the_engine_says_nothing_of_is_dropped_at_the_deadline() -> None:
@@ -203,22 +232,20 @@ def test_the_first_turn_dropped_as_not_for_the_device_ends_the_conversation(late
     done; a first turn that is a noise's, or a later one that is not for it, ends nothing."""
     talk = Talk()
     steps = talk.after(*SPEECH, Heard("so I told her", final=True))
-    steps += talk.turns.expired() if late else talk.after(Finished())
+    steps += [] if late else talk.after(Finished())
+    steps += talk.turns.expired()
     assert steps == [
         TurnStarted(number(1)),
         TurnDropped(number(1), DropReason.NOT_FOR_DEVICE),
         ConversationOver(Outcome.DONE),
     ]
     noise = Talk()
-    assert noise.after(*SPEECH, Heard("", final=True), Finished()) == [
-        TurnStarted(number(1)),
-        TurnDropped(number(1), DropReason.NOISE),
-    ]
+    assert noise.after(*SPEECH, Heard("", final=True), Finished()) == [TurnStarted(number(1))]
+    assert noise.judged(noise.now) == [TurnDropped(number(1), DropReason.NOISE)]
     # The second is not the first, though the first was dropped.
-    assert noise.after(*SPEECH, Heard("so I told her", final=True), Finished()) == [
-        TurnStarted(number(2)),
-        TurnDropped(number(2), DropReason.NOT_FOR_DEVICE),
-    ]
+    steps = noise.after(*SPEECH, Heard("so I told her", final=True), Finished())
+    assert steps == [TurnStarted(number(2))]
+    assert noise.judged(noise.now) == [TurnDropped(number(2), DropReason.NOT_FOR_DEVICE)]
 
 
 def test_a_new_turn_takes_the_place_of_one_that_was_not_closed() -> None:
@@ -231,16 +258,19 @@ def test_a_new_turn_takes_the_place_of_one_that_was_not_closed() -> None:
     # The words of the first are not the second's, nor is its silence, which comes as the
     # person speaks again.
     assert talk.after(Finished(), SpeechEnded()) == []
-    assert talk.after(Heard("", final=True), Finished()) == [
-        TurnDropped(number(2), DropReason.NOISE)
-    ]
+    assert talk.after(Heard("", final=True), Finished()) == []
+    assert talk.judged(talk.now) == [TurnDropped(number(2), DropReason.NOISE)]
+    # Nor is a silence of the first that came before it.
+    talk.after(*SPEECH, Heard("one more", final=True), Finished(), *SPEECH)
+    assert talk.after(Heard("and another", final=True)) == []
+    assert talk.turns.deadline == talk.now - 1 + WAIT
     # One that was taken and not answered: the answer is the new one's, once it is spoken.
     talk.after(*SPEECH, ToolCalled(), SpeechStarted())
     assert talk.after(Finished(), SpeechEnded()) == []
     assert talk.after(Voice(PCM)) == [
-        TurnTaken(number(4)),
-        AnswerStarted(number(5), number(4), "vi"),
-        AnswerVoiced(number(5), PCM),
+        TurnTaken(number(6)),
+        AnswerStarted(number(7), number(6), "vi"),
+        AnswerVoiced(number(7), PCM),
     ]
 
 
@@ -250,12 +280,109 @@ def test_a_model_that_waits_leaves_the_turn_open_for_the_rest() -> None:
     talk = Talk()
     talk.after(*SPEECH, Heard("turn on the", final=True))
     assert talk.after(Waits()) == []
+    assert talk.after(SpeechStarted()) == []
     assert talk.turns.deadline is None
-    assert talk.after(SpeechStarted(), SpeechEnded()) == []
+    assert talk.after(SpeechEnded()) == []
     assert talk.turns.deadline == talk.now + WAIT
     assert talk.after(Voice(PCM))[0] == TurnTaken(number(1))
     # With no turn open, it says nothing.
     assert talk.after(Finished(), Waits()) == [AnswerEnded(number(2))]
+    assert talk.turns.deadline is None
+    # Nor of a speech that it has not heard whole.
+    assert talk.after(SpeechStarted(), Waits(), SpeechEnded()) == [TurnStarted(number(3))]
+    assert talk.turns.deadline == talk.now + WAIT
+
+
+@pytest.mark.parametrize("words", ["turn on the", ""])
+def test_a_turn_whose_rest_never_comes_is_dropped(words: str) -> None:
+    """ADR-0036, d1: input_wait past the end of the speech, unfinished whatever it held, and
+    the conversation goes on, though it is its first turn."""
+    talk = Talk()
+    talk.after(*SPEECH)
+    ended = talk.now
+    talk.after(Heard(words, final=True), Waits())
+    assert talk.turns.deadline == ended + INPUT_WAIT
+    # A model that says again that it waits, or that ends its turn, does not make it longer.
+    for again in (Finished(), Waits(), Heard("", final=True)):
+        assert talk.after(again) == []
+        assert talk.turns.deadline == ended + INPUT_WAIT
+    assert talk.turns.expired() == [TurnDropped(number(1), DropReason.UNFINISHED)]
+    assert talk.turns.deadline is None
+
+
+def test_the_wait_starts_again_once_the_person_went_on() -> None:
+    talk = Talk()
+    talk.after(*SPEECH, Waits(), *SPEECH)
+    ended = talk.now
+    assert talk.after(Waits()) == []
+    assert talk.turns.deadline == ended + INPUT_WAIT
+
+
+def test_a_model_that_waits_after_all_judged_nothing() -> None:
+    """Its silence is none of its judgement once it says that it waits, though the words came
+    before both, nor once the person goes on."""
+    words = Heard("turn on the", final=True)
+    for events in ([Finished(), Waits(), words], [words, Finished(), Waits()]):
+        talk = Talk()
+        talk.after(*SPEECH)
+        ended = talk.now
+        assert talk.after(*events) == []
+        assert talk.turns.deadline == ended + INPUT_WAIT
+        assert talk.after(*SPEECH, words) == []
+        assert talk.turns.deadline == talk.now - 1 + WAIT
+
+
+def test_a_model_that_says_something_while_it_waits_answers_the_turn() -> None:
+    talk = Talk()
+    talk.after(*SPEECH, Waits())
+    assert talk.after(Voice(PCM), Finished()) == [
+        TurnTaken(number(1)),
+        AnswerStarted(number(2), number(1), "vi"),
+        AnswerVoiced(number(2), PCM),
+        AnswerEnded(number(2)),
+    ]
+    assert talk.after(SpeechStarted()) == [TurnStarted(number(3))]
+
+
+@pytest.mark.parametrize("begun", [Voice(PCM), ToolCalled()])
+def test_an_answer_ends_though_the_model_then_waits_for_the_person(begun) -> None:
+    talk = Talk()
+    talk.after(*SPEECH, begun)
+    assert talk.after(Waits())[-1] == AnswerEnded(number(2))
+    assert not talk.turns.answering
+    assert talk.after(SpeechStarted()) == [TurnStarted(number(3))]
+
+
+def test_what_comes_late_takes_no_turn_that_is_still_spoken() -> None:
+    """The model's answer to a speech, which it begins as the person speaks again: the new
+    turn is taken after its own speech alone."""
+    talk = Talk()
+    talk.after(*SPEECH, SpeechStarted())
+    assert talk.after(Voice(PCM), Stopped()) == [
+        AnswerStarted(number(3), None, "vi"),
+        AnswerVoiced(number(3), PCM),
+        AnswersStopped(),
+    ]
+    assert talk.after(SpeechEnded(), Voice(PCM), Finished()) == [
+        TurnTaken(number(2)),
+        AnswerStarted(number(4), number(2), "vi"),
+        AnswerVoiced(number(4), PCM),
+        AnswerEnded(number(4)),
+    ]
+    # Of a tool's result, whose turn was answered already, as of an answer.
+    called = Talk()
+    called.after(*SPEECH, ToolCalled(), Finished(), SpeechStarted())
+    assert called.after(Voice(PCM))[0] == AnswerStarted(number(4), None, "vi")
+    late = Talk()
+    late.after(*SPEECH, SpeechStarted())
+    assert late.after(ToolCalled()) == []
+
+
+def test_the_rest_of_a_turn_that_waits_is_no_more_answered_early_than_a_new_one() -> None:
+    talk = Talk()
+    talk.after(*SPEECH, Waits(), SpeechStarted())
+    assert talk.after(ToolCalled()) == []
+    assert talk.after(SpeechEnded(), ToolCalled()) == [TurnTaken(number(1))]
 
 
 def test_the_rest_of_a_turn_that_waits_is_written_down_before_it_is_judged() -> None:
@@ -263,8 +390,11 @@ def test_the_rest_of_a_turn_that_waits_is_written_down_before_it_is_judged() -> 
     # A noise, of which the model wants more.
     talk.after(*SPEECH, Heard("", final=True), Waits(), *SPEECH)
     # Its silence waits for the words of the rest.
+    silent = talk.now + 1
     assert talk.after(Finished()) == []
-    assert talk.after(Heard("never mind", final=True)) == [
+    assert talk.turns.deadline == silent - 1 + WAIT
+    assert talk.after(Heard("never mind", final=True)) == []
+    assert talk.judged(silent) == [
         TurnDropped(number(1), DropReason.NOT_FOR_DEVICE),
         ConversationOver(Outcome.DONE),
     ]

@@ -18,6 +18,15 @@ FILE_SUFFIX = "_FILE"
 
 def read_secret(name: str, environ: Mapping[str, str] | None = None) -> str:
     """The secret called ``name``; ``ConfigError`` if it is missing, empty or set twice."""
+    value = read_optional_secret(name, environ)
+    if value is None:
+        raise ConfigError(f"{name} is not set, nor {name}{FILE_SUFFIX}")
+    return value
+
+
+def read_optional_secret(name: str, environ: Mapping[str, str] | None = None) -> str | None:
+    """The secret called ``name``, which the process can do without: None if it is missing or
+    empty, and ``ConfigError`` if it is set twice, or cannot be read."""
     environ = os.environ if environ is None else environ
     value = environ.get(name)
     file = environ.get(name + FILE_SUFFIX)
@@ -32,6 +41,4 @@ def read_secret(name: str, environ: Mapping[str, str] | None = None) -> str:
             raise ConfigError(f"{name}{FILE_SUFFIX}: the file is not UTF-8") from None
         # A file written by hand or by an editor ends with a line break.
         value = value.rstrip("\r\n")
-    if not value:
-        raise ConfigError(f"{name} is not set, nor {name}{FILE_SUFFIX}")
-    return value
+    return value or None
