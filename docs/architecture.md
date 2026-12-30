@@ -233,6 +233,7 @@ ai-cloud/
 ├── config/              base.toml, and one file per environment
 ├── locales/             the texts that people read, one catalog per language
 ├── tests/               per module, and end to end against a simulated device
+├── tools/               what a person runs by hand, in no image: the live test of the models
 ├── deploy/              Compose files: development's stores, and the production deployment
 └── docs/
 ```

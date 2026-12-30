@@ -1,0 +1,128 @@
+# The live test's settings (README.md beside this file; docs/decisions/0017-voice-models.md,
+# decision 9). What it asks of the model is the engine's own, config/base.toml's
+# [conversation.gemini], but for what each variant here changes.
+
+# The environment whose configuration the engine's settings come from.
+environment = "development"
+# The conversation's languages, in their order, and its time zone, as a device gives them.
+languages = ["vi", "en"]
+time_zone = "Asia/Ho_Chi_Minh"
+# How many times each conversation is held. The first round answers every question once; the others
+# are for the delays, whose 99th percentile answer_wait needs, and for how often.
+repeats = 3
+# US dollars, at Google's list prices ([conversation.prices]), past which it asks nothing more: of
+# all that the folder's logs say was taken. On the free tier none of it is charged.
+most = 3
+# Tokens of input a minute that the free tier takes (docs/decisions/0017-voice-models.md, Context,
+# read 2026-12-23): a conversation waits until it has room in them. The quota's step alone passes
+# them, to see what Google does.
+tokens_per_minute = 65000
+# Seconds of sound that the engine is given at a time.
+piece = 0.02
+# Seconds after an answer, or a silence, in which nothing more comes, past which the next clip is
+# played: a message that comes after an end is to be seen.
+rest = 2
+# Seconds without a word from the model past which it is taken to say nothing. Well past
+# answer_wait, which this is to measure.
+patience = 12
+# Conversations in a row that do not open, tried a minute apart, at which the run stops: a network
+# that is gone for less is waited for. Where none was opened before, the first one stops it.
+offline = 6
+# Seconds of an answer that are heard before a clip cuts into it, or before it is stopped.
+into = 2
+# Seconds that the model has to tell what a turn that was stopped took: the engine's own
+# count_timeout, long enough here to see how late a count comes.
+count_timeout = 5
+# Seconds for which the last step waits for Google to say that it closes the session: past the 60
+# minutes that a connection lasts.
+hour = 3900
+# What the cost and the time are reckoned with before they are known: seconds of an answer, and of
+# the long one, which is also how long a model that does not stop is listened to.
+answer = 10
+long_answer = 60
+# Seconds before the end of a speech, as its loudness has it, from which on it is not cut short: a
+# last breath, or a click after it.
+near = 0.3
+
+[quota]
+# The step that goes past tokens_per_minute, for what Google closes a session with: tokens that its
+# instructions are filled up to, and the questions asked at most. Each is charged the whole again.
+# Three of them in any 60 seconds are more than twice the limit, which some minute of Google's then
+# passes wherever it begins: Google does not say (Rate limits, read 2026-12-31).
+tokens = 50000
+questions = 6
+
+[recording]
+# How loud a stretch of 20 ms is, of the clip's loudest, to be speech.
+loudness = 0.05
+# Seconds of quiet that part two stretches of speech, and those that a stretch lasts at least: a
+# shorter one is a click.
+apart = 0.2
+shortest = 0.1
+# Seconds kept before the speech and after it, more than apart.
+margin = 0.3
+# Seconds before the key that ends a recording that are left out: the key itself is heard.
+key = 0.2
+# The loudest stretch of a clip at least, of the most that a sample holds: under it, the microphone
+# heard nothing.
+quiet = 0.01
+# Samples at the most that one holds, past which the voice was too loud for the microphone.
+full = 10
+
+[variants.automatic]
+detection = "automatic"
+silence = 0.8
+
+[variants.automatic-500]
+# The other end of the half to 0.8 of a second that Google recommends.
+detection = "automatic"
+silence = 0.5
+
+[variants.manual]
+detection = "manual"
+silence = 0.8
+
+# The clips, in the order in which they are recorded. say: the sentence. how: what else to do.
+# expects: words of which a right answer has one. pause: seconds of the pause that it has at least.
+
+[clips.question]
+say = "Vì sao bầu trời có màu xanh?"
+how = "Ask it as you would ask the robot."
+expects = ["ánh sáng", "mặt trời", "khí quyển"]
+
+[clips.english]
+say = "What is the capital of France?"
+how = "In English."
+expects = ["paris"]
+
+[clips.mixed]
+say = "Từ butterfly trong tiếng Việt nghĩa là gì?"
+how = "With the one English word in it."
+expects = ["bướm"]
+
+[clips.pause]
+say = "Nếu con mèo của tôi tên là Mướp thì ... con mèo của tôi tên là gì?"
+how = "At the dots, stop for about three seconds, as if you were thinking, then go on."
+expects = ["mướp"]
+pause = 2
+
+[clips.long]
+say = "Kể cho tôi nghe một câu chuyện thật dài về một con rồng."
+how = "Ask it as you would ask the robot."
+
+[clips.barge]
+say = "Khoan đã, hai cộng hai bằng mấy?"
+how = "As if you cut into what the robot is saying."
+expects = ["bốn", "4"]
+
+[clips.goodbye]
+say = "Cảm ơn nhé, tạm biệt."
+how = "As you would end the conversation."
+
+[clips.aside]
+say = "Mẹ ơi, tối nay nhà mình ăn canh chua hay ăn thịt kho?"
+how = "Turn away from the PC, and say it as if to someone else in the room."
+
+[clips.television]
+say = ""
+how = "Play any news in Vietnamese on your phone, a metre or two from the PC, and let some ten seconds of it be recorded. Say nothing yourself."

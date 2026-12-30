@@ -38,6 +38,7 @@ dev = [
     { name = "pytest" },
     { name = "pyyaml" },
     { name = "ruff" },
+    { name = "sounddevice" },
     { name = "testcontainers" },
 ]
 
@@ -74,6 +75,7 @@ dev = [
     { name = "pytest", specifier = ">=9.2,<10" },
     { name = "pyyaml", specifier = ">=6.0.3,<7" },
     { name = "ruff", specifier = ">=0.17,<0.18" },
+    { name = "sounddevice", specifier = ">=0.5.6,<1" },
     { name = "testcontainers", specifier = ">=4.15,<5" },
 ]
 
