@@ -1,17 +1,20 @@
 # SPDX-License-Identifier: MIT
-"""The conversations' table, in the ``conversation`` schema, and their outbox. Its migrations
+"""The conversations' tables, in the ``conversation`` schema, and their outbox. Its migrations
 are in ``migrations/``, beside it."""
 
 from pathlib import Path
 
 from sqlalchemy import (
     ARRAY,
+    BigInteger,
     Boolean,
     CheckConstraint,
     Column,
+    Date,
     DateTime,
     Double,
     Index,
+    Numeric,
     Table,
     Text,
     Uuid,
@@ -65,6 +68,24 @@ conversations = Table(
     Index("ix_conversations_registration", "device_id", "registered", "id"),
     # Those that ended, for their sweep past ended_retention.
     Index("ix_conversations_ended", "end_time", postgresql_where=text("end_time IS NOT NULL")),
+)
+
+# What the conversations of each day took of their models, for the whole cloud: it names no
+# conversation, home nor device, and stays when they go (PRIV-4;
+# docs/decisions/0034-metering-and-the-daily-budget.md, decision 2). Some fourteen rows a day,
+# kept for good.
+model_use = Table(
+    "model_use",
+    tables,
+    # The budget's day, which begins in [conversation.budget] zone.
+    Column("day", Date, primary_key=True),
+    Column("provider", Text, primary_key=True),
+    Column("model", Text, primary_key=True),
+    # What its provider counts: a Kind (domain/budget.py).
+    Column("kind", Text, primary_key=True),
+    Column("units", BigInteger, nullable=False),
+    # In US dollars, at the prices as they were.
+    Column("cost", Numeric, nullable=False),
 )
 
 # What happened to them, for the worker (docs/decisions/0009-domain-events.md).

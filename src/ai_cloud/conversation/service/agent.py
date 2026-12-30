@@ -4,7 +4,9 @@
 device of the turns and the answers that ``Turns`` makes of the engine's events, and plays the
 answers. It ends the conversation when ``Turns`` says so, and, ``error``, whenever it leaves it
 otherwise: the store keeps the first end alone, whoever's it is, so a conversation that
-its device ended already keeps its device's."""
+its device ended already keeps its device's. What its engine's models take goes to the day's
+budget, which ends the conversation as it runs out
+(docs/decisions/0034-metering-and-the-daily-budget.md)."""
 
 import asyncio
 import logging
@@ -15,7 +17,7 @@ from datetime import UTC, datetime
 from uuid import UUID
 
 from ai_cloud.conversation.domain.model import Conversation
-from ai_cloud.conversation.domain.speech import SpeechEvent, forget_output
+from ai_cloud.conversation.domain.speech import LimitReached, SpeechEvent, forget_output
 from ai_cloud.conversation.domain.turns import (
     AnswerEnded,
     AnswerSaid,
@@ -31,6 +33,7 @@ from ai_cloud.conversation.domain.turns import (
 )
 from ai_cloud.conversation.ports import Engine, Engines, Rooms, Stage, Store
 from ai_cloud.conversation.service.closing import close_once_left
+from ai_cloud.conversation.service.metering import Meter, budget_of
 from ai_cloud.conversation.settings import ConversationSettings
 from ai_cloud.devices.api import EndReason, device_identity
 from ai_cloud.shared.protocols import Schema, Unreadable, protocol_schema, read_json
@@ -65,6 +68,7 @@ class Agent:
         self._store = store
         self._rooms = rooms
         self._engines = engines
+        self._budget = budget_of(settings)
         self._from_device = protocol_schema("cloud", "from_device_in_room")
 
     async def attend(self, room: str, stage: Stage) -> None:
@@ -97,18 +101,25 @@ class Agent:
             return
         reason: str = EndReason.ERROR
         engine: Engine | None = None
+        meter = Meter(self._budget, self._store)
         try:
-            engine = self._engines(conversation)
-            exchange = _Exchange(conversation, stage, engine, self._from_device, self._settings)
+            engine = self._engines(conversation, meter.used)
+            exchange = _Exchange(
+                conversation, stage, engine, meter, self._from_device, self._settings
+            )
             reason = await exchange.run()
         except Exception:
             log.exception("the agent failed in a conversation", extra=about)
         finally:
-            # Kept though the process stops, and before the engine lets go of its model, which
-            # takes a while, or never does.
-            await asyncio.shield(self._end(conversation, reason))
-            if engine is not None:
-                await self._close(engine, about)
+            try:
+                # Kept though the process stops, and before the engine lets go of its model,
+                # which takes a while, or never does.
+                await asyncio.shield(self._end(conversation, reason))
+                if engine is not None:
+                    await self._close(engine, about)
+            finally:
+                # What its models took last is told as they are let go of.
+                await asyncio.shield(meter.settle())
 
     async def _close(self, engine: Engine, about: dict[str, str]) -> None:
         try:
@@ -143,6 +154,7 @@ class _Exchange:
         conversation: Conversation,
         stage: Stage,
         engine: Engine,
+        meter: Meter,
         from_device: Schema,
         settings: ConversationSettings,
     ) -> None:
@@ -150,6 +162,7 @@ class _Exchange:
         self._device = device_identity(conversation.device_id)
         self._stage = stage
         self._engine = engine
+        self._meter = meter
         self._from_device = from_device
         self._turns = Turns(
             conversation.languages, engine.answer_wait, settings.input_wait, settings.verdict_wait
@@ -173,6 +186,7 @@ class _Exchange:
                 tasks.create_task(feed) for feed in (self._hear(), self._read(), self._watch())
             ]
             speaker = _Speaker(self._stage, engine.voice_rate, tasks)
+            feeds.append(tasks.create_task(self._spend(speaker)))
             reason = await self._follow(speaker)
             for feed in feeds:
                 feed.cancel()
@@ -198,6 +212,13 @@ class _Exchange:
     async def _watch(self) -> None:
         await self._stage.closed()
         self._inbox.put_nowait(None)
+
+    async def _spend(self, speaker: _Speaker) -> None:
+        """Have the conversation end once the day has no room for its next turn. The answer
+        that took the last of it is paid for, and is said whole."""
+        await self._meter.spent()
+        await speaker.quiet()
+        self._inbox.put_nowait(LimitReached())
 
     async def _follow(self, speaker: _Speaker) -> str:
         clock = asyncio.get_running_loop().time
@@ -230,7 +251,7 @@ class _Exchange:
                 async with asyncio.timeout(self._engine_timeout):
                     await self._engine.drop()
                 if not self._turns.answering:
-                    forget_output(self._inbox)
+                    forget_output(self._inbox, ends=False)
                 log.info("the agent dropped a turn", extra={**self._about, "reason": str(reason)})
                 await self._stage.send(
                     {"type": "turn.cancel", "turn": str(turn), "reason": str(reason)}
@@ -265,7 +286,7 @@ class _Exchange:
                     return
                 async with asyncio.timeout(self._engine_timeout):
                     await self._engine.interrupt(cut.heard)
-                forget_output(self._inbox)
+                forget_output(self._inbox, ends=True)
                 for step in self._turns.interrupted():
                     await self._take(step, speaker)
 
@@ -292,6 +313,8 @@ class _Speaker:
         self._tasks = tasks
         self._steps: deque[Step] = deque()
         self._more = asyncio.Event()
+        # Set while it has nothing to say, and no answer is under way.
+        self._quiet = asyncio.Event()
         # The answer that the device was told of, until it is told of its end; and the seconds
         # of its voice that the room took.
         self.answering: UUID | None = None
@@ -306,7 +329,12 @@ class _Speaker:
             self._steps[-1] = AnswerSaid(step.response, last.text + step.text)
         else:
             self._steps.append(step)
+        self._quiet.clear()
         self._more.set()
+
+    async def quiet(self) -> None:
+        """Return once everything was said, to the end of the answer under way."""
+        await self._quiet.wait()
 
     async def hush(self) -> _Cut | None:
         """Say nothing more of what is waiting or playing: the answer cut short, if the device
@@ -335,6 +363,8 @@ class _Speaker:
         while True:
             while not self._steps:
                 self._more.clear()
+                if self.answering is None:
+                    self._quiet.set()
                 await self._more.wait()
             match self._steps.popleft():
                 case AnswerStarted(response, turn, language):

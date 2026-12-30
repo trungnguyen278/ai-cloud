@@ -1,0 +1,55 @@
+name: tmp
+on:
+  push:
+    branches: ["tmp/**"]
+permissions:
+  contents: read
+jobs:
+  test:
+    name: Lint and test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2]
+    # A hung step fails here, not at GitHub's 6-hour default. The slowest of the 35 passing jobs
+    # of the 40 latest runs (2026-11-21 to 2026-12-09) took 5.3 min; 20 min is twice that,
+    # rounded up to ten. A change that makes the job slower measures it again.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true  # ai-platform, at platform/: the protocols
+      # uv's release is the one the image is built with, read from the Dockerfile's FROM line,
+      # which Dependabot renews: one uv for CI, the image and a checkout, which a test holds
+      # this run to (tests/test_deploy.py). A line it cannot read fails the step, with an error
+      # on the Dockerfile ("Workflow commands", docs.github.com, 2026-12-24).
+      - name: uv's release, the image's
+        id: uv
+        run: |
+          release=$(sed -nE 's|^FROM ghcr.io/astral-sh/uv:([0-9.]+)@.*|\1|p' Dockerfile)
+          if [ -z "$release" ]; then
+            echo "::error file=Dockerfile::no FROM ghcr.io/astral-sh/uv:<release>@<digest> line"
+            exit 1
+          fi
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+      # Then Python as .python-version says. Pinned by commit, as setup-uv asks: it publishes no
+      # major tag.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: ${{ steps.uv.outputs.release }}
+      - name: Install, exactly as uv.lock has it
+        run: uv sync --locked
+      # For the tests of the cloud's client of LiveKit, and of its agent (tests/rooms.py).
+      - uses: ./.github/actions/livekit-server
+      - name: Run
+        env:
+          PART: ${{ matrix.part }}
+          PARTS: 3
+        run: bash .github/tmp/run.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: diag-${{ matrix.part }}
+          path: diag
+          if-no-files-found: ignore

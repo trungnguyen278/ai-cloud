@@ -7,20 +7,22 @@ import asyncio
 import json
 import logging
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
 import pytest
 from examples import steps
-from gemini import LiveApi, activity, ended, ended_waiting, live_api, voice, waits, wrote
+from gemini import LiveApi, activity, ended, ended_waiting, live_api, used, voice, waits, wrote
 from rooms import Rooms
 
 from ai_cloud.conversation.adapters.gemini import GeminiEngine
+from ai_cloud.conversation.domain.budget import Kind, Line, Spending, Use
 from ai_cloud.conversation.domain.model import Conversation
 from ai_cloud.conversation.domain.speech import (
     Finished,
@@ -36,6 +38,7 @@ from ai_cloud.conversation.domain.speech import (
     Voice,
     Waits,
 )
+from ai_cloud.conversation.ports import Used
 from ai_cloud.conversation.service import Agent
 from ai_cloud.shared.protocols import protocol_schema
 
@@ -47,7 +50,9 @@ SOON = 5.0
 # The most of an answer's text in one message: response.text's delta.
 DELTA = 4096
 AGENT_LOG = "ai_cloud.conversation.service.agent"
+METER_LOG = "ai_cloud.conversation.service.metering"
 SPEECH = (SpeechStarted(), SpeechEnded())
+MODEL = "gemini-4-live"
 
 
 class Engine:
@@ -68,6 +73,8 @@ class Engine:
         # What it was saying as it is told to stop, or that a turn was dropped, which reaches
         # the agent before it does.
         self.stale: list[SpeechEvent] = []
+        # What it does as it lets go of its model.
+        self.closes: Callable[[], None] = lambda: None
 
     def say(self, *events: SpeechEvent) -> None:
         for event in events:
@@ -102,6 +109,7 @@ class Engine:
 
     async def aclose(self) -> None:
         self.closed = True
+        self.closes()
         await self._hang("aclose")
 
     async def _hang(self, method: str) -> None:
@@ -171,12 +179,26 @@ class Room:
         self.texts.put_nowait(json.dumps({"type": "response.interrupted", "response": response}))
 
 
+def voiced(tokens: int) -> Use:
+    """What the model says that it took: ``tokens`` of voice, at 12 dollars a million."""
+    return Use("google", MODEL, {Kind.OUTPUT_AUDIO: tokens})
+
+
 class Kept:
-    """A store that keeps one conversation, or none."""
+    """A store that keeps one conversation, or none, and what its models took."""
 
     def __init__(self, conversation: Conversation | None) -> None:
         self.kept = conversation
         self.reasons: list[str] = []
+        self.lines: list[Line] = []
+        # The conversations that have not ended, this one included.
+        self.under_way = 1
+        # One transaction at a time, as the agent's store has it; whether it holds the budget;
+        # and whether it can be committed.
+        self._one = asyncio.Lock()
+        self.holding = False
+        self.commits = asyncio.Event()
+        self.commits.set()
         # What its transactions fail with.
         self.failing: Exception | None = None
         # Those begun.
@@ -189,7 +211,23 @@ class Kept:
         await asyncio.sleep(0)
         if self.failing is not None:
             raise self.failing
-        yield self
+        async with self._one:
+            try:
+                yield self
+                await self.commits.wait()
+            finally:
+                self.holding = False
+
+    async def hold_budget(self) -> None:
+        self.holding = True
+
+    async def record(self, day: date, lines: Collection[Line]) -> None:
+        assert self.holding
+        self.lines += lines
+
+    async def spending(self, day: date) -> Spending:
+        assert self.holding
+        return Spending(sum((line.cost for line in self.lines), Decimal(0)), self.under_way)
 
     async def conversation(self, conversation_id: UUID) -> Conversation | None:
         return self.kept if self.kept and self.kept.id == conversation_id else None
@@ -227,6 +265,13 @@ class Held:
     room: Room
     store: Kept
     task: asyncio.Task[None]
+    # What its engine was given to tell of its uses to, once the agent asked for one.
+    meters: list[Used]
+
+    def used(self, *uses: Use) -> None:
+        """Its engine tells that its model took ``uses``."""
+        for each in uses:
+            self.meters[0](each)
 
     async def over(self) -> str:
         """Why it ended, once the agent is out of it."""
@@ -238,21 +283,30 @@ class Held:
 
 @asynccontextmanager
 async def held(
-    make_settings: Any, engine: Engine | GeminiEngine | None = None, **settings: Any
+    make_settings: Any,
+    engine: Engine | GeminiEngine | None = None,
+    meters: list[Used] | None = None,
+    **settings: Any,
 ) -> AsyncIterator[Held]:
     """An agent in a conversation, which leaves it as the block ends."""
     engine, room = engine or Engine(), Room()
+    told: list[Used] = [] if meters is None else meters
     kept = Kept(conversation())
     assert kept.kept is not None
+
+    def engines(_: Conversation, used: Used) -> Any:
+        told.append(used)
+        return engine
+
     agent = Agent(
         make_settings(conversation=settings).conversation,
         kept,  # type: ignore[arg-type]
         Rooms(),
-        lambda _: engine,
+        engines,
     )
     task = asyncio.create_task(agent.attend(str(kept.kept.id), room))
     try:
-        yield Held(kept.kept, engine, room, kept, task)
+        yield Held(kept.kept, engine, room, kept, task, told)
     finally:
         task.cancel()
         await asyncio.wait([task])
@@ -302,6 +356,20 @@ async def test_a_turn_is_told_and_answered(make_settings: Any) -> None:
         assert engine.dropped == 0 and engine.interrupted == [] and room.hushed == 0
 
 
+def renamed(
+    names: dict[str, str], message: Mapping[str, Any], heard: Mapping[str, Any]
+) -> dict[str, Any]:
+    """An example's ``message``, with the ``names`` that the agent gives its turns and its
+    responses, as in ``heard``."""
+    for field in ("turn", "response"):
+        if field in message:
+            names.setdefault(message[field], heard[field])
+    return {
+        field: names.get(value, value) if field in ("turn", "response") else value
+        for field, value in message.items()
+    }
+
+
 async def test_the_agent_s_part_of_the_conversation_example_runs_as_it_says(
     make_settings: Any,
 ) -> None:
@@ -321,17 +389,6 @@ async def test_the_agent_s_part_of_the_conversation_example_runs_as_it_says(
         "turn.cancel": lambda _: [SpeechEnded(), Heard("", final=True), Finished()],
     }
     names: dict[str, str] = {}
-
-    def renamed(message: Mapping[str, Any], heard: Mapping[str, Any]) -> dict[str, Any]:
-        """``message``, with the names that the agent gave its turns and its responses."""
-        for field in ("turn", "response"):
-            if field in message:
-                names.setdefault(message[field], heard[field])
-        return {
-            field: names.get(value, value) if field in ("turn", "response") else value
-            for field, value in message.items()
-        }
-
     async with held(make_settings) as talk:
         due: list[Mapping[str, Any]] = []
         told = 0
@@ -350,7 +407,7 @@ async def test_the_agent_s_part_of_the_conversation_example_runs_as_it_says(
             talk.engine.say(*said[message["type"]](message))
             for each in due:
                 heard = await talk.room.hear()
-                assert heard == renamed(each, heard)
+                assert heard == renamed(names, each, heard)
                 told += 1
             due = []
         assert told == 12 and due == []
@@ -361,6 +418,62 @@ async def test_the_agent_s_part_of_the_conversation_example_runs_as_it_says(
         talk.store.reasons.append("idle")
         talk.room.out.set()
         assert await talk.over() == "idle"
+
+
+@pytest.mark.parametrize(
+    ("name", "said"),
+    [
+        pytest.param(
+            "turns.json",
+            [
+                # A cough.
+                [SpeechStarted()],
+                [SpeechEnded(), Heard("", final=True), Finished()],
+                # To look happy, which it has no words for.
+                [SpeechStarted()],
+                [SpeechEnded(), Heard("look happy", final=True, language="en"), ToolCalled()],
+                [],
+                [Finished()],
+                # What nobody goes on with.
+                [SpeechStarted()],
+                [SpeechEnded(), Heard("what's the weather in", final=True), Finished(), Waits()],
+                [SpeechStarted()],
+                [SpeechEnded(), Heard("that's all, thank you", final=True), Goodbye()],
+            ],
+            id="turns.json",
+        ),
+        pytest.param(
+            "room-closed.json",
+            [[SpeechStarted()], [SpeechEnded(), Heard("Mum, look!", final=True), Finished()]],
+            id="room-closed.json",
+        ),
+    ],
+)
+async def test_the_agent_s_part_of_the_examples_of_turns_runs_as_it_says(
+    make_settings: Any, name: str, said: list[list[SpeechEvent]]
+) -> None:
+    """The cloud link's examples of how turns close, and of a first turn that was not for the
+    device: what the engine says for each of the agent's messages, a response.start's coming with
+    its end; and the end of the conversation, which the cloud tells on the control channel."""
+    example = steps("cloud", name)
+    messages = [step["message"] for step in example if step["from"] == "agent"]
+    names: dict[str, str] = {}
+    async with held(make_settings, input_wait=0.2) as talk:
+        due: list[Mapping[str, Any]] = []
+        for message, says in zip(messages, said, strict=True):
+            due.append(message)
+            talk.engine.say(*says)
+            if not says:
+                continue
+            for each in due:
+                heard = await talk.room.hear()
+                assert heard == renamed(names, each, heard)
+            due = []
+        assert due == [] and len(set(names.values())) == len(names)
+        [end] = [step["message"] for step in example if "message" in step][-1:]
+        assert end["type"] == "conversation.end"
+        assert await talk.over() == end["reason"]
+        assert talk.room.sent.empty()
 
 
 async def test_the_device_s_microphone_reaches_the_engine(make_settings: Any) -> None:
@@ -743,13 +856,172 @@ async def test_an_end_that_the_store_cannot_keep_is_logged(
     assert record.getMessage() == "the agent could not end its conversation"
 
 
+# What its models take of the day (docs/decisions/0034-metering-and-the-daily-budget.md).
+
+# Dollars that a day may take, and that a turn takes at most.
+BUDGET = {"daily": 1, "hold": 0.1}
+
+
+def logged(caplog: pytest.LogCaptureFixture, level: int = logging.WARNING) -> list[Any]:
+    """What the log was told of the budget, of ``level`` or worse."""
+    return [each for each in caplog.records if each.name == METER_LOG and each.levelno >= level]
+
+
+async def test_the_end_of_the_day_s_budget_ends_the_conversation_once_its_answer_is_said(
+    make_settings: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """As soon as there is no room for another turn, and what was paid for is heard."""
+    async with held(make_settings, budget=BUDGET) as talk:
+        engine, room = talk.engine, talk.room
+        engine.say(*SPEECH, Voice(bytes(480)), Finished())
+        assert (await room.hear_types(4))[-1] == "response.end"
+        # 0.6 of 1.
+        talk.used(voiced(50_000))
+        room.plays.clear()
+        engine.say(*SPEECH, Voice(bytes(480)), Finished())
+        assert (await room.hear_types(3))[-1] == "response.start"
+        assert logged(caplog) == []
+        # 0.96, which leaves less than a turn may take.
+        talk.used(voiced(30_000))
+        await until(lambda: logged(caplog))
+        await asyncio.sleep(0.05)
+        assert talk.store.reasons == [] and room.sent.empty()
+        room.plays.set()
+        assert await room.hear_types(1) == ["response.end"]
+        assert await talk.over() == "limit_reached"
+    [said] = logged(caplog)
+    assert said.getMessage() == "the day's budget is spent: a conversation ends for it"
+    assert (said.spent, said.left, said.daily) == ("0.9600", "0.0400", "1.0000")
+    assert said.conversations == 1
+
+
+async def test_each_use_is_recorded_at_its_price_and_the_last_as_the_engine_closes(
+    make_settings: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """And the log tells how the day stands, but not whose conversation it was, nor whose
+    device (PRIV-4)."""
+    caplog.set_level(logging.INFO, METER_LOG)
+    async with held(make_settings, budget=BUDGET) as talk:
+        talk.engine.closes = lambda: talk.used(voiced(2_000))
+        talk.engine.say(SpeechStarted())
+        await talk.room.hear()
+        talk.used(Use("google", MODEL, {Kind.INPUT_AUDIO: 1_000, Kind.INPUT_TEXT: 0}))
+        await until(lambda: talk.store.lines)
+        assert talk.store.lines == [
+            Line("google", MODEL, Kind.INPUT_AUDIO, 1_000, Decimal("0.003"))
+        ]
+        talk.engine.say(SpeechEnded(), Goodbye())
+        assert await talk.over() == "user"
+        assert talk.store.lines[1:] == [
+            Line("google", MODEL, Kind.OUTPUT_AUDIO, 2_000, Decimal("0.024"))
+        ]
+    [said] = logged(caplog, logging.INFO)
+    assert said.getMessage() == "the day's use of the models"
+    assert (said.spent, said.left) == ("0.0270", "0.9730")
+    whose = talk.conversation
+    for name in (whose.id, whose.home_id, whose.device_id):
+        assert str(name) not in str(vars(said))
+
+
+async def test_a_use_that_is_told_as_another_is_written_is_counted_once(
+    make_settings: Any,
+) -> None:
+    async with held(make_settings, budget=BUDGET) as talk:
+        talk.engine.say(SpeechStarted())
+        await talk.room.hear()
+        talk.store.commits.clear()
+        talk.used(voiced(1_000))
+        await until(lambda: talk.store.lines)
+        talk.used(voiced(200), voiced(30))
+        talk.store.commits.set()
+        await until(lambda: len(talk.store.lines) == 2)
+        await asyncio.sleep(0.05)
+        assert [line.units for line in talk.store.lines] == [1_000, 230]
+
+
+async def test_a_use_whose_conversation_ends_as_it_is_written_is_counted_once(
+    make_settings: Any,
+) -> None:
+    """A write cut at its COMMIT may have been made."""
+    async with held(make_settings, budget=BUDGET) as talk:
+        talk.engine.say(SpeechStarted())
+        await talk.room.hear()
+        talk.store.commits.clear()
+        talk.used(voiced(1_000))
+        await until(lambda: talk.store.lines)
+        begun = talk.store.transactions
+        talk.engine.say(Goodbye())
+        # The conversation's end waits for its transaction.
+        await until(lambda: talk.store.transactions > begun)
+        talk.store.commits.set()
+        assert await talk.over() == "user"
+        assert [line.units for line in talk.store.lines] == [1_000]
+
+
+async def test_a_use_that_the_store_cannot_keep_waits_for_the_next(
+    make_settings: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    async with held(make_settings, budget=BUDGET) as talk:
+        talk.engine.say(SpeechStarted())
+        await talk.room.hear()
+        talk.store.failing = ConnectionError("the database is down")
+        # 0.06, less than a turn may take.
+        talk.used(voiced(5_000))
+        await until(lambda: logged(caplog))
+        assert talk.store.lines == [] and not talk.task.done()
+        talk.store.failing = None
+        talk.used(voiced(100))
+        await until(lambda: talk.store.lines)
+        assert [line.units for line in talk.store.lines] == [5_100]
+        assert talk.store.reasons == []
+    [said] = logged(caplog)
+    assert said.getMessage() == "the use of a conversation's models waits to be recorded"
+
+
+async def test_a_conversation_ends_error_before_it_spends_more_than_a_turn_unseen(
+    make_settings: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """And the log has what the store does not."""
+    async with held(make_settings, budget=BUDGET) as talk:
+        talk.engine.say(SpeechStarted())
+        await talk.room.hear()
+        talk.store.failing = ConnectionError("the database is down")
+        talk.used(voiced(5_000))
+        await until(lambda: logged(caplog))
+        # 0.12 in all.
+        talk.used(voiced(5_000))
+        await asyncio.wait_for(talk.task, SOON)
+    said = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert said == [
+        "the use of a conversation's models waits to be recorded",
+        "the agent failed in a conversation",
+        "the agent could not end its conversation",
+        "the use of a conversation's models was not recorded",
+    ]
+    assert logged(caplog)[-1].lost == f"{MODEL} output_audio_tokens 10000"
+
+
+async def test_what_gemini_says_that_it_took_is_recorded(
+    make_settings: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with held_by_gemini(make_settings, tmp_path, monkeypatch) as (talk, api):
+        session = await api.session()
+        await session.say(activity("START"), activity("END"), voice(bytes(480)))
+        end = used(ended(), responseTokenCount=100, responseTokensDetails={"AUDIO": 100})
+        await session.say(end)
+        await until(lambda: talk.store.lines)
+        assert talk.store.lines == [
+            Line("google", MODEL, Kind.OUTPUT_AUDIO, 100, Decimal("0.0012"))
+        ]
+
+
 # A room whose conversation is no more.
 
 
 def alone(make_settings: Any, kept: Conversation | None, rooms: Rooms) -> tuple[Agent, Kept]:
     """An agent that no engine helps: it holds no conversation."""
 
-    def engines(_conversation: Conversation) -> Engine:
+    def engines(_conversation: Conversation, _used: Used) -> Engine:
         pytest.fail("the agent asked for an engine")
 
     store = Kept(kept)
@@ -830,8 +1102,11 @@ async def held_by_gemini(
         monkeypatch.setenv("SSL_CERT_FILE", str(certificate))
         shipped = make_settings().conversation.gemini
         gemini = shipped.model_copy(update={"url": api.url, "retry_delay": 0})
-        engine = GeminiEngine(gemini, "a-key-of-the-tests", conversation())
-        async with held(make_settings, engine, **settings) as talk:
+        meters: list[Used] = []
+        engine = GeminiEngine(
+            gemini, "a-key-of-the-tests", conversation(), lambda use: meters[0](use)
+        )
+        async with held(make_settings, engine, meters, **settings) as talk:
             yield talk, api
 
 

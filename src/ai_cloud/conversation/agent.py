@@ -15,7 +15,7 @@ from ai_cloud.conversation.adapters.gemini import GeminiEngine
 from ai_cloud.conversation.adapters.livekit_room import LiveKitStage
 from ai_cloud.conversation.adapters.postgres import BriefStore
 from ai_cloud.conversation.domain.model import Conversation
-from ai_cloud.conversation.ports import Engine, Engines, Rooms
+from ai_cloud.conversation.ports import Engine, Engines, Rooms, Used
 from ai_cloud.conversation.service import Agent
 from ai_cloud.conversation.settings import ConversationSettings
 
@@ -45,9 +45,10 @@ async def hold(
 
 
 def _engines(settings: ConversationSettings, model_key: str | None) -> Engines:
-    def engine(conversation: Conversation) -> Engine:
+    def engine(conversation: Conversation, used: Used) -> Engine:
         if model_key is None:
+            # No model, whose use it could tell.
             return EchoEngine(settings.echo, conversation)
-        return GeminiEngine(settings.gemini, model_key, conversation)
+        return GeminiEngine(settings.gemini, model_key, conversation, used)
 
     return engine

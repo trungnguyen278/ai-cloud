@@ -1,0 +1,801 @@
+[
+ {
+  "name": "B1 other in as text",
+  "file": "src/ai_cloud/conversation/domain/budget.py",
+  "from": "price = max(self.input_text, self.input_audio)",
+  "to": "price = self.input_text",
+  "tests": [
+   "tests/conversation/test_metering.py"
+  ]
+ },
+ {
+  "name": "B2 other in as audio",
+  "file": "src/ai_cloud/conversation/domain/budget.py",
+  "from": "price = max(self.input_text, self.input_audio)",
+  "to": "price = self.input_audio",
+  "tests": [
+   "tests/conversation/test_metering.py"
+  ]
+ },
+ {
+  "name": "B3 other out as audio",
+  "file": "src/ai_cloud/conversation/domain/budget.py",
+  "from": "price = max(self.output_text, self.output_audio)",
+  "to": "price = self.output_audio",
+  "tests": [
+   "tests/conversation/test_metering.py"
+  ]
+ },
+ {
+  "name": "B4 thoughts as audio",
+  "file": "src/ai_cloud/conversation/domain/budget.py",
+  "from": "case Kind.OUTPUT_TEXT | Kind.THOUGHTS:\n                price = self.output_text\n            case Kind.OUTPUT_AUDIO:",
+  "to": "case Kind.OUTPUT_TEXT:\n                price = self.output_text\n            case Kind.OUTPUT_AUDIO | Kind.THOUGHTS:",
+  "tests": [
+   "tests/conversation/test_metering.py"
+  ]
+ },
+ {
+  "name": "B5 price of a thousand",
+  "file": "src/ai_cloud/conversation/domain/budget.py",
+  "from": "_PRICED = 1_000_000",
+  "to": "_PRICED = 1_000",
+  "tests": [
+   "tests/conversation/test_metering.py"
+  ]
+ },
+ {
+  "name": "B6 day in UTC",
+  "file": "src/ai_cloud/conversation/domain/budget.py",
+  "from": "return now.astimezone(self.zone).date()",
+  "to": "return now.date()",
+  "tests": [
+   "tests/conversation/test_metering.py"
+  ]
+ },
+ {
+  "name": "B7 admits one more",
+  "file": "src/ai_cloud/conversation/domain/budget.py",
+  "from": "(spending.under_way + 1) * self.hold <=",
+  "to": "spending.under_way * self.hold <=",
+  "tests": [
+   "tests/conversation/test_metering.py"
+  ]
+ },
+ {
+  "name": "B8 admits less",
+  "file": "src/ai_cloud/conversation/domain/budget.py",
+  "from": "* self.hold <= self.daily\n\n    def exceeded",
+  "to": "* self.hold < self.daily\n\n    def exceeded",
+  "tests": [
+   "tests/conversation/test_metering.py"
+  ]
+ },
+ {
+  "name": "B9 exceeded at its bound",
+  "file": "src/ai_cloud/conversation/domain/budget.py",
+  "from": "under_way * self.hold > self.daily",
+  "to": "under_way * self.hold >= self.daily",
+  "tests": [
+   "tests/conversation/test_metering.py"
+  ]
+ },
+ {
+  "name": "B10 exceeded by the spent alone",
+  "file": "src/ai_cloud/conversation/domain/budget.py",
+  "from": "spending.spent + spending.under_way * self.hold > self.daily",
+  "to": "spending.spent > self.daily",
+  "tests": [
+   "tests/conversation/test_metering.py"
+  ]
+ },
+ {
+  "name": "B11 left below nothing",
+  "file": "src/ai_cloud/conversation/domain/budget.py",
+  "from": "return max(Decimal(0), self.daily - spending.spent)",
+  "to": "return self.daily - spending.spent",
+  "tests": [
+   "tests/conversation/test_metering.py"
+  ]
+ },
+ {
+  "name": "B12 always waits",
+  "file": "src/ai_cloud/conversation/domain/budget.py",
+  "from": "if spending.spent + self.hold <= self.daily:\n            return None\n        ",
+  "to": "",
+  "tests": [
+   "tests/conversation/test_metering.py"
+  ]
+ },
+ {
+  "name": "B13 waits only once all is spent",
+  "file": "src/ai_cloud/conversation/domain/budget.py",
+  "from": "if spending.spent + self.hold <= self.daily:",
+  "to": "if spending.spent <= self.daily:",
+  "tests": [
+   "tests/conversation/test_metering.py"
+  ]
+ },
+ {
+  "name": "B14 a day of 24 hours",
+  "file": "src/ai_cloud/conversation/domain/budget.py",
+  "from": "return math.ceil((tomorrow.astimezone(UTC) - now).total_seconds())",
+  "to": "return math.ceil((tomorrow - now.astimezone(self.zone)).total_seconds())",
+  "tests": [
+   "tests/conversation/test_metering.py"
+  ]
+ },
+ {
+  "name": "B15 a moment early",
+  "file": "src/ai_cloud/conversation/domain/budget.py",
+  "from": "return math.ceil((",
+  "to": "return math.floor((",
+  "tests": [
+   "tests/conversation/test_metering.py"
+  ]
+ },
+ {
+  "name": "T1 raises past nothing",
+  "file": "src/ai_cloud/conversation/service/metering.py",
+  "from": "> self._budget.hold:",
+  "to": "> 0:",
+  "tests": [
+   "tests/conversation/test_agent.py"
+  ]
+ },
+ {
+  "name": "T2 never fails",
+  "file": "src/ai_cloud/conversation/service/metering.py",
+  "from": "> self._budget.hold:",
+  "to": "> 10 * self._budget.hold:",
+  "tests": [
+   "tests/conversation/test_agent.py"
+  ]
+ },
+ {
+  "name": "T3 cut write",
+  "file": "src/ai_cloud/conversation/service/metering.py",
+  "from": "await asyncio.shield(self._write())",
+  "to": "await self._write()",
+  "tests": [
+   "tests/conversation/test_agent.py"
+  ]
+ },
+ {
+  "name": "T4 never ends it",
+  "file": "src/ai_cloud/conversation/service/metering.py",
+  "from": "if self._budget.exceeded(spending):",
+  "to": "if False:",
+  "tests": [
+   "tests/conversation/test_agent.py"
+  ]
+ },
+ {
+  "name": "T5 no settle",
+  "file": "src/ai_cloud/conversation/service/metering.py",
+  "from": "        try:\n            await self._write()\n        except Exception:\n            # The operator's",
+  "to": "        try:\n            pass\n        except Exception:\n            # The operator's",
+  "tests": [
+   "tests/conversation/test_agent.py"
+  ]
+ },
+ {
+  "name": "T6 settle's failure is the caller's",
+  "file": "src/ai_cloud/conversation/service/metering.py",
+  "from": "log.exception(\n                \"the use of a conversation's models was not recorded\",\n                extra={\"lost\": _summary(self._lines())},\n            )",
+  "to": "raise",
+  "tests": [
+   "tests/conversation/test_agent.py"
+  ]
+ },
+ {
+  "name": "T7 no lock of its own",
+  "file": "src/ai_cloud/conversation/service/metering.py",
+  "from": "async with self._writing:",
+  "to": "if True:",
+  "tests": [
+   "tests/conversation/test_agent.py"
+  ]
+ },
+ {
+  "name": "T8 forgets what was told as it wrote",
+  "file": "src/ai_cloud/conversation/service/metering.py",
+  "from": "self._unwritten -= taken",
+  "to": "self._unwritten.clear()",
+  "tests": [
+   "tests/conversation/test_agent.py"
+  ]
+ },
+ {
+  "name": "T9 writes twice",
+  "file": "src/ai_cloud/conversation/service/metering.py",
+  "from": "            self._unwritten -= taken\n",
+  "to": "",
+  "tests": [
+   "tests/conversation/test_agent.py"
+  ]
+ },
+ {
+  "name": "T10 forgets before it is kept",
+  "file": "src/ai_cloud/conversation/service/metering.py",
+  "from": "lines, taken = self._lines(), self._unwritten.copy()",
+  "to": "lines, taken = self._lines(), self._unwritten.copy()\n            self._unwritten.clear()",
+  "tests": [
+   "tests/conversation/test_agent.py"
+  ]
+ },
+ {
+  "name": "T11 no hold",
+  "file": "src/ai_cloud/conversation/service/metering.py",
+  "from": "                await store.hold_budget()\n",
+  "to": "",
+  "tests": [
+   "tests/conversation/test_agent.py"
+  ]
+ },
+ {
+  "name": "T12 writes nothing's line",
+  "file": "src/ai_cloud/conversation/service/metering.py",
+  "from": "            if units > 0\n",
+  "to": "",
+  "tests": [
+   "tests/conversation/test_agent.py"
+  ]
+ },
+ {
+  "name": "T13 the day not logged",
+  "file": "src/ai_cloud/conversation/service/metering.py",
+  "from": "        if self._stands is not None:\n            day, spending",
+  "to": "        if False:\n            day, spending",
+  "tests": [
+   "tests/conversation/test_agent.py"
+  ]
+ },
+ {
+  "name": "T14 today's of UTC",
+  "file": "src/ai_cloud/conversation/service/metering.py",
+  "from": "    day = budget.day(now())\n    async with store",
+  "to": "    day = now().date()\n    async with store",
+  "tests": [
+   "tests/entry/test_health.py"
+  ]
+ },
+ {
+  "name": "T15 left as daily",
+  "file": "src/ai_cloud/conversation/service/metering.py",
+  "from": "${dollars(budget.left(spending))} left",
+  "to": "${dollars(budget.daily)} left",
+  "tests": [
+   "tests/entry/test_health.py"
+  ]
+ },
+ {
+  "name": "T16 no waiting for the next",
+  "file": "src/ai_cloud/conversation/service/metering.py",
+  "from": "                continue\n",
+  "to": "                return\n",
+  "tests": [
+   "tests/conversation/test_agent.py"
+  ]
+ },
+ {
+  "name": "T17 a use of UTC's day",
+  "file": "src/ai_cloud/conversation/service/metering.py",
+  "from": "            day = self._budget.day(now())",
+  "to": "            day = now().date()",
+  "tests": [
+   "tests/conversation/test_metering.py"
+  ]
+ },
+ {
+  "name": "P1 no lock",
+  "file": "src/ai_cloud/conversation/adapters/postgres.py",
+  "from": "await self._db.execute(select(func.pg_advisory_xact_lock(BUDGET_LOCK)))",
+  "to": "pass",
+  "tests": [
+   "tests/conversation/test_metering.py"
+  ]
+ },
+ {
+  "name": "P2 every day",
+  "file": "src/ai_cloud/conversation/adapters/postgres.py",
+  "from": "select(func.sum(model_use.c.cost)).where(model_use.c.day == day)",
+  "to": "select(func.sum(model_use.c.cost))",
+  "tests": [
+   "tests/conversation/test_metering.py"
+  ]
+ },
+ {
+  "name": "P3 ended too",
+  "file": "src/ai_cloud/conversation/adapters/postgres.py",
+  "from": "select(func.count()).select_from(conversations).where(_UNENDED)",
+  "to": "select(func.count()).select_from(conversations)",
+  "tests": [
+   "tests/conversation/test_metering.py"
+  ]
+ },
+ {
+  "name": "P4 units replaced",
+  "file": "src/ai_cloud/conversation/adapters/postgres.py",
+  "from": "\"units\": model_use.c.units + given.excluded.units",
+  "to": "\"units\": given.excluded.units",
+  "tests": [
+   "tests/conversation/test_metering.py"
+  ]
+ },
+ {
+  "name": "P5 cost replaced",
+  "file": "src/ai_cloud/conversation/adapters/postgres.py",
+  "from": "\"cost\": model_use.c.cost + given.excluded.cost",
+  "to": "\"cost\": given.excluded.cost",
+  "tests": [
+   "tests/conversation/test_metering.py"
+  ]
+ },
+ {
+  "name": "P6 lines of all days",
+  "file": "src/ai_cloud/conversation/adapters/postgres.py",
+  "from": "            select(model_use)\n            .where(model_use.c.day == day)\n",
+  "to": "            select(model_use)\n",
+  "tests": [
+   "tests/conversation/test_metering.py"
+  ]
+ },
+ {
+  "name": "P7 two at once",
+  "file": "src/ai_cloud/conversation/adapters/postgres.py",
+  "from": "        async with self._one:\n",
+  "to": "        if True:\n",
+  "tests": [
+   "tests/conversation/test_sweeps.py",
+   "-k",
+   "agent_s_store"
+  ]
+ },
+ {
+  "name": "P8 lines unordered",
+  "file": "src/ai_cloud/conversation/adapters/postgres.py",
+  "from": ".order_by(model_use.c.provider, model_use.c.model, model_use.c.kind)",
+  "to": ".order_by(model_use.c.units.desc())",
+  "tests": [
+   "tests/conversation/test_metering.py"
+  ]
+ },
+ {
+  "name": "O1 no hold",
+  "file": "src/ai_cloud/conversation/service/conversations.py",
+  "from": "            await store.hold_budget()\n",
+  "to": "",
+  "tests": [
+   "tests/conversation/test_conversations.py",
+   "-k",
+   "day_that_is_spent or under_way_hold or takes_the_room or refused_conversation or openings_at_once or total_which"
+  ]
+ },
+ {
+  "name": "O2 before its last ends",
+  "file": "src/ai_cloud/conversation/service/conversations.py",
+  "from": "            await store.end_current(conversation.device_id, EndReason.ERROR, opened)\n            spending = await store.spending(day)\n",
+  "to": "            spending = await store.spending(day)\n            await store.end_current(conversation.device_id, EndReason.ERROR, opened)\n",
+  "tests": [
+   "tests/conversation/test_conversations.py",
+   "-k",
+   "day_that_is_spent or under_way_hold or takes_the_room or refused_conversation or openings_at_once or total_which"
+  ]
+ },
+ {
+  "name": "O3 admits all",
+  "file": "src/ai_cloud/conversation/service/conversations.py",
+  "from": "admitted = self._budget.admits(spending)",
+  "to": "admitted = True",
+  "tests": [
+   "tests/conversation/test_conversations.py",
+   "-k",
+   "day_that_is_spent or under_way_hold or takes_the_room or refused_conversation or openings_at_once or total_which"
+  ]
+ },
+ {
+  "name": "O4 kept though refused",
+  "file": "src/ai_cloud/conversation/service/conversations.py",
+  "from": "added = admitted and await store.add(conversation)",
+  "to": "added = await store.add(conversation)",
+  "tests": [
+   "tests/conversation/test_conversations.py",
+   "-k",
+   "day_that_is_spent or under_way_hold or takes_the_room or refused_conversation or openings_at_once or total_which"
+  ]
+ },
+ {
+  "name": "O5 unavailable",
+  "file": "src/ai_cloud/conversation/service/conversations.py",
+  "from": "return Refused(Code.LIMIT_REACHED, self._budget.wait(spending, opened))",
+  "to": "return Refused(Code.UNAVAILABLE, self._budget.wait(spending, opened))",
+  "tests": [
+   "tests/conversation/test_conversations.py",
+   "-k",
+   "day_that_is_spent or under_way_hold or takes_the_room or refused_conversation or openings_at_once or total_which"
+  ]
+ },
+ {
+  "name": "O6 no time to ask again",
+  "file": "src/ai_cloud/conversation/service/conversations.py",
+  "from": "return Refused(Code.LIMIT_REACHED, self._budget.wait(spending, opened))",
+  "to": "return Refused(Code.LIMIT_REACHED)",
+  "tests": [
+   "tests/conversation/test_conversations.py",
+   "-k",
+   "day_that_is_spent or under_way_hold or takes_the_room or refused_conversation or openings_at_once or total_which"
+  ]
+ },
+ {
+  "name": "O7 UTC's day",
+  "file": "src/ai_cloud/conversation/service/conversations.py",
+  "from": "day = self._budget.day(opened)",
+  "to": "day = opened.date()",
+  "tests": [
+   "tests/conversation/test_conversations.py",
+   "-k",
+   "day_that_is_spent or under_way_hold or takes_the_room or refused_conversation or openings_at_once or total_which"
+  ]
+ },
+ {
+  "name": "N1 not spent",
+  "file": "src/ai_cloud/conversation/service/agent.py",
+  "from": "            feeds.append(tasks.create_task(self._spend(speaker)))\n",
+  "to": "",
+  "tests": [
+   "tests/conversation/test_agent.py"
+  ]
+ },
+ {
+  "name": "N2 cut short",
+  "file": "src/ai_cloud/conversation/service/agent.py",
+  "from": "        await speaker.quiet()\n",
+  "to": "",
+  "tests": [
+   "tests/conversation/test_agent.py"
+  ]
+ },
+ {
+  "name": "N3 no settle",
+  "file": "src/ai_cloud/conversation/service/agent.py",
+  "from": "await asyncio.shield(meter.settle())",
+  "to": "pass",
+  "tests": [
+   "tests/conversation/test_agent.py"
+  ]
+ },
+ {
+  "name": "N4 settle before the close",
+  "file": "src/ai_cloud/conversation/service/agent.py",
+  "from": "                if engine is not None:\n                    await self._close(engine, about)\n            finally:",
+  "to": "                await meter.settle()\n                if engine is not None:\n                    await self._close(engine, about)\n                return\n            finally:",
+  "tests": [
+   "tests/conversation/test_agent.py"
+  ]
+ },
+ {
+  "name": "N5 quiet as an answer goes on",
+  "file": "src/ai_cloud/conversation/service/agent.py",
+  "from": "                if self.answering is None:\n                    self._quiet.set()\n",
+  "to": "                self._quiet.set()\n",
+  "tests": [
+   "tests/conversation/test_agent.py"
+  ]
+ },
+ {
+  "name": "N6 quiet though more came",
+  "file": "src/ai_cloud/conversation/service/agent.py",
+  "from": "        self._quiet.clear()\n",
+  "to": "",
+  "tests": [
+   "tests/conversation/test_agent.py"
+  ]
+ },
+ {
+  "name": "N7 interrupted keeps the ends",
+  "file": "src/ai_cloud/conversation/service/agent.py",
+  "from": "                forget_output(self._inbox, ends=True)",
+  "to": "                forget_output(self._inbox, ends=False)",
+  "tests": [
+   "tests/conversation/test_agent.py"
+  ]
+ },
+ {
+  "name": "N8 dropped forgets the ends",
+  "file": "src/ai_cloud/conversation/service/agent.py",
+  "from": "                    forget_output(self._inbox, ends=False)",
+  "to": "                    forget_output(self._inbox, ends=True)",
+  "tests": [
+   "tests/conversation/test_agent.py"
+  ]
+ },
+ {
+  "name": "I1 every report",
+  "file": "src/ai_cloud/conversation/adapters/gemini.py",
+  "from": "                    self._usage = message.usage_metadata\n",
+  "to": "                    self._usage = message.usage_metadata\n                    self._count()\n",
+  "tests": [
+   "tests/conversation/test_gemini.py"
+  ]
+ },
+ {
+  "name": "I2 not at the turn's end",
+  "file": "src/ai_cloud/conversation/adapters/gemini.py",
+  "from": "                if message.server_content is not None and message.server_content.turn_complete:\n                    self._count()\n",
+  "to": "",
+  "tests": [
+   "tests/conversation/test_gemini.py"
+  ]
+ },
+ {
+  "name": "I3 not at the session's end",
+  "file": "src/ai_cloud/conversation/adapters/gemini.py",
+  "from": "            finally:\n                # What a turn that did not end took, as far as it was told.\n                self._count()\n",
+  "to": "",
+  "tests": [
+   "tests/conversation/test_gemini.py"
+  ]
+ },
+ {
+  "name": "I4 counted again",
+  "file": "src/ai_cloud/conversation/adapters/gemini.py",
+  "from": "            self._usage = None\n",
+  "to": "",
+  "tests": [
+   "tests/conversation/test_gemini.py"
+  ]
+ },
+ {
+  "name": "I5 no tools' prompt",
+  "file": "src/ai_cloud/conversation/adapters/gemini.py",
+  "from": "prompt = [*(usage.prompt_tokens_details or []), *(usage.tool_use_prompt_tokens_details or [])]",
+  "to": "prompt = usage.prompt_tokens_details or []",
+  "tests": [
+   "tests/conversation/test_gemini.py"
+  ]
+ },
+ {
+  "name": "I6 no tools' count",
+  "file": "src/ai_cloud/conversation/adapters/gemini.py",
+  "from": "prompted = (usage.prompt_token_count or 0) + (usage.tool_use_prompt_token_count or 0)",
+  "to": "prompted = usage.prompt_token_count or 0",
+  "tests": [
+   "tests/conversation/test_gemini.py"
+  ]
+ },
+ {
+  "name": "I7 no thoughts",
+  "file": "src/ai_cloud/conversation/adapters/gemini.py",
+  "from": "units = {Kind.THOUGHTS: usage.thoughts_token_count or 0}",
+  "to": "units = {Kind.THOUGHTS: 0}",
+  "tests": [
+   "tests/conversation/test_gemini.py"
+  ]
+ },
+ {
+  "name": "I8 other below nothing",
+  "file": "src/ai_cloud/conversation/adapters/gemini.py",
+  "from": "units[other] = max(0, counted - units[text] - units[audio])",
+  "to": "units[other] = counted - units[text] - units[audio]",
+  "tests": [
+   "tests/conversation/test_gemini.py"
+  ]
+ },
+ {
+  "name": "I9 other holds text",
+  "file": "src/ai_cloud/conversation/adapters/gemini.py",
+  "from": "units[other] = max(0, counted - units[text] - units[audio])",
+  "to": "units[other] = max(0, counted - units[audio])",
+  "tests": [
+   "tests/conversation/test_gemini.py"
+  ]
+ },
+ {
+  "name": "I10 the transcriber as the model",
+  "file": "src/ai_cloud/conversation/adapters/gemini.py",
+  "from": "settings, client, conversation, used, settings.transcriber, settings.transcriber_life",
+  "to": "settings, client, conversation, used, settings.model, settings.transcriber_life",
+  "tests": [
+   "tests/conversation/test_gemini.py"
+  ]
+ },
+ {
+  "name": "I11 no trigger",
+  "file": "src/ai_cloud/conversation/adapters/gemini.py",
+  "from": "                trigger_tokens=settings.context_trigger,\n",
+  "to": "",
+  "tests": [
+   "tests/conversation/test_gemini.py"
+  ]
+ },
+ {
+  "name": "I12 no target",
+  "file": "src/ai_cloud/conversation/adapters/gemini.py",
+  "from": "types.SlidingWindow(target_tokens=settings.context_target)",
+  "to": "types.SlidingWindow()",
+  "tests": [
+   "tests/conversation/test_gemini.py"
+  ]
+ },
+ {
+  "name": "I13 interrupt keeps the ends",
+  "file": "src/ai_cloud/conversation/adapters/gemini.py",
+  "from": "forget_output(self._events, ends=True)",
+  "to": "forget_output(self._events, ends=False)",
+  "tests": [
+   "tests/conversation/test_gemini.py"
+  ]
+ },
+ {
+  "name": "I14 drop forgets the ends",
+  "file": "src/ai_cloud/conversation/adapters/gemini.py",
+  "from": "forget_output(self._events, ends=False)",
+  "to": "forget_output(self._events, ends=True)",
+  "tests": [
+   "tests/conversation/test_gemini.py"
+  ]
+ },
+ {
+  "name": "I15 interrupted not counted",
+  "file": "src/ai_cloud/conversation/adapters/gemini.py",
+  "from": "message.server_content.turn_complete:\n                    self._count()",
+  "to": "message.server_content.turn_complete and not message.server_content.interrupted and self._spoke is None:\n                    self._count()",
+  "tests": [
+   "tests/conversation/test_gemini.py"
+  ]
+ },
+ {
+  "name": "I16 counted by the provider's name",
+  "file": "src/ai_cloud/conversation/adapters/gemini.py",
+  "from": "PROVIDER = \"google\"",
+  "to": "PROVIDER = \"gemini\"",
+  "tests": [
+   "tests/conversation/test_gemini.py"
+  ]
+ },
+ {
+  "name": "X1 echo's drop forgets the ends",
+  "file": "src/ai_cloud/conversation/adapters/echo.py",
+  "from": "forget_output(self._events, ends=False)",
+  "to": "forget_output(self._events, ends=True)",
+  "tests": [
+   "tests/conversation/test_echo.py"
+  ]
+ },
+ {
+  "name": "X2 echo's interrupt keeps them",
+  "file": "src/ai_cloud/conversation/adapters/echo.py",
+  "from": "forget_output(self._events, ends=True)",
+  "to": "forget_output(self._events, ends=False)",
+  "tests": [
+   "tests/conversation/test_echo.py"
+  ]
+ },
+ {
+  "name": "Z1 any target",
+  "file": "src/ai_cloud/conversation/settings.py",
+  "from": "if self.context_target >= self.context_trigger:",
+  "to": "if self.context_target > self.context_trigger:",
+  "tests": [
+   "tests/entry/test_settings.py"
+  ]
+ },
+ {
+  "name": "Z2 any zone",
+  "file": "src/ai_cloud/conversation/settings.py",
+  "from": "            ZoneInfo(value)\n",
+  "to": "            pass\n",
+  "tests": [
+   "tests/entry/test_settings.py"
+  ]
+ },
+ {
+  "name": "Z3 zone's ValueError",
+  "file": "src/ai_cloud/conversation/settings.py",
+  "from": "except ZoneInfoNotFoundError, ValueError, OSError:",
+  "to": "except ZoneInfoNotFoundError:",
+  "tests": [
+   "tests/entry/test_settings.py"
+  ]
+ },
+ {
+  "name": "Z4 daily below hold",
+  "file": "src/ai_cloud/conversation/settings.py",
+  "from": "if self.daily < self.hold:",
+  "to": "if False:",
+  "tests": [
+   "tests/entry/test_settings.py"
+  ]
+ },
+ {
+  "name": "Z5 daily above hold",
+  "file": "src/ai_cloud/conversation/settings.py",
+  "from": "if self.daily < self.hold:",
+  "to": "if self.daily <= self.hold:",
+  "tests": [
+   "tests/entry/test_settings.py"
+  ]
+ },
+ {
+  "name": "Z6 the model alone priced",
+  "file": "src/ai_cloud/conversation/settings.py",
+  "from": "for name in (\"model\", \"transcriber\"):",
+  "to": "for name in (\"model\",):",
+  "tests": [
+   "tests/entry/test_settings.py"
+  ]
+ },
+ {
+  "name": "Z7 the transcriber alone priced",
+  "file": "src/ai_cloud/conversation/settings.py",
+  "from": "for name in (\"model\", \"transcriber\"):",
+  "to": "for name in (\"transcriber\",):",
+  "tests": [
+   "tests/entry/test_settings.py"
+  ]
+ },
+ {
+  "name": "Z8 hold pays for text alone",
+  "file": "src/ai_cloud/conversation/settings.py",
+  "from": "dearest = max(prices.input_text, prices.input_audio)",
+  "to": "dearest = prices.input_text",
+  "tests": [
+   "tests/entry/test_settings.py"
+  ]
+ },
+ {
+  "name": "Z9 hold pays for audio alone",
+  "file": "src/ai_cloud/conversation/settings.py",
+  "from": "dearest = max(prices.input_text, prices.input_audio)",
+  "to": "dearest = prices.input_audio",
+  "tests": [
+   "tests/entry/test_settings.py"
+  ]
+ },
+ {
+  "name": "Z10 hold at its bound",
+  "file": "src/ai_cloud/conversation/settings.py",
+  "from": "if self.budget.hold * 1_000_000 < gemini.context_trigger * dearest:",
+  "to": "if self.budget.hold * 1_000_000 <= gemini.context_trigger * dearest:",
+  "tests": [
+   "tests/entry/test_settings.py"
+  ]
+ },
+ {
+  "name": "Y1 fails for the store",
+  "file": "src/ai_cloud/entry/health.py",
+  "from": "    except Exception as error:\n        return f\"the day's use of the models cannot be read: {type(error).__name__}\"",
+  "to": "    except ZeroDivisionError:\n        return None",
+  "tests": [
+   "tests/entry/test_health.py"
+  ]
+ },
+ {
+  "name": "Y2 tells the error",
+  "file": "src/ai_cloud/entry/health.py",
+  "from": "cannot be read: {type(error).__name__}",
+  "to": "cannot be read: {error!r}",
+  "tests": [
+   "tests/entry/test_health.py"
+  ]
+ },
+ {
+  "name": "Y3 no time-out",
+  "file": "src/ai_cloud/entry/health.py",
+  "from": "        async with asyncio.timeout(timeout):\n",
+  "to": "        async with asyncio.timeout(None):\n",
+  "tests": [
+   "tests/entry/test_health.py"
+  ]
+ },
+ {
+  "name": "Y4 no model unsaid",
+  "file": "src/ai_cloud/entry/health.py",
+  "from": "    if model_key(settings.conversation) is None:\n        return NO_MODEL\n",
+  "to": "",
+  "tests": [
+   "tests/entry/test_health.py"
+  ]
+ }
+]

@@ -12,13 +12,14 @@ from collections.abc import AsyncIterator, Collection
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
 import pytest
 import redis.asyncio
 from app_api import Cloud, Family, bearer
-from conversation_rows import REGISTERED, added, ends_written, why
+from conversation_rows import REGISTERED, added, ends_written, why, zone_of_another_day
 from device import Device
 from drop_in_rows import added as added_drop_in
 from events_module import EVENTS, until
@@ -30,8 +31,9 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from ai_cloud.accounts.api import HomeDeleted
 from ai_cloud.conversation.adapters.postgres import PostgresStore
+from ai_cloud.conversation.domain.budget import Kind, Line
 from ai_cloud.conversation.ports import Registrations as RegistrationsPort
-from ai_cloud.conversation.service import Conversations, Forgetting
+from ai_cloud.conversation.service import Conversations, Forgetting, budget_of
 from ai_cloud.devices.api import (
     Code,
     DeviceRemoved,
@@ -59,6 +61,10 @@ QUICK = {
 FORGOTTEN = "a deleted home's conversations are forgotten"
 REMOVED = "a removed device's conversations are forgotten"
 LEFT = "an opening's device left its home: its conversations are forgotten"
+NO_ROOM = "a conversation was refused: the day's budget has no room for it"
+
+# A day that has room for two conversations.
+BUDGET = {"budget": {"daily": 0.2, "hold": 0.1, "zone": zone_of_another_day()}}
 
 
 @pytest.fixture
@@ -165,6 +171,7 @@ def opening(
         registrations,
         rooms,
         agent=settings.agent_name,
+        budget=budget_of(settings),
         open_timeout=settings.open_timeout,
     )
 
@@ -438,7 +445,7 @@ async def test_an_opening_takes_open_timeout_at_most_wherever_it_waits(
 
 @pytest.mark.parametrize("store_fails", [False, True], ids=["hangs", "fails"])
 async def test_a_late_opening_is_answered_though_it_cannot_be_ended(
-    caplog: pytest.LogCaptureFixture, store_fails: bool
+    caplog: pytest.LogCaptureFixture, make_settings: Any, store_fails: bool
 ) -> None:
     """The device gives up on its own soon after open_timeout: the answer does not wait for what
     was too slow already. The orphans sweep ends what is left."""
@@ -460,6 +467,7 @@ async def test_a_late_opening_is_answered_though_it_cannot_be_ended(
         Registered(),
         Rooms(),
         agent="conversation",
+        budget=budget_of(make_settings().conversation),
         open_timeout=0.05,
     )
     requested = requested_by(uuid.uuid7(), uuid.uuid7())
@@ -608,6 +616,94 @@ async def test_an_opening_under_a_registration_since_replaced_keeps_nothing(
     assert await kept(cloud) == 0
 
 
+# The day's budget (docs/decisions/0034-metering-and-the-daily-budget.md).
+
+
+async def spend(cloud: Cloud, store: PostgresStore, dollars: str) -> None:
+    """Have the conversations of today take ``dollars`` of the budget."""
+    use = Line("google", "gemini-4-live", Kind.INPUT_AUDIO, 1, Decimal(dollars))
+    async with store.transaction() as transaction:
+        day = budget_of(cloud.settings.conversation).day(datetime.now(UTC))
+        await transaction.record(day, [use])
+
+
+async def test_a_day_that_is_spent_opens_no_conversation_until_the_next(
+    make_cloud, store, caplog
+) -> None:
+    """The device hears why, and when it can ask again; the cloud keeps nothing of it, and tells
+    the operator."""
+    rooms = Rooms()
+    cloud, _, device = await ready(make_cloud, rooms=rooms, conversation=BUDGET)
+    await spend(cloud, store, "0.1000001")
+    asked = datetime.now(UTC)
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open()
+        await link.say(request(uuid.uuid7()))
+        heard = await link.hear()
+    assert (heard["type"], heard["reply_to"], heard["code"]) == ("error", 1, "limit_reached")
+    budget = budget_of(cloud.settings.conversation)
+    again = asked + timedelta(seconds=heard["retry_after"])
+    assert budget.day(again + timedelta(minutes=1)) == budget.day(asked) + timedelta(days=1)
+    assert budget.day(again - timedelta(minutes=1)) == budget.day(asked)
+    assert await kept(cloud) == 0
+    assert rooms.opened == rooms.tokens == []
+    [said] = [each for each in caplog.records if each.getMessage() == NO_ROOM]
+    assert (said.device, said.spent, said.left) == (str(device.id), "0.1000", "0.1000")
+    assert (said.daily, said.conversations) == ("0.2000", 0)
+
+
+async def test_what_the_conversations_under_way_hold_is_free_as_they_end(make_cloud, store) -> None:
+    """Those of every device, in every process: a device that finds no room is not told when
+    there is some, which another's end may make at any time."""
+    cloud = await make_cloud(conversation=BUDGET)
+    conversations = opening(cloud, store, Registered(), Rooms())
+    first, _ = await added(store), await added(store)
+    requested = requested_by(uuid.uuid7(), uuid.uuid7())
+    assert await conversations.open(requested) == Refused(Code.LIMIT_REACHED, None)
+    assert await why(cloud, requested.conversation) == "gone"
+    async with store.transaction() as transaction:
+        assert await transaction.end(first.id, "idle", datetime.now(UTC))
+    assert isinstance(await conversations.open(requested), Opened)
+
+
+async def test_a_device_s_new_conversation_takes_the_room_of_its_last(make_cloud, store) -> None:
+    """Which the opening ends, though the session never told of its end."""
+    cloud = await make_cloud(conversation=BUDGET)
+    conversations = opening(cloud, store, Registered(), Rooms())
+    last, _ = await added(store), await added(store)
+    requested = requested_by(last.device_id, last.home_id)
+    assert isinstance(await conversations.open(requested), Opened)
+    assert await why(cloud, last) == "error"
+
+
+async def test_a_refused_conversation_ends_the_one_that_its_device_was_in(
+    make_cloud, store
+) -> None:
+    """As every opening does: the device left it, as it asks for another."""
+    cloud = await make_cloud(conversation=BUDGET)
+    conversations = opening(cloud, store, Registered(), Rooms())
+    last = await added(store)
+    await spend(cloud, store, "0.2")
+    refusal = await conversations.open(requested_by(last.device_id, last.home_id))
+    assert isinstance(refusal, Refused) and refusal.code == Code.LIMIT_REACHED
+    assert await why(cloud, last) == "error"
+    assert await ends_written(cloud) == [str(last.id)]
+
+
+async def test_openings_at_once_share_what_is_left_of_the_day(make_cloud, engine) -> None:
+    """Of the replicas of the api too, which share nothing but the database: each sees the room
+    that the others took."""
+    cloud = await make_cloud(conversation=BUDGET)
+    asked = [requested_by(uuid.uuid7(), uuid.uuid7()) for _ in range(6)]
+    replicas = [opening(cloud, PostgresStore(engine), Registered(), Rooms()) for _ in asked]
+    answers = await asyncio.gather(
+        *(each.open(requested) for each, requested in zip(replicas, asked, strict=True))
+    )
+    assert [isinstance(each, Opened) for each in answers].count(True) == 2
+    assert answers.count(Refused(Code.LIMIT_REACHED, None)) == 4
+    assert await kept(cloud) == 2
+
+
 async def test_a_request_in_a_conversation_ends_it_error(make_cloud) -> None:
     """The device left it, as it asks for one outside any; the cloud sends it no end."""
     rooms = Rooms()
@@ -690,6 +786,19 @@ async def test_a_deleted_home_s_conversations_go_with_it(cloud, store, caplog) -
     assert await ends_written(cloud) == written
     assert not [r for r in caplog.records if r.getMessage() == FORGOTTEN]
     assert await why(cloud, elsewhere) is None
+
+
+async def test_a_deleted_home_leaves_the_day_s_total_which_names_nothing_of_it(
+    cloud, store
+) -> None:
+    """What its conversations took is spent all the same, and is the whole cloud's (PRIV-4)."""
+    home_id = uuid.uuid7()
+    await added(store, home_id=home_id)
+    await spend(cloud, store, "0.5")
+    await Forgetting(store).home_deleted(deleted(home_id))
+    [row] = await cloud.sql("SELECT * FROM conversation.model_use")
+    assert set(row._mapping) == {"day", "provider", "model", "kind", "units", "cost"}
+    assert row.cost == Decimal("0.5")
 
 
 async def test_the_worker_closes_each_ended_room_and_forgets_a_deleted_home(

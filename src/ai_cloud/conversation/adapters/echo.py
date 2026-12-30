@@ -74,10 +74,10 @@ class EchoEngine:
         self._speech = None
 
     async def interrupt(self, heard: float) -> None:
-        forget_output(self._events)
+        forget_output(self._events, ends=True)
 
     async def drop(self) -> None:
-        forget_output(self._events)
+        forget_output(self._events, ends=False)
 
     async def aclose(self) -> None:
         self._speech = None

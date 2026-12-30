@@ -258,6 +258,18 @@ def ended_waiting() -> dict[str, Any]:
     return ended(None, turnCompleteReason="NEED_MORE_INPUT", waitingForInput=True)
 
 
+def used(message: dict[str, Any] | None = None, **counts: Any) -> dict[str, Any]:
+    """``message``, and beside it what its turn took so far: ``usageMetadata``, by its names, those
+    by modality as ``promptTokensDetails={"AUDIO": 25}``."""
+    usage = {
+        name: [{"modality": each, "tokenCount": tokens} for each, tokens in count.items()]
+        if isinstance(count, dict)
+        else count
+        for name, count in counts.items()
+    }
+    return {**(message or {}), "usageMetadata": usage}
+
+
 def called(name: str, call: str = "call-1") -> dict[str, Any]:
     return {"toolCall": {"functionCalls": [{"id": call, "name": name, "args": {}}]}}
 

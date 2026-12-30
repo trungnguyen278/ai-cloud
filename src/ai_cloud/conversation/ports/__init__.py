@@ -4,12 +4,13 @@ devices and the sessions that carry them, and LiveKit's rooms; and, for the agen
 conversation, the room that it joins and the engine that hears and answers
 (docs/decisions/0032-the-agent-process.md)."""
 
-from collections.abc import AsyncGenerator, Collection, Mapping
+from collections.abc import AsyncGenerator, Callable, Collection, Mapping
 from contextlib import AbstractAsyncContextManager
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Protocol
 from uuid import UUID
 
+from ai_cloud.conversation.domain.budget import Line, Spending, Use
 from ai_cloud.conversation.domain.model import Conversation
 from ai_cloud.conversation.domain.speech import SpeechEvent
 
@@ -76,6 +77,25 @@ class Transaction(Protocol):
     async def sweep_ended(self, *, before: datetime, limit: int) -> int:
         """Forget at most ``limit`` of the conversations that ended before ``before``; how
         many."""
+        ...
+
+    async def hold_budget(self) -> None:
+        """Hold the budget until the transaction ends: no other that holds it adds to a day or
+        opens a conversation meanwhile, in any process. Before the transaction holds any
+        conversation, so that no two wait for each other
+        (docs/decisions/0034-metering-and-the-daily-budget.md, decision 4)."""
+        ...
+
+    async def spending(self, day: date) -> Spending:
+        """What ``day`` took so far, and how many conversations have not ended."""
+        ...
+
+    async def record(self, day: date, lines: Collection[Line]) -> None:
+        """Add ``lines``, no two of the same model and kind, to what ``day`` took."""
+        ...
+
+    async def lines(self, day: date) -> list[Line]:
+        """What ``day`` took, by provider, model and kind."""
         ...
 
 
@@ -220,9 +240,14 @@ class Engine(Protocol):
         ...
 
 
+# What an engine tells of each use of a model, once the model's provider counted it, and until
+# ``aclose`` returned.
+type Used = Callable[[Use], None]
+
+
 class Engines(Protocol):
     """The engine that the configuration names."""
 
-    def __call__(self, conversation: Conversation) -> Engine:
-        """An engine for ``conversation``."""
+    def __call__(self, conversation: Conversation, used: Used) -> Engine:
+        """An engine for ``conversation``, which tells ``used`` what its models take."""
         ...

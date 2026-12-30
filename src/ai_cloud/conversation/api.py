@@ -8,7 +8,7 @@ for, ask what conversations they hold, and tell how the devices end them
 runs ``consumers``, which close the room of each conversation that ends and forget the
 conversations of a deleted home and of a removed device, and ``sweeps``. Each takes the
 LiveKit server's rooms, or None when the deployment names no server: the cloud then opens no
-conversation.
+conversation. The agent's check tells ``use_of_the_day``.
 """
 
 from collections.abc import Collection
@@ -22,7 +22,14 @@ from ai_cloud.conversation.adapters.postgres import PostgresStore
 from ai_cloud.conversation.db.tables import MIGRATIONS, OUTBOX
 from ai_cloud.conversation.domain.events import ConversationEnded
 from ai_cloud.conversation.ports import Rooms
-from ai_cloud.conversation.service import Closings, Conversations, Forgetting, Sweeps
+from ai_cloud.conversation.service import (
+    Closings,
+    Conversations,
+    Forgetting,
+    Sweeps,
+    budget_of,
+    todays_use,
+)
 from ai_cloud.conversation.settings import (
     GEMINI_API_KEY_ENV,
     NO_MODEL,
@@ -51,6 +58,7 @@ __all__ = [
     "consumers",
     "model_key",
     "sweeps",
+    "use_of_the_day",
 ]
 
 
@@ -66,6 +74,7 @@ class ConversationModule:
             Registrations(engine),
             rooms,
             agent=settings.agent_name,
+            budget=budget_of(settings),
             open_timeout=settings.open_timeout,
         )
 
@@ -83,6 +92,12 @@ class ConversationModule:
 
     async def end(self, device_id: UUID, conversation: UUID, reason: str) -> None:
         await self._conversations.end(device_id, conversation, reason)
+
+
+async def use_of_the_day(settings: ConversationSettings, engine: AsyncEngine) -> str:
+    """What the models took of the day's budget so far, and what is left of it, in one line for
+    who runs the cloud (docs/decisions/0034-metering-and-the-daily-budget.md, decision 6)."""
+    return await todays_use(settings, PostgresStore(engine))
 
 
 def consumers(
