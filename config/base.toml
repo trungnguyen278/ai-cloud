@@ -478,9 +478,10 @@ records = 3600
 # [livekit]: the cloud then answers each request unavailable.
 #
 # The engine, which hears each conversation and answers it
-# (docs/decisions/0032-the-agent-process.md, decision 3): echo says back what it hears, for
-# development and the tests, with no key.
-engine = "echo"
+# (docs/decisions/0032-the-agent-process.md, decision 3): gemini, with the key that the secret
+# AI_CLOUD_GEMINI_API_KEY gives; or echo, which says back what it hears, for development and the
+# tests. A deployment without the key runs echo, and says so in its log and its check.
+engine = "gemini"
 # The name under which the agent registers with LiveKit, and which the cloud dispatches to each
 # conversation's room as it makes it: so named, "the agent is only assigned to rooms when
 # explicitly dispatched" (docs.livekit.io, Agent dispatch, Dispatch name, read 2026-12-27). A
@@ -511,6 +512,22 @@ ended_retention = 3600
 leave_timeout = 2
 # Seconds between two looks at whether it left, as [drop_ins] join_poll_interval.
 leave_poll_interval = 0.25
+# Seconds from the end of the person's speech within which they go on, once the model said that
+# it waits for more of what they were saying: past them their turn is dropped, unfinished. Five,
+# no longer than the least idle that the robot offers its owner, as ai-platform's
+# docs/decisions/0036-a-turn-that-waits-and-a-room-that-closes.md, decision 1, has it.
+input_wait = 5
+# Seconds from the model's silence on a speech to the drop of its turn: within them the model can
+# still say that it waits for the person instead. Google's service says which in one message or two,
+# in an order that its reference does not give, and those of one turn's end come within some 40 ms
+# of each other (measured by kizuna-ai-lab/sokuji, 2026-09, and autonomous-ai/physical-ai, 2026-10;
+# docs/decisions/0033-the-cloud-s-own-engine-over-gemini-live.md). Six times that: nobody hears
+# that a drop waits.
+verdict_wait = 0.25
+# Seconds that the engine may take to stop its answer, to drop a turn, or to let go of its model
+# at the end: each is a message or a connection's close. Past them the engine failed, which
+# ends the conversation error.
+engine_timeout = 5
 
 [conversation.room]
 # The conversation's room, as the agent has it.
@@ -523,6 +540,95 @@ pre_connect_timeout = 3
 # does (RoomIO's audio output, queue_size_ms, 1.9.7). An answer cut short leaves at most this
 # much text on the screen that was not said.
 voice_buffer = 0.2
+
+[conversation.gemini]
+# The engine of a Gemini Live model (docs/decisions/0017-voice-models.md,
+# docs/decisions/0033-the-cloud-s-own-engine-over-gemini-live.md). The facts are Google's guides'
+# to the Live API and its API reference, read 2026-12-30. What the owner's live test measures
+# (ADR-0017, decision 9) then sets detection, silence, answer_wait and voice.
+#
+# Google's API and the version of it that has the Live API, as Google's SDK has them (google-genai
+# 3.12.0). The key goes to no other address.
+url = "https://generativelanguage.googleapis.com"
+version = "v1beta"
+# The model that holds the conversations, on the free tier; and the one that writes down speech.
+model = "gemini-4-live"
+transcriber = "gemini-transcribe-live-1"
+# What finds where each speech begins and ends. automatic: the model, which says so in its
+# voiceActivity messages. manual: the transcriber, for a model that sends none before its answer,
+# or that cuts Vietnamese short.
+detection = "automatic"
+# Seconds of silence that end a speech, for the automatic detection: Google's default, of the
+# half to 0.8 of a second that it recommends (Capabilities, Automatic activity detection).
+silence = 0.8
+# Seconds from the end of a speech to the model's first output, at most: past them its turn is
+# dropped. To be above the 99th percentile of what the live test measures. Four until it has run:
+# the model has to begin its answer within them, and a person waits no longer without a sign.
+answer_wait = 4
+# Zephyr, the API's own default (Capabilities, Voices), until the owner has chosen one by ear.
+voice = "Zephyr"
+# What the model is told of its part. The languages come from the device, in its owner's order
+# (ai-platform's docs/decisions/0002-languages.md).
+instructions = """
+You are the voice of an assistant in a person's home, and you talk with the people there. What \
+you say is heard, not read: answer in one to three short sentences, in plain spoken words, with \
+no lists, symbols or markup. Say more only when you are asked to.
+
+Speak only these languages, the first of them by default: {languages}. Answer each person in the \
+one that they speak. If they speak another language, answer in the first.
+
+Answer only what is said to you. Say nothing at all to a television, to people who talk among \
+themselves, or to a noise.
+
+When the person says goodbye, or that they are done or need nothing more, call end_conversation \
+and say nothing.
+
+It is {now} where you are, as this part of the conversation begins. Say that you do not know what \
+you do not know, and never that you did what you cannot do.
+"""
+# Seconds of sound before the transcriber's first words of a speech that the model is given with
+# it, for the manual detection: the words come after their sound, by the time that the transcriber
+# needs. To be set by the live test, if it chooses this detection.
+lead = 2
+# Seconds after which a session of the transcriber gives way to another, between two speeches: a
+# minute before the 10 that Google gives it (Live transcription, Limits).
+transcriber_life = 540
+# Seconds that a session may take to open: a handshake, and one message each way.
+connect_timeout = 5
+# Seconds that Google may take to answer the close of a session, before its connection is dropped:
+# the person's words wait for them at a GoAway, and the agent as the conversation ends. An answer
+# takes one round trip; websockets would wait 10 (websockets 17.4, asyncio/client.py).
+close_timeout = 1
+# Seconds that a session is held for it to have lasted: one that did makes up for those that failed
+# before it. A minute, over which Google counts the free tier's quota (Rate limits).
+lasting = 60
+# Sessions that fail with none between them that lasted, as the conversation ends, error: the one
+# that was lost, one that resumes it, and one that is told what was said.
+attempts = 3
+# Seconds before the session that follows one that did not last, or that failed: half of them to
+# all, at random, and twice as many each time, up to retry_delay_max. Google has its clients wait
+# so, from "for example, 1 second" (Troubleshooting, Retry strategy, read 2026-12-30); half of
+# that, since a person waits for it.
+retry_delay = 0.5
+retry_delay_max = 8
+# Seconds before Google closes a session at which it is left, though the person speaks or it
+# answers: Google says how long is left in its GoAway, and the session is left at once when nothing
+# is under way.
+leave_margin = 1
+
+[conversation.gemini.language_codes]
+# Google's code of each language that a device may name, by its primary subtag: as the guide lists
+# them (Capabilities, Supported languages). A device whose languages are none of these gets the
+# model's own choice.
+en = "en-US"
+vi = "vi"
+
+[conversation.gemini.transcriber_language_codes]
+# The transcriber's codes of the same, which its own guide lists (Live transcription, Supported
+# languages): Google closes a session whose code it does not know (its reference, WebSocket close
+# codes).
+en = "en-US"
+vi = "vi-VN"
 
 [conversation.echo]
 # The echo engine. It tells speech from silence by how loud it is, which serves a quiet room and

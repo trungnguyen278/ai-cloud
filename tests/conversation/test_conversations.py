@@ -6,6 +6,7 @@ what the worker does with each end."""
 
 import asyncio
 import dataclasses
+import logging
 import uuid
 from collections.abc import AsyncIterator, Collection
 from contextlib import asynccontextmanager
@@ -396,6 +397,8 @@ async def test_an_opening_cancelled_as_its_room_opens_leaves_no_conversation_und
     await asyncio.wait_for(rooms.began.wait(), 5)
     asking.cancel()
     await asyncio.wait_for(registrations.asked.wait(), 5)
+    # It lasts until that end is kept, since what stops the replica closes the store after it.
+    assert not asking.done()
     asking.cancel()
     with pytest.raises(asyncio.CancelledError):
         await asking
@@ -422,11 +425,53 @@ async def test_an_opening_takes_open_timeout_at_most_wherever_it_waits(
     requested = requested_by(uuid.uuid7(), uuid.uuid7())
     refusal = await asyncio.wait_for(conversations.open(requested), 5)
     assert refusal == Refused(Code.UNAVAILABLE)
-    assert await why(cloud, requested.conversation) == ("error" if holding else "gone")
+
+    async def settled() -> bool:
+        return await why(cloud, requested.conversation) == ("error" if holding else "gone")
+
+    await until(settled)
     assert await ends_written(cloud) == [str(requested.conversation)]
     assert rooms.opened == rooms.tokens == []
     [said] = [r for r in caplog.records if r.getMessage() == "a conversation did not open in time"]
     assert said.conversation == str(requested.conversation)
+
+
+@pytest.mark.parametrize("store_fails", [False, True], ids=["hangs", "fails"])
+async def test_a_late_opening_is_answered_though_it_cannot_be_ended(
+    caplog: pytest.LogCaptureFixture, store_fails: bool
+) -> None:
+    """The device gives up on its own soon after open_timeout: the answer does not wait for what
+    was too slow already. The orphans sweep ends what is left."""
+
+    class Slow:
+        begun = 0
+
+        @asynccontextmanager
+        async def transaction(self) -> AsyncIterator[None]:
+            self.begun += 1
+            if self.begun > 1 and store_fails:
+                raise ConnectionError("the database is down")
+            await asyncio.Event().wait()
+            yield
+
+    store = Slow()
+    conversations = Conversations(
+        store,  # type: ignore[arg-type]
+        Registered(),
+        Rooms(),
+        agent="conversation",
+        open_timeout=0.05,
+    )
+    requested = requested_by(uuid.uuid7(), uuid.uuid7())
+    refusal = await asyncio.wait_for(conversations.open(requested), 5)
+    assert refusal == Refused(Code.UNAVAILABLE)
+    async with asyncio.timeout(5):
+        while store.begun < 2 or (store_fails and conversations._forsaking):
+            await asyncio.sleep(0)
+    said = [each.getMessage() for each in caplog.records if each.levelno >= logging.WARNING]
+    assert said == ["a conversation did not open in time"] + (
+        ["a conversation that did not open was not ended"] if store_fails else []
+    )
 
 
 async def test_a_store_that_fails_in_time_is_the_caller_s(cloud, store, caplog) -> None:

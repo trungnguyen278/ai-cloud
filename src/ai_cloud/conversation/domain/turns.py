@@ -6,11 +6,14 @@ ai-platform's ADR-0026, decision 1:
 - **each turn is closed:** taken, with ``turn.speech_end``, at the engine's first output of
   any kind after its speech, and then given one answer, though the model says nothing; or
   dropped, with ``turn.cancel``, when the engine ends its turn with no output, or gives none
-  within its ``answer_wait`` of the end of the speech. A new turn ends the one before, as if
-  it had ended (SES-8);
+  within its ``answer_wait`` of the end of the speech, or, once it waits for the person to go
+  on, when they do not within ``input_wait`` of it. A new turn ends the one before, as if it
+  had ended (SES-8);
 - **a turn is dropped only before its answer,** and for its own words: ``not_for_device``
   when its transcript holds any, ``noise`` when it holds none. The engine's silence and the
-  transcript come in no order, so the drop waits for both, ``answer_wait`` at the longest;
+  transcript come in no order, so the drop waits for both, ``answer_wait`` at the longest; and
+  ``verdict_wait`` past the silence, since the engine can still say that it waits for the
+  person. One that did is ``unfinished``, whatever its words (its ADR-0036, decision 1);
 - **the conversation ends,** ``done``, when its first turn is dropped as
   ``not_for_device``: each one that the agent joins today is one that its device opened. A
   goodbye ends it ``user``, and a budget or a quota that ran out ``limit_reached``.
@@ -48,6 +51,8 @@ class DropReason(StrEnum):
     NOISE = "noise"
     # It holds words, which the engine did not take as meant for the device.
     NOT_FOR_DEVICE = "not_for_device"
+    # The model waited for the person to go on, and they did not.
+    UNFINISHED = "unfinished"
 
 
 class Outcome(StrEnum):
@@ -145,16 +150,22 @@ class _Turn:
     id: UUID
     # Whether it is the conversation's first.
     first: bool
-    # When its speech ended; None while it lasts, and once the model waits for more of it.
-    ended: float | None = None
-    # Whether the model ended its turn with no output since the speech.
-    silent: bool = False
+    # Whether its speech lasts: no output is its answer until it ends.
+    speaking: bool = True
+    # When the person last stopped speaking.
+    ended: float = 0.0
+    # Whether the model waits for the person to go on.
+    waits: bool = False
+    # When the model ended its turn with no output since the speech.
+    silent: float | None = None
     # What its transcript holds so far, and whether it is whole.
     words: bool = False
     transcribed: bool = False
 
     @property
     def reason(self) -> DropReason:
+        if self.waits:
+            return DropReason.UNFINISHED
         return DropReason.NOT_FOR_DEVICE if self.words else DropReason.NOISE
 
 
@@ -162,18 +173,25 @@ class Turns:
     """``languages`` are the device's, in its owner's order: an answer's is the one of them
     that the person last spoke, and the first until one is heard. ``answer_wait``, the
     engine's: the seconds, from the end of a speech, within which its model says something of
-    it, or has judged it."""
+    it, or has judged it. ``input_wait``: those within which the person goes on, once the model
+    waits for them to: from the end of their speech too, so that a model that says again that it
+    waits does not wait longer. ``verdict_wait``: those from the model's silence on a speech
+    within which it can say that it waits instead."""
 
     def __init__(
         self,
         languages: Sequence[str],
         answer_wait: float,
+        input_wait: float,
+        verdict_wait: float,
         *,
         new_id: Callable[[], UUID] = uuid.uuid7,
     ) -> None:
         self._languages = tuple(languages)
         self._language = self._languages[0]
         self._answer_wait = answer_wait
+        self._input_wait = input_wait
+        self._verdict_wait = verdict_wait
         self._new_id = new_id
         self._first = True
         # The turn announced and not closed; the turn taken whose answer has not begun; and
@@ -184,10 +202,16 @@ class Turns:
 
     @property
     def deadline(self) -> float | None:
-        """When ``expired`` is due: ``answer_wait`` past the end of the open turn's speech."""
-        if self._open is None or self._open.ended is None:
+        """When ``expired`` is due: ``answer_wait`` past the end of the open turn's speech, or
+        ``input_wait`` once the model waits for more of it; and before that, ``verdict_wait`` past
+        the model's silence on it, once why it is silent is known."""
+        turn = self._open
+        if turn is None or turn.speaking:
             return None
-        return self._open.ended + self._answer_wait
+        due = turn.ended + (self._input_wait if turn.waits else self._answer_wait)
+        if turn.silent is not None and (turn.words or turn.transcribed):
+            due = min(due, turn.silent + self._verdict_wait)
+        return due
 
     def expired(self) -> list[Step]:
         """The deadline passed."""
@@ -202,7 +226,7 @@ class Turns:
         """The model stops, as the person spoke over it: nothing more comes of what it was
         saying. A turn that was taken is answered though the model had said nothing yet."""
         unanswered = self._answer is None and self._taken is not None
-        steps = self._finished() if unanswered else []
+        steps = self._answered() if unanswered else []
         self._answer = None
         return steps
 
@@ -213,7 +237,7 @@ class Turns:
                 return self._started()
             case SpeechEnded():
                 if self._open is not None:
-                    self._open.ended = now
+                    self._open.speaking, self._open.ended = False, now
             case Heard():
                 return self._heard(event)
             case ToolCalled():
@@ -225,10 +249,9 @@ class Turns:
                 steps = self._begin()
                 return [*steps, AnswerSaid(self._answering(), text)]
             case Finished():
-                return self._finished()
+                return self._finished(now)
             case Waits():
-                if self._open is not None:
-                    self._open.ended = None
+                return self._waits()
             case Stopped():
                 return [AnswersStopped(), *self.interrupted()]
             case Goodbye():
@@ -239,10 +262,11 @@ class Turns:
         return []
 
     def _started(self) -> list[Step]:
-        if self._open is not None and self._open.ended is None:
-            # The model waits for more of the same turn, whose words are not all written down
-            # any more.
-            self._open.transcribed = False
+        turn = self._open
+        if turn is not None and (turn.speaking or turn.waits):
+            # The same turn goes on: its words are not all written down any more, and the model
+            # has not heard it whole.
+            turn.speaking, turn.waits, turn.transcribed = True, False, False
             return []
         self._open = _Turn(self._new_id(), self._first)
         self._first = False
@@ -257,12 +281,20 @@ class Turns:
             return []
         turn.words = turn.words or any(character.isalnum() for character in heard.text)
         turn.transcribed = turn.transcribed or heard.final
-        return self._judged(turn)
+        return []
+
+    def _waits(self) -> list[Step]:
+        if self._answer is not None or self._taken is not None:
+            # It waits for the person as it does after any answer.
+            return self._answered()
+        if self._open is not None and not self._open.speaking:
+            self._open.waits, self._open.silent = True, None
+        return []
 
     def _take(self) -> list[Step]:
         """The engine's output: the open turn's, unless it goes on with the answer to the one
-        before."""
-        if self._open is None or self._answer is not None:
+        before, or the person still speaks, and it is late for a turn that is no more."""
+        if self._open is None or self._open.speaking or self._answer is not None:
             return []
         self._taken, self._open = self._open.id, None
         return [TurnTaken(self._taken)]
@@ -280,22 +312,22 @@ class Turns:
         assert self._answer is not None
         return self._answer
 
-    def _finished(self) -> list[Step]:
-        if self._answer is None and self._taken is None:
-            turn = self._open
-            if turn is None or turn.ended is None:
-                # It says nothing of a speech that it has not heard whole.
-                return []
-            turn.silent = True
-            return self._judged(turn)
+    def _finished(self, now: float) -> list[Step]:
+        if self._answer is not None or self._taken is not None:
+            return self._answered()
+        turn = self._open
+        if turn is not None and not turn.speaking and not turn.waits:
+            # Of a speech that it has not heard whole, it says nothing.
+            turn.silent = now
+        return []
+
+    def _answered(self) -> list[Step]:
+        """The answer under way ends, or the turn that was taken is given one with nothing in
+        it."""
         steps = self._begin()
         steps.append(AnswerEnded(self._answering()))
         self._answer = None
         return steps
-
-    def _judged(self, turn: _Turn) -> list[Step]:
-        """The turn's drop, once the model's silence and why are known."""
-        return self._drop(turn) if turn.silent and (turn.words or turn.transcribed) else []
 
     def _drop(self, turn: _Turn) -> list[Step]:
         self._open = None

@@ -3,7 +3,7 @@
 service running and healthy, migrate exited with 0, none restarted, each on a read-only file
 system, no log that names one it could not write to, and no record of the cloud's at
 WARNING or worse, such as a worker's that cannot reach its stores while its heartbeat goes
-on.
+on; but for the agent's, which says that this deployment has no model.
 
 CI's Deployment job runs it from deploy/, with the runner's Python: it uses the standard
 library only, and Docker's command line."""
@@ -19,6 +19,9 @@ READ_ONLY = "read-only file system"
 # The cloud's own services, each of whose records is a JSON object on a line in production
 # (src/ai_cloud/shared/logs.py).
 CLOUD = ("migrate", "api", "worker", "agent")
+# What the agent says of itself, in its log and its check: CI's deployment has no key
+# (src/ai_cloud/conversation/settings.py).
+NO_MODEL = "no model is configured (AI_CLOUD_GEMINI_API_KEY): the agent says back what it hears"
 
 
 def _run(*command: str) -> str:
@@ -73,6 +76,8 @@ def main() -> int:
                 problems.append(f"{service} did not exit with 0")
         elif (state["Status"], health) != ("running", "healthy"):
             problems.append(f"{service} is not running and healthy")
+        if service == "agent" and NO_MODEL not in state["Health"]["Log"][-1]["Output"]:
+            problems.append("the agent's check does not say that it has no model")
         if restarts:
             problems.append(f"{service} restarted")
         if not read_only:
@@ -83,6 +88,10 @@ def main() -> int:
         problems.append(f"a log says '{READ_ONLY}'")
     for service in CLOUD:
         problems.extend(warnings(service, _logs(service)))
+    if (said := f"agent logged WARNING: {NO_MODEL}") in problems:
+        problems.remove(said)
+    else:
+        problems.append("the agent's log does not say, once, that it has no model")
     for problem in problems:
         print(f"error: {problem}", file=sys.stderr)
     return 1 if problems else 0

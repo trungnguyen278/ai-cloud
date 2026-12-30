@@ -181,7 +181,11 @@ class Engine(Protocol):
 
     It goes to work as ``events`` is first read, before the agent is in the room, so that the
     model is ready as the device is; a failure ends ``events`` with its exception, and the
-    conversation ``error``. Its audio is 16-bit samples, one channel."""
+    conversation ``error``. Its audio is 16-bit samples, one channel.
+
+    It alone knows of which speech each word and each answer is, as its model gives them in no
+    order, and it gives none of an earlier one's: once the person speaks again, no word of what
+    they said before comes, nor any answer to it, unless that answer is under way."""
 
     # The samples a second that it hears, and that it speaks.
     hearing_rate: int
@@ -201,8 +205,9 @@ class Engine(Protocol):
 
     async def interrupt(self, heard: float) -> None:
         """The person spoke over its answer, of which the device had played ``heard`` seconds:
-        stop it, and forget the rest. No event of what it was saying comes once this
-        returns."""
+        stop it, and forget the rest. No event of what it was saying comes once this returns.
+        The device plays behind what the engine says, so it may be the answer before the one
+        that it says now: neither is played any further."""
         ...
 
     async def drop(self) -> None:

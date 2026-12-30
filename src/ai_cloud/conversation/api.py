@@ -23,7 +23,12 @@ from ai_cloud.conversation.db.tables import MIGRATIONS, OUTBOX
 from ai_cloud.conversation.domain.events import ConversationEnded
 from ai_cloud.conversation.ports import Rooms
 from ai_cloud.conversation.service import Closings, Conversations, Forgetting, Sweeps
-from ai_cloud.conversation.settings import ConversationSettings
+from ai_cloud.conversation.settings import (
+    GEMINI_API_KEY_ENV,
+    NO_MODEL,
+    ConversationSettings,
+    model_key,
+)
 from ai_cloud.devices.api import (
     DeviceRemoved,
     Held,
@@ -37,11 +42,14 @@ from ai_cloud.shared.events import Consumer
 from ai_cloud.shared.sweeps import Sweep
 
 __all__ = [
+    "GEMINI_API_KEY_ENV",
     "MIGRATIONS",
+    "NO_MODEL",
     "OUTBOX",
     "ConversationModule",
     "ConversationSettings",
     "consumers",
+    "model_key",
     "sweeps",
 ]
 

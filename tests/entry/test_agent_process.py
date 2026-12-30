@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 """The agent process, whole: ``ai-cloud agent`` in a process of its own, registered with a
 LiveKit server on this machine, holds the conversations of robots that join as ai-robot does
-(tests/robot.py), with the echo engine; and it stops as an update has it stop."""
+(tests/robot.py), with the echo engine, and with a model's; and it stops as an update has it
+stop."""
 
 import asyncio
 import contextlib
@@ -22,13 +23,16 @@ from typing import Any
 
 import pytest
 from conversation_rows import added
+from gemini import activity, called, ended, live_api, voice
 from livekit import api, rtc
 from robot import RATE, SOON, Robot, joined, loud, silence, tone
 from rooms import KEY, KEYS, SECRET, Server, livekit_server
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from ai_cloud.conversation.adapters.gemini import VOICE_RATE
 from ai_cloud.conversation.adapters.postgres import PostgresStore
+from ai_cloud.conversation.api import GEMINI_API_KEY_ENV, NO_MODEL
 from ai_cloud.conversation.domain.model import Conversation
 from ai_cloud.conversation.service.agent import now
 from ai_cloud.devices.api import EndReason, device_identity
@@ -51,7 +55,8 @@ SPOKEN = tone(0.5)
 # What ends a speech for the echo, and more.
 PAUSE = silence(1)
 # Why a device ends its conversation (the cloud link, Ending).
-IDLE = "idle_timeout"
+IDLE = "idle"
+MODEL_KEY = "a-key-of-the-tests"
 
 
 @dataclass
@@ -83,9 +88,13 @@ class Agent:
 
 
 @contextlib.contextmanager
-def agent_process(folder: Path, server: Server, database: str, name: str) -> Iterator[Agent]:
+def agent_process(
+    folder: Path, server: Server, database: str, name: str, model: tuple[str, Path] | None = None
+) -> Iterator[Agent]:
     """An agent registered with ``server`` as ``name``, for the block's length: LiveKit sends
-    a conversation to any of those that share a name."""
+    a conversation to any of those that share a name. ``model`` is where its model's API is, and
+    the authority of that one's certificate; without it, the agent has no key."""
+    url, authority = model or ("https://127.0.0.1:1", None)
     config = Path(shutil.copytree(default_config_dir(), folder / "config"))
     with socket.create_server(("127.0.0.1", 0)) as free:
         port = free.getsockname()[1]
@@ -93,6 +102,7 @@ def agent_process(folder: Path, server: Server, database: str, name: str) -> Ite
         f'[livekit]\nurl = "{server.url}"\napi_url = "{server.api_url}"\n'
         f"[agent]\nport = {port}\nidle_processes = 2\nmax_conversations = 4\n"
         f'[conversation]\nagent_name = "{name}"\nleave_timeout = {LEAVE}\n'
+        f'[conversation.gemini]\nurl = "{url}"\n'
         '[logging]\nformat = "json"\n',
         encoding="utf-8",
     )
@@ -106,6 +116,8 @@ def agent_process(folder: Path, server: Server, database: str, name: str) -> Ite
                 "AI_CLOUD_DATABASE_URL": database,
                 "AI_CLOUD_LIVEKIT_API_KEY": KEY,
                 "AI_CLOUD_LIVEKIT_API_SECRET": SECRET,
+                GEMINI_API_KEY_ENV: "" if model is None else MODEL_KEY,
+                **({} if authority is None else {"SSL_CERT_FILE": str(authority)}),
             },
             stderr=output,
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if WINDOWS else 0,
@@ -159,7 +171,8 @@ def agent(
         if logging.getLevelNamesMapping()[each["level"]] > logging.INFO
         and each.get("exit_code") != 255
     ]
-    assert unexpected == []
+    # But that it says back what it hears.
+    assert [each["message"] for each in unexpected] == [NO_MODEL], unexpected
     said = running.log.read_text(encoding="utf-8")
     assert "eyJ" not in said
     assert SECRET not in said
@@ -304,6 +317,39 @@ async def test_a_conversation_from_the_wake_word_to_its_end(agent: Agent, cloud:
     health.check_agent(agent.settings)
 
 
+async def test_a_model_holds_the_conversations_where_there_is_a_key(
+    tmp_path: Path, server: Server, postgres_url: str, database: str
+) -> None:
+    """From the robot's microphone to the model, and from the model to the robot's speaker,
+    until the person's goodbye."""
+    async with live_api(tmp_path) as model:
+        live, certificate = model
+        with agent_process(
+            tmp_path, server, postgres_url, "modelled", (live.url, certificate)
+        ) as agent:
+            async with cloud_of(agent) as cloud:
+                conversation = await cloud.opened()
+                async with cloud.robot(conversation, kept=SPOKEN) as robot:
+                    session = await live.session()
+                    assert session.key == MODEL_KEY
+                    await robot.hear(SPOKEN + PAUSE)
+                    assert loud(session.sound) == pytest.approx(1, abs=0.2)
+                    answer = tone(1, VOICE_RATE)
+                    await session.say(activity("START"), activity("END"), voice(answer), ended())
+                    await told(robot, *ANSWERED)
+                    await asyncio.sleep(0.5)
+                    assert loud(bytes(robot.played)) == pytest.approx(1, abs=0.2)
+                    await session.say(
+                        activity("START"), activity("END"), called("end_conversation")
+                    )
+                    assert await cloud.ended(conversation) == "user"
+                await cloud.livekit.close_room(str(conversation.id))
+            agent.rest()
+            said = agent.log.read_text(encoding="utf-8")
+            assert MODEL_KEY not in said
+            assert NO_MODEL not in said
+
+
 async def test_the_sound_of_another_in_the_room_does_not_come_to_it(cloud: Cloud) -> None:
     conversation = await cloud.opened()
     token = cloud.livekit.token(str(conversation.id), "person-1", data=True)
@@ -432,6 +478,7 @@ async def test_told_to_stop_it_takes_no_conversation_more_and_ends_those_it_hold
         assert ours == ["starting the agent process"]
         stopping = [each for each in agent.records() if each["logger"] == "ai_cloud.entry.agent"]
         assert [each["message"] for each in stopping] == [
+            NO_MODEL,
             "the agent process stops",
             *(["the agent process ends the conversations under way"] if told_twice else []),
             "the agent process has stopped",

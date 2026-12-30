@@ -61,7 +61,7 @@ It needs Docker with Compose, a POSIX shell, and this repository cloned with its
 
    It writes each secret to a file of its own in `deploy/secrets/`, which git ignores: the passwords of PostgreSQL and Redis, random, the cloud's URLs of each, Redis's configuration, which holds its password off its command line, and the keys that sign the cloud's tokens, which the image of step 2 makes. Then it asks for the tunnel's token, which it does not show as you paste it: in Cloudflare's dashboard, **Networking** > **Tunnels**, the tunnel, its **Overview** tab, the **Tunnel token** card. "Anyone with access to the token will be able to run the tunnel" ([Tunnel permissions](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/remote-tunnel-permissions/), 2026-12-03): a token kept anywhere else, such as a `.env` of an earlier set-up, is given here, then deleted from there.
 
-   Last, it asks for LiveKit's key and secret, below: skip them with Enter until the deployment has a LiveKit server.
+   Last, it asks for LiveKit's key and secret, and for the Gemini API's key, below: skip them with Enter until the deployment has a LiveKit server, and a model.
 
    It prints only the names of the files it made, and keeps each file already there: run it again to give what was skipped with Enter. Each file is readable through Docker by the service that takes it, whatever its user, in a folder that only you may open. On Windows, the folder's permissions are what keeps other users out, and they come from where the checkout is:
    - Docker Desktop shows each file as readable by anyone ([docker/for-win#4824](https://github.com/docker/for-win/issues/4824), 2020-06-16);
@@ -88,12 +88,23 @@ Without `tunnel` in `COMPOSE_PROFILES`, the cloud runs reached by nothing: as th
 The conversations and the Drop Ins go through a project of LiveKit Cloud's, on its Build plan ([ADR-0004](../docs/decisions/0004-hosting.md), decision 3). Until the deployment names it, the cloud opens no conversation and offers no Drop In. To name it:
 
 1. In `deploy/local.toml`, `[livekit]`: its two addresses, which are the project's one name by `wss://` and by `https://`.
-2. `sh deploy/secrets.sh`: its API key and secret, from the project's settings.
-3. In `deploy/.env`, `COMPOSE_PROFILES=tunnel,agent`.
-4. `docker compose -f deploy/compose.production.yaml up -d --wait --force-recreate api worker agent`, as the api and the worker read the addresses and the keys as they start.
+2. In the project's settings, on LiveKit Cloud: **Agent observability** off. On, it has LiveKit Cloud keep each conversation's sound, log and transcript ([Agent observability](https://docs.livekit.io/testing/observability/insights/), 2026-12-30). The agent refuses to send any, whatever the project says; the project then asks for none either.
+3. `sh deploy/secrets.sh`: its API key and secret, from the project's settings.
+4. In `deploy/.env`, `COMPOSE_PROFILES=tunnel,agent`.
+5. `docker compose -f deploy/compose.production.yaml up -d --wait --force-recreate api worker agent`, as the api and the worker read the addresses and the keys as they start.
 
-- **What it holds today:** an engine that says back what it hears (`[conversation] engine = "echo"`), with no key: the one that talks, Gemini Live, comes with its own change ([ADR-0017](../docs/decisions/0017-voice-models.md)).
+- **An agent that is not healthy** says why in its log, `docker compose -f deploy/compose.production.yaml logs agent`. `WSServerHandshakeError` means that LiveKit refused it, or was not there: the address or the keys are wrong.
 - **How many conversations at once:** `[agent] max_conversations`, for which its container has its memory and its CPUs ([ADR-0032](../docs/decisions/0032-the-agent-process.md) says what one takes): change them together. More agents share them, `up -d --scale agent=2`, or on more machines, as LiveKit sends each conversation to one that has room.
+
+## The model
+
+The agent answers with Gemini Live, by a key of the Gemini API ([ADR-0033](../docs/decisions/0033-the-cloud-s-own-engine-over-gemini-live.md)). Until the deployment has one, the agent says back what it hears, and says so: once in its log as it starts, `no model is configured`, and in each of its checks (`docker inspect`, `State.Health.Log`). To give it the key:
+
+1. In [Google AI Studio](https://aistudio.google.com/apikey): **Create API key**, in a project without billing, which stays on the free tier ([ADR-0017](../docs/decisions/0017-voice-models.md), decision 7).
+2. `rm -f deploy/secrets/gemini_api_key`, if there is one to replace, then `sh deploy/secrets.sh`, which asks for it.
+3. `docker compose -f deploy/compose.production.yaml up -d --wait --force-recreate agent`, once its conversations ended, as Upgrading says: the agent reads the key as it starts.
+
+`[conversation.gemini]` holds the model, its voice, its instructions and its waits, which `deploy/local.toml` can change; `[conversation] engine = "echo"` keeps the echo with a key there.
 
 ## Upgrading
 

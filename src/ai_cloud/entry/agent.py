@@ -24,9 +24,17 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import Self
 
-from livekit.agents import AgentServer, AutoSubscribe, JobContext, JobExecutorType, JobProcess
+from livekit.agents import (
+    AgentServer,
+    AutoSubscribe,
+    JobContext,
+    JobExecutorType,
+    JobProcess,
+    RecordingOptions,
+)
 
 from ai_cloud.conversation import agent as conversations
+from ai_cloud.conversation.api import NO_MODEL, model_key
 from ai_cloud.entry.settings import CloudSettings
 from ai_cloud.entry.stopping import when_told_to_stop
 from ai_cloud.shared.config import ConfigError
@@ -42,6 +50,10 @@ NAME_OVERRIDE_ENV = "LIVEKIT_AGENT_NAME_OVERRIDE"
 # Whether LiveKit Agents loads the models that it has of its own, for a voice and for the end of
 # a turn, as its processes start: about 400 MiB (ipc/_preload.py, 1.9.7).
 LOCAL_MODELS_ENV = "LIVEKIT_AGENTS_PRELOAD_LOCAL_INFERENCE"
+# What LiveKit Agents sends to LiveKit Cloud of a conversation: nothing. A project of LiveKit
+# Cloud's with "Agent observability" asks it for all of these, and one whose agent has not said
+# is sent its log as it ends (job.py, _on_cleanup, 1.9.7).
+_KEPT_HERE = RecordingOptions(audio=False, traces=False, logs=False, transcript=False)
 
 # The load past which LiveKit offers a server of agents nothing more: its own ``[agents]
 # target_load``, by default (pkg/agent/config.go, v1.14.1), as LiveKit Agents' own threshold is.
@@ -56,6 +68,8 @@ class AgentSecrets:
 
     database_url: str = field(repr=False)
     livekit: LiveKitKeys
+    # None where the deployment has no model, which it may run without.
+    model_key: str | None = field(repr=False, default=None)
 
     @classmethod
     def read(cls, settings: CloudSettings, environ: Mapping[str, str] | None = None) -> Self:
@@ -70,7 +84,11 @@ class AgentSecrets:
             )
         database = read_secret(DATABASE_URL_ENV, environ)
         database_url(database)
-        return cls(database_url=database, livekit=livekit)
+        return cls(
+            database_url=database,
+            livekit=livekit,
+            model_key=model_key(settings.conversation, environ),
+        )
 
 
 def agent_server(settings: CloudSettings, secrets: AgentSecrets) -> AgentServer:
@@ -155,6 +173,8 @@ def _prepare(_process: JobProcess) -> None:
 
 async def _converse(settings: CloudSettings, secrets: AgentSecrets, job: JobContext) -> None:
     """Hold one conversation, in the process that LiveKit Agents gave it."""
+    # First of all: the end of a job that failed before it is one that has not said.
+    job.init_recording(_KEPT_HERE)
     database = create_engine(secrets.database_url, settings.database, APPLICATION_NAME)
     rooms = LiveKit(settings.livekit, secrets.livekit)
     try:
@@ -165,6 +185,7 @@ async def _converse(settings: CloudSettings, secrets: AgentSecrets, job: JobCont
             job.room,
             name=job.job.room.name,
             connect=partial(job.connect, auto_subscribe=AutoSubscribe.SUBSCRIBE_NONE),
+            model_key=secrets.model_key,
         )
     finally:
         await rooms.aclose()
@@ -176,6 +197,8 @@ def run(settings: CloudSettings, secrets: AgentSecrets) -> None:
     """Hold conversations until the process is told to stop."""
     # The engine hears both. Read by the processes that LiveKit Agents starts.
     os.environ[LOCAL_MODELS_ENV] = "0"
+    if secrets.model_key is None:
+        log.warning(NO_MODEL)
     asyncio.run(_until_stopped(settings, secrets))
     log.info("the agent process has stopped")
 

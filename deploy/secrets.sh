@@ -8,9 +8,9 @@
 # It makes each file that is missing and keeps each one there, so it may run again: remove a
 # file to make it anew, or run it after an upgrade, which may add one. The passwords are
 # random; the URLs, and Redis's configuration, hold them; the signing keys come from the
-# cloud's image, which must be built first; the tunnel's token and LiveKit's keys are asked
-# for, read from the terminal without echo or from stdin, never from the command line, where
-# any user of the machine sees them. It prints the files' names only.
+# cloud's image, which must be built first; the tunnel's token, LiveKit's keys and Gemini's
+# are asked for, read from the terminal without echo or from stdin, never from the command
+# line, where any user of the machine sees them. It prints the files' names only.
 #
 # Each file is its owner's, readable by any user (0444, Docker's own default for a secret),
 # so that each service reads it whatever its user, as Compose mounts a file as it is
@@ -165,3 +165,10 @@ for each in "livekit_api_key API key" "livekit_api_secret API secret"; do
         echo "skipped $name: a LiveKit server in deploy/local.toml needs it (deploy/README.md)"
     fi
 done
+
+# The model's, which the agent reads.
+ask gemini_api_key "The Gemini API's key, from Google AI Studio"
+if [ -n "$skipped" ]; then
+    without gemini_api_key
+    echo "skipped gemini_api_key: the agent says back what it hears without it (deploy/README.md)"
+fi

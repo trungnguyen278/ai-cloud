@@ -12,7 +12,7 @@ from functools import partial
 
 import pytest
 from livekit import api, rtc
-from robot import RATE, SOON, Robot, joined, loud, silence, tone
+from robot import AGENT, RATE, SOON, Robot, joined, loud, silence, tone
 from rooms import KEY, KEYS, SECRET, Server, livekit_server
 
 from ai_cloud.conversation.adapters.livekit_room import LiveKitStage, _converted, _number
@@ -142,7 +142,14 @@ async def test_it_hears_what_the_device_heard_before_it_then_its_microphone(
         # Speaking on while what it kept is on its way.
         speaking = asyncio.create_task(robot.hear(tone(0.5) + silence(1)))
         async with contextlib.aclosing(met.stage.heard()) as heard:
-            assert await asyncio.wait_for(anext(heard), SOON) == kept
+            before = bytearray()
+            async with asyncio.timeout(SOON):
+                while len(before) < len(kept):
+                    piece = await anext(heard)
+                    # As long as the microphone's: 50 ms.
+                    assert len(piece) == RATE // 20 * 2
+                    before += piece
+            assert before == kept
             pcm = bytearray()
             async with asyncio.timeout(SOON):
                 while loud(bytes(pcm)) < 0.4:
@@ -173,7 +180,10 @@ async def test_it_hears_and_speaks_on_once_one_of_them_connected_again(
         meeting(server, robot) as met,
         contextlib.aclosing(met.stage.heard()) as heard,
     ):
-        pcm = bytearray(await asyncio.wait_for(anext(heard), SOON))
+        pcm = bytearray()
+        async with asyncio.timeout(SOON):
+            while len(pcm) < 0.2 * RATE * 2:
+                pcm += await anext(heard)
         assert loud(bytes(pcm)) == pytest.approx(0.2, abs=0.05)
         await play(met.stage, tone(0.3, VOICE_RATE))
         await plays(robot, 0.2)
@@ -261,7 +271,18 @@ async def test_it_hears_and_reads_the_device_alone(server: Server) -> None:
             ("person-1", rtc.TrackSource.SOURCE_MICROPHONE): False,
         }
         speaking.cancel()
-        # Nor does the person get the agent's messages.
+        # Nor does the person hear the agent, though they ask to.
+        [voice] = next(
+            each.track_publications.values()
+            for each in person.room.remote_participants.values()
+            if each.kind == AGENT
+        )
+        voice.set_subscribed(True)
+        await play(met.stage, tone(0.5, VOICE_RATE))
+        await met.stage.played()
+        await plays(robot, 0.4)
+        assert loud(bytes(person.played)) == 0
+        # Nor do they get its messages.
         await met.stage.send({"type": "turn.start", "turn": "1"})
         assert await robot.told() == {"type": "turn.start", "turn": "1"}
         await asyncio.sleep(0.2)
@@ -379,11 +400,11 @@ def test_any_other_rate_is_refused_and_not_said(value: str | None) -> None:
 
 
 def test_two_channels_are_heard_as_one() -> None:
-    [pcm] = _converted(bytearray(struct.pack("=4h", 100, 300, -5, -8)), RATE, 2, RATE)
+    pcm = _converted(bytearray(struct.pack("=4h", 100, 300, -5, -8)), RATE, 2, RATE)
     assert struct.unpack("=2h", pcm) == (200, -7)
 
 
 def test_audio_at_another_rate_keeps_its_length() -> None:
-    pcm = b"".join(_converted(bytearray(tone(1, 48_000)), 48_000, 1, RATE))
+    pcm = _converted(bytearray(tone(1, 48_000)), 48_000, 1, RATE)
     assert len(pcm) == pytest.approx(RATE * 2, rel=0.01)
     assert loud(pcm) == pytest.approx(1, abs=0.02)

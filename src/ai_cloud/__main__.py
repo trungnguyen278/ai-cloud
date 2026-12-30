@@ -47,7 +47,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         settings = CloudSettings.from_config(load_config(args.environment, args.config_dir))
         if args.command == "health":
-            health.CHECKS[args.role](settings)
+            remark = health.CHECKS[args.role](settings)
+            if remark is not None:
+                print(remark)
             return 0
         if args.command == "api":
             secrets = api.ApiSecrets.read(settings)

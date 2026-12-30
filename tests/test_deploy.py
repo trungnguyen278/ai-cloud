@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 import yaml
 
+from ai_cloud.conversation.api import GEMINI_API_KEY_ENV
 from ai_cloud.entry import health
 from ai_cloud.entry.settings import CloudSettings
 from ai_cloud.shared.config import deep_merge, default_config_dir, load_config
@@ -36,14 +37,14 @@ LIVEKIT_KEYS = {LIVEKIT_API_KEY_ENV, LIVEKIT_API_SECRET_ENV}
 ROLES = {
     "api": {DATABASE_URL_ENV, REDIS_URL_ENV, SIGNING_KEYS_ENV} | LIVEKIT_KEYS,
     "worker": {DATABASE_URL_ENV, REDIS_URL_ENV} | LIVEKIT_KEYS,
-    "agent": {DATABASE_URL_ENV} | LIVEKIT_KEYS,
+    "agent": {DATABASE_URL_ENV, GEMINI_API_KEY_ENV} | LIVEKIT_KEYS,
     "migrate": {DATABASE_URL_ENV},
 }
 SECRETS = "/run/secrets/"
 # MiB that the agent's process takes with those that wait ready, as measured, and that each
 # conversation adds, by LiveKit's own load test (docs/decisions/0032-the-agent-process.md, What
 # one conversation costs).
-AGENT_MB = 475
+AGENT_MB = 500
 CONVERSATION_MB = 95
 # An image by its full version, a suffix of its variant, and its digest.
 PINNED = re.compile(r"[\w./-]+:\d+(\.\d+)+(-[\w.-]+)?@sha256:[0-9a-f]{64}")

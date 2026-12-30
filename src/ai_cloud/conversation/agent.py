@@ -11,6 +11,7 @@ from livekit import rtc
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from ai_cloud.conversation.adapters.echo import EchoEngine
+from ai_cloud.conversation.adapters.gemini import GeminiEngine
 from ai_cloud.conversation.adapters.livekit_room import LiveKitStage
 from ai_cloud.conversation.adapters.postgres import BriefStore
 from ai_cloud.conversation.domain.model import Conversation
@@ -34,19 +35,19 @@ async def hold(
     *,
     name: str,
     connect: Callable[[], Awaitable[None]],
+    model_key: str | None,
 ) -> None:
     """Hold the conversation that the room ``name`` is for, until it ends, in ``room``, which
-    ``connect`` joins; or close that room, if its conversation is no more."""
-    agent = Agent(settings, BriefStore(database), rooms, _engines(settings))
+    ``connect`` joins; or close that room, if its conversation is no more. Without a
+    ``model_key``, the echo engine holds it."""
+    agent = Agent(settings, BriefStore(database), rooms, _engines(settings, model_key))
     await agent.attend(name, LiveKitStage(room, connect, settings.room))
 
 
-def _engines(settings: ConversationSettings) -> Engines:
-    """The engine that ``settings`` name, for each conversation."""
-
+def _engines(settings: ConversationSettings, model_key: str | None) -> Engines:
     def engine(conversation: Conversation) -> Engine:
-        match settings.engine:
-            case "echo":
-                return EchoEngine(settings.echo, conversation)
+        if model_key is None:
+            return EchoEngine(settings.echo, conversation)
+        return GeminiEngine(settings.gemini, model_key, conversation)
 
     return engine

@@ -210,11 +210,15 @@ services:
     environment:
       <<: [*cloud-environment, *livekit-keys]
       AI_CLOUD_DATABASE_URL_FILE: /run/secrets/database_url
+      # Empty until the deployment has one: the agent then says back what it hears.
+      AI_CLOUD_GEMINI_API_KEY_FILE: /run/secrets/gemini_api_key
     secrets:
       - database_url
       - livekit_api_key
       - livekit_api_secret
-    # data for PostgreSQL; edge for LiveKit, to which it connects: nothing connects to it.
+      - gemini_api_key
+    # data for PostgreSQL; edge for LiveKit and the model, to which it connects: nothing
+    # connects to it.
     networks:
       - data
       - edge
@@ -318,6 +322,9 @@ secrets:
     file: ./secrets/livekit_api_key
   livekit_api_secret:
     file: ./secrets/livekit_api_secret
+  # The agent's.
+  gemini_api_key:
+    file: ./secrets/gemini_api_key
   # Read only by cloudflared, with the profile tunnel.
   tunnel_token:
     file: ./secrets/tunnel_token

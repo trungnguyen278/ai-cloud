@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 from events_module import until
 
+from ai_cloud.conversation.api import GEMINI_API_KEY_ENV
 from ai_cloud.entry import health
 from ai_cloud.entry.health import HEARTBEAT_NAME, Heartbeat, Unhealthy
 
@@ -217,6 +218,31 @@ def test_an_agent_that_answers_passes(api: Any, make_settings: Any) -> None:
     port, asked = api(200)
     health.check_agent(make_settings(agent={"host": "0.0.0.0", "port": port}))
     assert asked == [("/", f"127.0.0.1:{port}")]
+
+
+@pytest.mark.parametrize(
+    ("key", "engine", "said"),
+    [
+        ("", "gemini", "no model is configured (AI_CLOUD_GEMINI_API_KEY): "),
+        ("hunter2", "gemini", ""),
+        ("hunter2", "echo", "no model is configured (AI_CLOUD_GEMINI_API_KEY): "),
+    ],
+)
+def test_an_agent_without_a_model_passes_and_says_so(
+    api: Any,
+    make_settings: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+    engine: str,
+    said: str,
+) -> None:
+    monkeypatch.setenv(GEMINI_API_KEY_ENV, key)
+    port, _ = api(200)
+    settings = make_settings(agent={"port": port}, conversation={"engine": engine})
+    remark = health.check_agent(settings)
+    assert (remark or "").startswith(said)
+    assert bool(remark) == bool(said)
+    assert "hunter2" not in (remark or "")
 
 
 def test_an_agent_that_livekit_has_not_registered_fails_it(api: Any, make_settings: Any) -> None:

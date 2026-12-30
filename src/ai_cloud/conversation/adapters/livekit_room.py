@@ -79,6 +79,13 @@ class LiveKitStage:
         for participant in list(room.remote_participants.values()):
             for publication in list(participant.track_publications.values()):
                 self._published(publication, participant)
+        # Whoever else is let into the room does not hear what is said to the device.
+        room.local_participant.set_track_subscription_permissions(
+            allow_all_participants=False,
+            participant_permissions=[
+                rtc.ParticipantTrackPermission(participant_identity=device, allow_all=True)
+            ],
+        )
         self._voice_rate = voice_rate
         self._voice = rtc.AudioSource(
             voice_rate, 1, queue_size_ms=round(self._settings.voice_buffer * 1000)
@@ -95,8 +102,11 @@ class LiveKitStage:
             # The device sends it once, to the first subscription (the cloud link, The room):
             # the audio that comes meanwhile waits in the stream.
             if first and AudioTrackFeature.TF_PRECONNECT_BUFFER in publication.audio_features:
-                for pcm in await self._before(publication.sid):
-                    yield pcm
+                kept = await self._before(publication.sid)
+                # In pieces as long as the microphone's: an engine may weigh each as one.
+                size = self._hearing_rate * _HEARD_FRAME_MS // 1000 * _SAMPLE
+                for at in range(0, len(kept), size):
+                    yield kept[at : at + size]
             first = False
             # Until ``_subscribed`` closes it for the next: the last goes with the process.
             async for event in stream:
@@ -209,7 +219,7 @@ class LiveKitStage:
             reader.close()
         return "".join(pieces)
 
-    async def _before(self, track: str) -> list[bytes]:
+    async def _before(self, track: str) -> bytes:
         """What the device heard before the agent subscribed to its microphone, ``track``, at
         the rate at which the agent hears."""
         try:
@@ -222,9 +232,9 @@ class LiveKitStage:
                 "what the device heard before the agent cannot be read",
                 extra={"error": str(error)},
             )
-        return []
+        return b""
 
-    async def _read_kept(self, track: str) -> list[bytes]:
+    async def _read_kept(self, track: str) -> bytes:
         while (reader := self._kept) is None or _attribute(reader, "trackId") != track:
             self._kept_came.clear()
             await self._kept_came.wait()
@@ -253,7 +263,7 @@ def _number(value: str | None, among: range) -> int:
     raise ValueError("its sampleRate or its channels is not one that a track has")
 
 
-def _converted(pcm: bytearray, rate: int, channels: int, to: int) -> list[bytes]:
+def _converted(pcm: bytearray, rate: int, channels: int, to: int) -> bytes:
     """``pcm``, 16-bit samples of ``channels`` channels at ``rate``, as one channel at
     ``to``."""
     if channels > 1:
@@ -267,7 +277,7 @@ def _converted(pcm: bytearray, rate: int, channels: int, to: int) -> list[bytes]
         )
         pcm = bytearray(one.tobytes())
     if rate == to:
-        return [bytes(pcm)]
+        return bytes(pcm)
     resampler = rtc.AudioResampler(rate, to)
     frames = [*resampler.push(pcm), *resampler.flush()]
-    return [bytes(frame.data) for frame in frames]
+    return b"".join(bytes(frame.data) for frame in frames)

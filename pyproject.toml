@@ -16,6 +16,7 @@ dependencies = [
   "asyncpg>=0.32,<1",  # PostgreSQL's driver
   "babel==2.19.0",  # CLDR's data for the catalogs; exact, as another release may format otherwise
   "fastapi>=0.162,<1",  # the api process (docs/decisions/0002-stack.md)
+  "google-genai>=3.12,<4",  # Gemini Live, the agent's model (docs/decisions/0033)
   "httptools>=0.9,<1",  # uvicorn's HTTP parser, whose errors the api's log tells apart
   "httpx2>=2.16,<3",  # the providers' published keys; Starlette's test client
   "jinja2>=3.1.6,<4",  # the pages that people see, each value escaped
@@ -217,10 +218,18 @@ allowed_importers = [
   "ai_cloud.entry.agent",
 ]
 
+# A model's provider is one engine's (docs/decisions/0033-the-cloud-s-own-engine-over-gemini-live.md).
+# import-linter sees one package in all of Google's.
+[[tool.importlinter.contracts]]
+name = "Only the Gemini engine knows Google's SDK"
+type = "protected"
+protected_modules = ["google"]
+allowed_importers = ["ai_cloud.conversation.adapters.gemini"]
+
 # LiveKit's real-time library is native code, of 30 MB and with threads of its own: only the
 # agent's process loads it (docs/decisions/0032-the-agent-process.md, decision 1).
 [[tool.importlinter.contracts]]
-name = "Only the agent's process loads LiveKit's rooms"
+name = "Only the agent's process loads LiveKit's rooms, and a model's SDK"
 type = "forbidden"
 source_modules = [
   "ai_cloud.entry.api",
@@ -230,6 +239,7 @@ source_modules = [
   "ai_cloud.entry.settings",
 ]
 forbidden_modules = [
+  "ai_cloud.conversation.adapters.gemini",
   "ai_cloud.conversation.adapters.livekit_room",
   "ai_cloud.conversation.agent",
   "ai_cloud.entry.agent",

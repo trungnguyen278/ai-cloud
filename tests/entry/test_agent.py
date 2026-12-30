@@ -3,15 +3,25 @@
 tests/entry/test_agent_process.py runs it whole, against a LiveKit server."""
 
 import asyncio
+import contextlib
 import logging
 import signal
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from livekit import rtc
+from livekit.agents import JobContext, JobExecutorType, JobProcess
+from livekit.agents.job import JobAcceptArguments, RunningJobInfo
+from livekit.protocol import agent as livekit_agent
+from livekit.protocol import models
 from rooms import KEYS as LIVEKIT_KEYS
 from rooms import SECRET
 
+from ai_cloud.conversation.api import GEMINI_API_KEY_ENV, NO_MODEL
 from ai_cloud.entry import agent
 from ai_cloud.entry.agent import (
     LOCAL_MODELS_ENV,
@@ -89,8 +99,10 @@ def test_the_secrets_are_read_and_checked(make_settings: Any) -> None:
     settings = make_settings()
     environ = {"AI_CLOUD_DATABASE_URL": DATABASE, **LIVEKIT}
     secrets = AgentSecrets.read(settings, environ)
-    assert secrets == AgentSecrets(DATABASE, LiveKitKeys("key", "hunter2"))
-    assert "hunter2" not in repr(secrets)
+    assert secrets == AgentSecrets(DATABASE, LiveKitKeys("key", "hunter2"), None)
+    given = AgentSecrets.read(settings, environ | {GEMINI_API_KEY_ENV: "hunter2"})
+    assert given.model_key == "hunter2"
+    assert "hunter2" not in repr((secrets, given))
     for changed, problem in (
         ({"AI_CLOUD_DATABASE_URL": ""}, "AI_CLOUD_DATABASE_URL"),
         ({"AI_CLOUD_DATABASE_URL": "mysql://cloud:hunter2@db/cloud"}, "postgresql://"),
@@ -242,15 +254,16 @@ def test_a_signal_stops_it_and_a_second_one_at_once(
     assert {each: signal.getsignal(each) for each in STOP_SIGNALS} == before
     ours = [each for each in caplog.records if each.name == agent.__name__]
     assert [(each.getMessage(), each.levelno) for each in ours] == [
+        (NO_MODEL, logging.WARNING),
         ("the agent process stops", logging.INFO),
         ("the agent process ends the conversations under way", logging.WARNING),
         ("the agent process has stopped", logging.INFO),
     ]
-    assert ours[0].signal == "SIGTERM"
+    assert ours[1].signal == "SIGTERM"
 
 
 def test_livekit_agents_loads_none_of_its_own_models(
-    livekit: Callable[..., list[Server]], make_settings: Any
+    livekit: Callable[..., list[Server]], make_settings: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
     """They take more memory than ten conversations, and the engine does what they do."""
 
@@ -258,11 +271,76 @@ def test_livekit_agents_loads_none_of_its_own_models(
         signal.raise_signal(signal.SIGTERM)
 
     livekit(run=run)
-    agent.run(make_settings(), SECRETS)
+    agent.run(make_settings(), replace(SECRETS, model_key="hunter2"))
+    assert NO_MODEL not in caplog.messages
     # What each of its processes runs as it starts.
     from livekit.agents.ipc import _preload
 
     assert _preload._local_inference_models() is False
+
+
+# LiveKit Agents' own, as it makes what it uploads the log with: an error would keep it from it.
+@pytest.mark.filterwarnings("ignore:`LoggingHandler` in:DeprecationWarning")
+@pytest.mark.anyio
+async def test_livekit_cloud_is_sent_nothing_of_a_conversation(
+    make_settings: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In a project of LiveKit Cloud's that asks for each conversation's log, whether or not
+    the conversation went well."""
+    sent = []
+
+    async def take(request: web.Request) -> web.Response:
+        sent.append(request.path)
+        return web.Response()
+
+    held = []
+
+    async def hold(*_: object, name: str, model_key: str, **__: object) -> None:
+        logging.getLogger("ai_cloud").error("what no one else is to have")
+        held.append((name, model_key))
+        if name == "fails":
+            raise RuntimeError("it failed")
+
+    monkeypatch.setattr(agent.conversations, "hold", hold)
+    # As a job has them, by which it signs what it uploads.
+    monkeypatch.setenv("LIVEKIT_API_KEY", LIVEKIT_KEYS.api_key)
+    monkeypatch.setenv("LIVEKIT_API_SECRET", LIVEKIT_KEYS.api_secret)
+    application = web.Application()
+    application.router.add_route("*", "/{path:.*}", take)
+    async with TestServer(application) as cloud:
+        monkeypatch.setenv("LIVEKIT_OBSERVABILITY_URL", str(cloud.make_url("")).rstrip("/"))
+        for name in ("ends", "fails"):
+            job = _job(name)
+            # What LiveKit Agents does around each job (ipc/job_proc_lazy_main.py, 1.9.7).
+            job._on_setup()
+            job._start_log_buffering()
+            with contextlib.suppress(RuntimeError):
+                await agent._converse(make_settings(), replace(SECRETS, model_key="key"), job)
+            await job._on_cleanup()
+    assert held == [("ends", "key"), ("fails", "key")]
+    assert sent == []
+
+
+def _job(room: str) -> JobContext:
+    """A conversation's, from a project that asks for its recording."""
+    asked = livekit_agent.Job(id=room, room=models.Room(name=room), enable_recording=True)
+    return JobContext(
+        proc=JobProcess(
+            executor_type=JobExecutorType.PROCESS, user_arguments=None, http_proxy=None
+        ),
+        info=RunningJobInfo(
+            accept_arguments=JobAcceptArguments(name="", identity="agent", metadata=""),
+            job=asked,
+            url="wss://project.livekit.example",
+            token="",
+            worker_id="AW_1",
+            fake_job=False,
+        ),
+        room=rtc.Room(),
+        on_connect=lambda: None,
+        on_shutdown=lambda _reason: None,
+        inference_executor=None,
+    )
 
 
 def _made(settings: CloudSettings) -> None:

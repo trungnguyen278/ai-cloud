@@ -61,7 +61,7 @@ async def converse(store: PostgresStore, livekit: LiveKit, agent: str) -> None:
         assert heard > 0.5, heard
         print(f"the agent answered with {heard:.1f} s of sound")
         async with store.transaction() as transaction:
-            assert await transaction.end(conversation.id, "idle_timeout", datetime.now(UTC))
+            assert await transaction.end(conversation.id, "idle", datetime.now(UTC))
     await closed(livekit, room)
     print("the worker closed the room")
 
