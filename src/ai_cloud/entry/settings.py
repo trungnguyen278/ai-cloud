@@ -106,8 +106,7 @@ class AgentSettings(Settings):
     conversation_memory: Annotated[int, Field(ge=1)]
     # Seconds a conversation's process may take to be ready.
     ready_timeout: Annotated[float, Field(gt=0)]
-    # Seconds a conversation's process may take to stop, once it is told to, before it is
-    # killed.
+    # Seconds a conversation's process may take to stop, once it is told to.
     stop_timeout: Annotated[float, Field(gt=0)]
     # Seconds the process waits, as it stops, for the conversations under way to end, before it
     # ends them.
@@ -156,17 +155,18 @@ class CloudSettings(Settings):
         )
         if self.database.idle_in_transaction_timeout <= waits:
             raise ValueError(
-                "database.idle_in_transaction_timeout must be longer than a wait for a"
-                " connection and one for Redis together"
+                "database.idle_in_transaction_timeout must be longer than the longer of"
+                " database.pool_timeout and database.connect_timeout, redis.connect_timeout and"
+                " redis.timeout together"
             )
         return self
 
     @model_validator(mode="after")
     def _a_conversation_has_the_time_to_end(self) -> Self:
-        # Past stop_timeout its process is killed: what its models took last would go unsaid.
-        # LiveKit Agents waits, then cancels it, and it then keeps its end, lets go of its
-        # engine, and keeps what its models took last, one after the other
-        # (conversation/service/agent.py).
+        # Past stop_grace_period, which holds stop_timeout, Docker kills its process: what its
+        # models took last would go unsaid. LiveKit Agents waits, then cancels it, and it then
+        # keeps its end, lets go of its engine, and keeps what its models took last, one after
+        # the other (conversation/service/agent.py).
         talk = self.conversation
         if (
             self.agent.stop_timeout

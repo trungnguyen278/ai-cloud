@@ -145,8 +145,9 @@ def test_no_process_waits_for_a_conversation_that_the_agent_would_not_take(
 
 def test_a_conversation_has_the_time_to_say_that_it_ended(make_settings: Any) -> None:
     """LiveKit Agents waits 15 seconds before it cancels a conversation whose process is told
-    to stop (ipc/job_proc_lazy_main.py, 1.9.7), and stop_timeout kills it: between them, the
-    conversation keeps its end, closes its engine and keeps what its models took last."""
+    to stop (ipc/job_proc_lazy_main.py, 1.9.7), and Docker kills the process past
+    stop_grace_period, which holds stop_timeout: between them, the conversation keeps its end,
+    closes its engine and keeps what its models took last."""
     talk = {"write_timeout": 3, "engine_timeout": 2}
     settings = make_settings(agent={"stop_timeout": 23.5}, conversation=talk)
     assert settings.agent.stop_timeout == 23.5
@@ -162,8 +163,17 @@ def test_no_transaction_is_cut_as_it_waits_for_a_connection_and_redis(make_setti
     settings = make_settings(database=waits | {"idle_in_transaction_timeout": 10.5}, redis=redis)
     assert settings.database.idle_in_transaction_timeout == 10.5
     for longest in (waits, {"pool_timeout": 2, "connect_timeout": 3}):
-        with pytest.raises(ConfigError, match=r"idle_in_transaction_timeout must be longer than"):
+        with pytest.raises(
+            ConfigError, match=r"idle_in_transaction_timeout must be longer than"
+        ) as error:
             make_settings(database=longest | {"idle_in_transaction_timeout": 10}, redis=redis)
+        for name in (
+            "database.pool_timeout",
+            "database.connect_timeout",
+            "redis.connect_timeout",
+            "redis.timeout",
+        ):
+            assert name in str(error.value)
 
 
 @pytest.mark.parametrize("target", [25000, 30000])

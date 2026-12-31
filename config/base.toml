@@ -77,11 +77,13 @@ idle_processes = 4
 conversation_memory = 500
 # Seconds a conversation's process may take to be ready: LiveKit Agents' own default (1.9.7).
 ready_timeout = 10
-# Seconds a conversation's process may take to stop, once it is told to, before it is killed.
-# LiveKit Agents gives the conversation 15 to end by itself, then cancels it (1.9.7). It then
-# keeps its end, lets go of its model, and keeps what the model took last, or logs it: 25 at the
-# longest, while PostgreSQL answers nothing ([conversation] write_timeout, twice, and
-# engine_timeout), and a few more to give up each connection.
+# Seconds that a conversation's process may take to stop, once it is told to: the container's
+# stop_grace_period holds them beside drain_timeout. LiveKit Agents gives the conversation 15 to
+# end by itself, then cancels it, and waits for it without a bound (1.9.7): it kills only a
+# process that does not exit this long after its conversation ended. The conversation keeps its
+# end, lets go of its model, and keeps what the model took last, or logs it: 25 at the longest,
+# while PostgreSQL answers nothing ([conversation] write_timeout, twice, and engine_timeout),
+# and 2 more to give up each connection.
 stop_timeout = 50
 # Seconds the process waits, as it stops for an update, for the conversations under way to end,
 # before it ends them: more than the longest that a device holds, 15 minutes as a starting point
