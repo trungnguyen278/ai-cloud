@@ -322,6 +322,29 @@ async def test_a_statement_whose_connection_is_lost_is_unreachable(
 
 
 @pytest.mark.anyio
+async def test_a_transaction_left_waiting_loses_its_session_and_its_locks(
+    postgres_url: str, make_settings: Callable[..., Any]
+) -> None:
+    """As one whose process froze, or whose host was lost, with the budget's lock: PostgreSQL
+    gives the lock to the next, and the one that comes back finds its connection lost."""
+    settings = make_settings().database
+    short = settings.model_copy(update={"idle_in_transaction_timeout": 0.2})
+    frozen = database.create_engine(postgres_url, short, "ai-cloud frozen")
+    engine = database.create_engine(postgres_url, settings, "ai-cloud tests")
+    lock = text("SELECT pg_advisory_xact_lock(20261231)")
+    try:
+        async with frozen.connect() as holder:
+            await holder.execute(lock)
+            async with asyncio.timeout(5), engine.begin() as other:
+                await other.execute(lock)
+            with pytest.raises(DatabaseUnreachable):
+                await holder.execute(text("SELECT 1"))
+    finally:
+        await frozen.dispose()
+        await engine.dispose()
+
+
+@pytest.mark.anyio
 async def test_a_statement_on_a_connection_that_the_driver_closed_is_unreachable(
     postgres_url: str, make_settings: Callable[..., Any], caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -514,9 +537,11 @@ async def test_postgresql_that_refuses_the_cloud_s_password_is_not_unreachable(
         ("08006", True),  # connection_failure
         ("53100", True),  # disk_full
         ("53300", True),  # too_many_connections
+        ("25P03", True),  # idle_in_transaction_session_timeout
         ("57P01", True),  # admin_shutdown
         ("57P02", True),  # crash_shutdown
         ("57P03", True),  # cannot_connect_now
+        ("25P02", False),  # in_failed_sql_transaction
         ("57014", False),  # query_canceled
         ("57P04", False),  # database_dropped
         ("40001", False),  # serialization_failure
@@ -531,7 +556,8 @@ async def test_what_postgresql_says_of_a_statement_that_it_cannot_serve_is_unrea
     unreachable: bool,
 ) -> None:
     """By its SQLSTATE alone, on a connection that stays open: classes 08 and 53, and 57P01 to
-    57P03, as HikariCP and Spring read them; any other stays the driver's error."""
+    57P03, as HikariCP and Spring read them, and 25P03, which ends the session; any other stays
+    the driver's error."""
     raising = f"DO $$ BEGIN RAISE EXCEPTION 'raised' USING ERRCODE = '{state}'; END $$"
     engine = database.create_engine(postgres_url, make_settings().database, "ai-cloud tests")
     try:

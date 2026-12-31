@@ -78,9 +78,11 @@ conversation_memory = 500
 # Seconds a conversation's process may take to be ready: LiveKit Agents' own default (1.9.7).
 ready_timeout = 10
 # Seconds a conversation's process may take to stop, once it is told to, before it is killed.
-# LiveKit Agents gives the conversation 15 to end by itself, then cancels it (1.9.7), and it
-# then says in the store that it ended.
-stop_timeout = 20
+# LiveKit Agents gives the conversation 15 to end by itself, then cancels it (1.9.7). It then
+# keeps its end, lets go of its model, and keeps what the model took last, or logs it: 25 at the
+# longest, while PostgreSQL answers nothing ([conversation] write_timeout, twice, and
+# engine_timeout), and a few more to give up each connection.
+stop_timeout = 50
 # Seconds the process waits, as it stops for an update, for the conversations under way to end,
 # before it ends them: more than the longest that a device holds, 15 minutes as a starting point
 # (platform/protocols/cloud/README.md, Ending, longest). The container waits longer still
@@ -107,6 +109,13 @@ pool_timeout = 10
 connect_timeout = 10
 # Seconds a statement may run before it is cancelled.
 command_timeout = 30
+# Seconds a transaction may wait for its client's next statement before PostgreSQL ends its
+# session, which frees the locks that it held (idle_in_transaction_session_timeout): the client
+# froze, or its host was lost, and every opening of a conversation would wait for the budget's
+# lock that it took. GitLab ends its own after 60 (omnibus-gitlab, postgresql/attributes/default.rb,
+# read 2026-12-31). More than the cloud itself waits for in one, 20: a second connection, then
+# Redis.
+idle_in_transaction_timeout = 30
 
 [redis]
 # Redis, for what may be lost: nonces, rate limits, the events' streams. Its URL is a
@@ -529,6 +538,11 @@ verdict_wait = 0.25
 # at the end: each is a message or a connection's close. Past them the engine failed, which
 # ends the conversation error.
 engine_timeout = 5
+# Seconds that the agent gives PostgreSQL to keep a conversation's end, and as many again to keep
+# what its models took last: as long as a connection may take to open ([database]
+# connect_timeout). Past them, the device ends the conversation by itself, and what its models
+# took goes to the log (docs/decisions/0034-metering-and-the-daily-budget.md, decision 5).
+write_timeout = 10
 
 [conversation.room]
 # The conversation's room, as the agent has it.

@@ -239,7 +239,7 @@ services:
     # Told to stop, it takes no conversation more, and those under way go on to their end:
     # longer than [agent] drain_timeout and stop_timeout together, after which it has ended
     # them itself (config/base.toml).
-    stop_grace_period: 1000s
+    stop_grace_period: 1030s
     mem_limit: 2048m
     cpus: 2
     pids_limit: 1000

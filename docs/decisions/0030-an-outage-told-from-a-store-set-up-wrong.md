@@ -44,7 +44,7 @@
 - Positive: a store set up wrong is seen as the error that it is, with its traceback, at each request, and the app and the devices are not told to wait on it; Redis's memory full answers one way wherever a request meets it; a pool or the rates under an outage write one warning for each cause, not one for each request.
 - Negative / accepted trade-offs:
   - an error of the rates' own, such as their script's, answers `500`, not `503`, and is logged at each request rather than once: it is a bug, which waiting does not mend;
-  - a Drop In whose rate fails with such an error ends with `error`, as at any failure of the cloud's own, rather than being forgotten: a retry with its `Idempotency-Key` gets it, ended, until the sweep of unstarted Drop Ins removes it;
+  - a Drop In whose rate fails with such an error ends with `error`, as at any failure of the cloud's own, rather than being forgotten. A retry with its `Idempotency-Key` makes a new one all the same, since a Drop In that ended before its device joined is no key's first answer (corrected on 2026-12-31: this said that the retry gets the ended one);
   - a TLS error other than a certificate's, such as a server with no TLS, still answers `503`, warned of once.
 - Follow-up: none.
 

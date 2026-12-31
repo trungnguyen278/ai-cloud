@@ -145,10 +145,25 @@ def test_no_process_waits_for_a_conversation_that_the_agent_would_not_take(
 
 def test_a_conversation_has_the_time_to_say_that_it_ended(make_settings: Any) -> None:
     """LiveKit Agents waits 15 seconds before it cancels a conversation whose process is told
-    to stop (ipc/job_proc_lazy_main.py, 1.9.7), and stop_timeout kills it."""
-    assert make_settings(agent={"stop_timeout": 15.5}).agent.stop_timeout == 15.5
-    with pytest.raises(ConfigError, match=r"agent\.stop_timeout: .* greater than 15"):
-        make_settings(agent={"stop_timeout": 15})
+    to stop (ipc/job_proc_lazy_main.py, 1.9.7), and stop_timeout kills it: between them, the
+    conversation keeps its end, closes its engine and keeps what its models took last."""
+    talk = {"write_timeout": 3, "engine_timeout": 2}
+    settings = make_settings(agent={"stop_timeout": 23.5}, conversation=talk)
+    assert settings.agent.stop_timeout == 23.5
+    with pytest.raises(ConfigError, match=r"agent\.stop_timeout must be longer than"):
+        make_settings(agent={"stop_timeout": 23}, conversation=talk)
+
+
+def test_no_transaction_is_cut_as_it_waits_for_a_connection_and_redis(make_settings: Any) -> None:
+    """The start of a Drop In reads the device's presence in Redis, over a second connection to
+    PostgreSQL, while its transaction holds the service's switch."""
+    waits = {"pool_timeout": 3, "connect_timeout": 2}
+    redis = {"connect_timeout": 1, "timeout": 6}
+    settings = make_settings(database=waits | {"idle_in_transaction_timeout": 10.5}, redis=redis)
+    assert settings.database.idle_in_transaction_timeout == 10.5
+    for longest in (waits, {"pool_timeout": 2, "connect_timeout": 3}):
+        with pytest.raises(ConfigError, match=r"idle_in_transaction_timeout must be longer than"):
+            make_settings(database=longest | {"idle_in_transaction_timeout": 10}, redis=redis)
 
 
 @pytest.mark.parametrize("target", [25000, 30000])

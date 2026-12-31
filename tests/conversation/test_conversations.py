@@ -293,7 +293,12 @@ async def test_a_room_that_does_not_open_ends_its_conversation_error(
         await link.open()
         await link.say(request(conversation))
         await refused(link, 1)
-    assert await why(cloud, conversation) == "error"
+
+        async def ended() -> bool:
+            # A device whose room is late is answered before the conversation ends.
+            return await why(cloud, conversation) == "error"
+
+        await until(ended)
     assert await ends_written(cloud) == [str(conversation)]
     assert rooms.opened == rooms.tokens == []
     said = "a conversation did not open in time" if silent else "a conversation's room did not open"
@@ -509,6 +514,12 @@ async def test_an_opening_that_is_not_kept_in_time_keeps_nothing(make_cloud, sto
         refusal = await asyncio.wait_for(conversations.open(requested), 5)
         await holder.rollback()
     assert refusal == Refused(Code.UNAVAILABLE)
+
+    async def settled() -> bool:
+        # The device is answered first: what follows may yet end something.
+        return not conversations._forsaking
+
+    await until(settled)
     assert await why(cloud, requested.conversation) == "gone"
     assert await why(cloud, before) is None
     assert await ends_written(cloud) == []

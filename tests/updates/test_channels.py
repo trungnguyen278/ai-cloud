@@ -209,7 +209,7 @@ async def test_a_file_that_the_cloud_does_not_take_changes_nothing(
 CANNOT = "a channel's file cannot be read: the cloud keeps what it knew"
 
 
-async def test_a_channel_s_failures_are_logged_when_they_start_change_and_end(
+async def test_a_channel_s_failures_are_logged_once_each_until_it_can_be_read(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     publisher = Publisher()
@@ -225,12 +225,15 @@ async def test_a_channel_s_failures_are_logged_when_they_start_change_and_end(
         publisher.serve(STABLE, example("beta"))
         await service.refresh()
         await service.refresh()
-        # The first again, which is news once another came between.
+        # The first again, which is no news while the channel cannot be read.
         publisher.failing.add(STABLE)
         await service.refresh()
         publisher.failing.clear()
         publisher.serve(STABLE, example("stable"))
         await service.refresh()
+        await service.refresh()
+        # And is, once it could be.
+        publisher.failing.add(STABLE)
         await service.refresh()
     said = [
         (
@@ -246,9 +249,9 @@ async def test_a_channel_s_failures_are_logged_when_they_start_change_and_end(
         ("WARNING", CANNOT, "stable", "the read failed: ConnectError"),
         ("INFO", "a channel's file was read", "beta", None),
         ("WARNING", CANNOT, "stable", "the file is of another channel"),
-        ("WARNING", CANNOT, "stable", "the read failed: ConnectError"),
         ("INFO", "a channel's file was read", "stable", None),
         ("INFO", "a channel's file can be read again", "stable", None),
+        ("WARNING", CANNOT, "stable", "the read failed: ConnectError"),
     ]
     # The other channel's file was read all along.
     assert service.announced("beta", "robot", "concept-v0", "0.8.0", None) == "0.9.0-beta.2"
@@ -349,7 +352,6 @@ async def test_failures_that_no_check_foresaw_are_told_apart_by_their_type(
     assert logged == [
         ("an unexpected failure: RuntimeError", RuntimeError),
         ("an unexpected failure: LookupError", LookupError),
-        ("an unexpected failure: RuntimeError", RuntimeError),
     ]
 
 

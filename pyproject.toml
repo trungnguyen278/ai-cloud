@@ -42,6 +42,7 @@ ai-cloud = "ai_cloud.__main__:main"
 [dependency-groups]
 dev = [
   "import-linter>=2.15,<3",  # the modules' boundaries (docs/decisions/0001-architecture.md)
+  "packaging>=26.3,<27",  # a test reads which packages others pin, for Dependabot's rules
   "playwright>=1.66,<2",  # drives the machine's Chrome, for what a page does in a browser
   "pytest>=9.2,<10",
   "pyyaml>=6.0.3,<7",  # the tests read the images to run from the development Compose file

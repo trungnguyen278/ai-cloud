@@ -34,6 +34,7 @@ dependencies = [
 [package.dev-dependencies]
 dev = [
     { name = "import-linter" },
+    { name = "packaging" },
     { name = "playwright" },
     { name = "pytest" },
     { name = "pyyaml" },
@@ -71,6 +72,7 @@ requires-dist = [
 [package.metadata.requires-dev]
 dev = [
     { name = "import-linter", specifier = ">=2.15,<3" },
+    { name = "packaging", specifier = ">=26.3,<27" },
     { name = "playwright", specifier = ">=1.66,<2" },
     { name = "pytest", specifier = ">=9.2,<10" },
     { name = "pyyaml", specifier = ">=6.0.3,<7" },

@@ -9,9 +9,9 @@ file that it cannot read, or does not take, changes nothing, and it reads again 
 check, as a device does (platform/protocols/updates/README.md, Reading the file). It takes a
 file that is JSON that every side can hold, that the protocol's schema passes, and whose
 ``channel`` is the one whose address it read: a file of another channel offers nothing. It
-logs when a channel's reading starts to fail, each time the reason why changes, and when
-it recovers, not each failure: a failure that repeats the last one logged is the same
-news, as syslog reduces only a message that repeats the last one.
+warns of each reason why a channel's reading fails once, however they take turns, until the
+channel's file can be read again, which it says once too, as the pool and the rates do of
+their stores (docs/decisions/0030-an-outage-told-from-a-store-set-up-wrong.md, decision 4).
 """
 
 import asyncio
@@ -37,8 +37,8 @@ class ChannelsService:
         self._schema = protocol_schema(PROTOCOL, "from_publisher")
         self._files: dict[str, ChannelFile] = {}
         self._etags: dict[str, str] = {}
-        # The reason last logged of each channel whose reading fails.
-        self._failing: dict[str, str] = {}
+        # The reasons warned of since each channel whose reading fails could last be read.
+        self._failing: dict[str, set[str]] = {}
 
     async def run(self, stop: asyncio.Event) -> None:
         """Read every channel's file at once, then every ``check``, until ``stop`` is set."""
@@ -70,16 +70,18 @@ class ChannelsService:
                 log.info("a channel's file can be read again", extra={"channel": channel})
 
     def _failed(self, channel: str, reason: str, *, unexpected: bool = False) -> None:
-        """Log that ``channel``'s reading fails for ``reason``, as it starts to and each time
-        the reason changes, not again for the reason last logged: with the exception being
-        handled if ``unexpected``."""
-        if self._failing.get(channel) != reason:
-            self._failing[channel] = reason
-            log.warning(
-                "a channel's file cannot be read: the cloud keeps what it knew",
-                exc_info=unexpected,
-                extra={"channel": channel, "reason": reason},
-            )
+        """Warn that ``channel``'s reading fails for ``reason``, unless it was said already
+        since the channel's file could last be read: with the exception being handled if
+        ``unexpected``."""
+        warned = self._failing.setdefault(channel, set())
+        if reason in warned:
+            return
+        warned.add(reason)
+        log.warning(
+            "a channel's file cannot be read: the cloud keeps what it knew",
+            exc_info=unexpected,
+            extra={"channel": channel, "reason": reason},
+        )
 
     def announced(
         self, channel: str, kind: str, model: str, software: str, available: str | None

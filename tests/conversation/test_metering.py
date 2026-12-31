@@ -228,7 +228,7 @@ async def test_a_use_is_counted_once_though_its_conversation_stops_as_it_is_writ
         spending = asyncio.create_task(meter.spent())
         await asyncio.sleep(0.2)
         spending.cancel()
-        settling = asyncio.create_task(meter.settle())
+        settling = asyncio.create_task(meter.settle(5))
         await asyncio.sleep(0.2)
         assert not settling.done()
     await asyncio.wait_for(settling, 5)
@@ -247,7 +247,7 @@ async def test_conversations_in_several_processes_add_to_one_day(
     meters = [Meter(shared, store) for store in stores for _ in range(4)]
     for meter in meters:
         meter.used(Use("google", "gemini-4-live", {Kind.INPUT_AUDIO: 1000, Kind.OUTPUT_AUDIO: 100}))
-    await asyncio.gather(*(meter.settle() for meter in meters))
+    await asyncio.gather(*(meter.settle(5) for meter in meters))
     async with stores[0].transaction() as day:
         [heard, said] = await day.lines(shared.day(datetime.now(UTC)))
     assert (heard.kind, heard.units, heard.cost) == (Kind.INPUT_AUDIO, 8000, Decimal("0.024"))

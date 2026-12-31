@@ -8,6 +8,7 @@ run. There are no ORM sessions.
 """
 
 import logging
+import math
 import ssl
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -68,9 +69,10 @@ NAMING_CONVENTION = {
 # and a server that shuts down, crashed, or starts or recovers (57P01, 57P02 and 57P03)
 # (PostgreSQL 18, Appendix A, read 2026-12-26). HikariCP drops a connection for class 08 and those
 # three, and Spring reads classes 08 and 53 as a resource's failure
-# (docs/decisions/0029-a-database-that-cannot-serve.md).
+# (docs/decisions/0029-a-database-that-cannot-serve.md). So is a session that PostgreSQL ended
+# since its transaction waited past idle_in_transaction_timeout (25P03): the connection is lost.
 _CANNOT_SERVE_CLASSES = frozenset({"08", "53"})
-_CANNOT_SERVE_STATES = frozenset({"57P01", "57P02", "57P03"})
+_CANNOT_SERVE_STATES = frozenset({"25P03", "57P01", "57P02", "57P03"})
 
 
 class DatabaseUnreachable(Exception):
@@ -95,6 +97,9 @@ class DatabaseSettings(Settings):
     connect_timeout: Annotated[float, Field(gt=0)]
     # Seconds a statement may run before it is cancelled.
     command_timeout: Annotated[float, Field(gt=0)]
+    # Seconds a transaction may wait for its client's next statement before PostgreSQL ends its
+    # session.
+    idle_in_transaction_timeout: Annotated[float, Field(gt=0)]
 
 
 @dataclass(frozen=True)
@@ -144,7 +149,13 @@ def create_engine(url: str, settings: DatabaseSettings, application_name: str) -
         connect_args={
             "timeout": settings.connect_timeout,
             "command_timeout": settings.command_timeout,
-            "server_settings": {"application_name": application_name},
+            "server_settings": {
+                "application_name": application_name,
+                # In whole milliseconds, of which 0 would be no limit (PostgreSQL 18, 19.11.1).
+                "idle_in_transaction_session_timeout": str(
+                    math.ceil(settings.idle_in_transaction_timeout * 1000)
+                ),
+            },
         },
     )
     event.listen(engine.sync_engine, "handle_error", _hide_detail)

@@ -115,11 +115,13 @@ class Agent:
                 # Kept though the process stops, and before the engine lets go of its model,
                 # which takes a while, or never does.
                 await asyncio.shield(self._end(conversation, reason))
-                if engine is not None:
-                    await self._close(engine, about)
             finally:
-                # What its models took last is told as they are let go of.
-                await asyncio.shield(meter.settle())
+                try:
+                    if engine is not None:
+                        await self._close(engine, about)
+                finally:
+                    # What its models took last is told as they are let go of.
+                    await asyncio.shield(meter.settle(self._settings.write_timeout))
 
     async def _close(self, engine: Engine, about: dict[str, str]) -> None:
         try:
@@ -131,10 +133,14 @@ class Agent:
 
     async def _end(self, conversation: Conversation, reason: str) -> None:
         """End ``conversation`` for ``reason``, unless it ended: its event has the device's
-        session send the end, and closes the room."""
+        session send the end, and closes the room. A store that does not keep it within
+        ``write_timeout`` failed."""
         about = _about(conversation)
         try:
-            async with self._store.transaction() as store:
+            async with (
+                asyncio.timeout(self._settings.write_timeout),
+                self._store.transaction() as store,
+            ):
                 ended = await store.end(conversation.id, reason, now())
         except Exception:
             # The device, which the agent left, ends it, no_agent.
