@@ -40,6 +40,7 @@ from ai_cloud.conversation.domain.speech import (
 )
 from ai_cloud.conversation.ports import Used
 from ai_cloud.conversation.service import Agent
+from ai_cloud.conversation.service.metering import Meter, budget_of
 from ai_cloud.shared.protocols import protocol_schema
 
 pytestmark = pytest.mark.anyio
@@ -194,9 +195,12 @@ class Kept:
         # The conversations that have not ended, this one included.
         self.under_way = 1
         # One transaction at a time, as the agent's store has it; whether it holds the budget;
-        # and whether it can be committed.
+        # whether it can write what was taken; and whether it can be committed, though one that
+        # is cut there keeps what it wrote.
         self._one = asyncio.Lock()
         self.holding = False
+        self.records = asyncio.Event()
+        self.records.set()
         self.commits = asyncio.Event()
         self.commits.set()
         # What its transactions fail with.
@@ -223,6 +227,7 @@ class Kept:
 
     async def record(self, day: date, lines: Collection[Line]) -> None:
         assert self.holding
+        await self.records.wait()
         self.lines += lines
 
     async def spending(self, day: date) -> Spending:
@@ -1019,6 +1024,44 @@ async def test_a_store_that_answers_nothing_holds_no_conversation_that_ends(
     assert unended.getMessage() == "the agent could not end its conversation"
     assert lost.getMessage() == "the use of a conversation's models was not recorded"
     assert lost.lost == f"{MODEL} output_audio_tokens 2000"
+
+
+async def test_a_use_told_as_lost_is_not_kept_once_the_store_answers(
+    make_settings: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Who adds what is lost to the day would count it twice."""
+    async with held(make_settings, budget=BUDGET, write_timeout=0.05) as talk:
+        talk.engine.closes = lambda: talk.used(voiced(200))
+        talk.engine.say(SpeechStarted())
+        await talk.room.hear()
+        talk.store.records.clear()
+        talk.used(voiced(1_000))
+        await until(lambda: talk.store.holding)
+        talk.engine.say(Goodbye())
+        await asyncio.wait_for(talk.task, SOON)
+        talk.store.records.set()
+        await asyncio.sleep(0.05)
+        assert talk.store.lines == []
+    [said] = logged(caplog)
+    assert said.lost == f"{MODEL} output_audio_tokens 1200"
+
+
+async def test_a_last_count_that_is_cancelled_says_what_is_lost(
+    make_settings: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Its process ends, and the loop cancels what is left on it."""
+    store = Kept(None)
+    store.records.clear()
+    budget = budget_of(make_settings(conversation={"budget": BUDGET}).conversation)
+    meter = Meter(budget, store)  # type: ignore[arg-type]
+    meter.used(voiced(2_000))
+    settling = asyncio.create_task(meter.settle(SOON))
+    await until(lambda: store.holding)
+    settling.cancel()
+    await asyncio.wait([settling], timeout=SOON)
+    assert settling.cancelled()
+    [said] = logged(caplog)
+    assert said.lost == f"{MODEL} output_audio_tokens 2000"
 
 
 async def test_what_was_estimated_is_a_line_of_its_own(make_settings: Any) -> None:

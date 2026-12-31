@@ -75,6 +75,8 @@ class Meter:
         self._unwritten: Counter[tuple[str, str, Kind, bool]] = Counter()
         self._told = asyncio.Event()
         self._writing = asyncio.Lock()
+        # The last turn's count, which goes on though its conversation ends.
+        self._counting: asyncio.Task[None] | None = None
         # The day as its last write left it, once it made one.
         self._stands: tuple[date, Spending] | None = None
 
@@ -93,7 +95,8 @@ class Meter:
             try:
                 # Whole, though the conversation ends meanwhile: a write cut at its COMMIT may
                 # have been made, and would be made twice.
-                await asyncio.shield(self._write())
+                self._counting = asyncio.create_task(self._write())
+                await asyncio.shield(self._counting)
             except Exception:
                 if sum(line.cost for line in self._lines()) > self._budget.hold:
                     raise
@@ -114,17 +117,22 @@ class Meter:
 
     async def settle(self, within: float) -> None:
         """Write what is left, once the conversation ended and its engine told its last, and tell
-        the log how the day stands. What the store does not keep ``within`` as many seconds goes
-        to the log, while the conversation's process still runs."""
+        the log how the day stands. What the store does not keep ``within`` as many seconds, or
+        before this is cancelled, goes to the log, while the conversation's process still runs."""
         try:
             async with asyncio.timeout(within):
                 await self._write()
-        except Exception:
+        except (Exception, asyncio.CancelledError) as error:
+            if self._counting is not None:
+                # Given up on too, or it could still keep what is told here as lost.
+                self._counting.cancel()
             # The operator's to add, in place of the store.
             log.exception(
                 "the use of a conversation's models was not recorded",
                 extra={"lost": _summary(self._lines())},
             )
+            if isinstance(error, asyncio.CancelledError):
+                raise
         if self._stands is not None:
             day, spending = self._stands
             log.info("the day's use of the models", extra=standing(self._budget, day, spending))
