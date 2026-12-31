@@ -51,6 +51,15 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
+    ignore:
+      # livekit-agents pins livekit exactly: livekit moves with it, and tried by itself fails
+      # the week's job. A security update still comes, since update-types binds version
+      # updates alone (dependabot-core's config/ignore_condition.rb, read 2026-12-31).
+      - dependency-name: livekit
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
     groups:
       packages:
         patterns: ["*"]

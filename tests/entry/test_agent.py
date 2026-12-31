@@ -215,11 +215,11 @@ async def test_past_its_drain_it_ends_its_conversations_itself(
     made = livekit(under_way=1, late=TimeoutError())
     stop = asyncio.Event()
     stop.set()
-    settings = make_settings(agent={"drain_timeout": 70, "stop_timeout": 16})
+    settings = make_settings(agent={"drain_timeout": 70, "stop_timeout": 60})
     await asyncio.wait_for(serve(settings, SECRETS, stop, asyncio.Event()), 5)
     [server] = made
     assert server.options["drain_timeout"] == 70
-    assert server.options["shutdown_process_timeout"] == 16
+    assert server.options["shutdown_process_timeout"] == 60
     assert server.closed.is_set()
     assert _warned(caplog) == [("the agent process ends the conversations under way", 1)]
 

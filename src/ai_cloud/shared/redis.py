@@ -38,9 +38,12 @@ UNREACHABLE = (
     exceptions.OutOfMemoryError,
 )
 
-# The ConnectionErrors by which Redis refuses the cloud's credentials: WRONGPASS, NOAUTH, a
-# password given to a Redis that has none, and NOPERM at AUTH (redis-py 8.2.1,
-# redis/exceptions.py, where both carry ExceptionType.AUTH, and redis/_parsers/base.py). The
+# The ConnectionErrors by which Redis refuses the cloud's credentials: AuthenticationError for
+# WRONGPASS, NOAUTH, and a password given to a Redis that has none, and AuthorizationError,
+# which only redis-py's check of a certificate's revocation raises. A user of Redis's who may
+# not run a command, NOPERM, is a NoPermissionError, no ConnectionError: it is in neither tuple,
+# and answers 500 as these do (redis-py 8.2.1, redis/exceptions.py, where both carry
+# ExceptionType.AUTH, redis/_parsers/base.py and redis/ocsp.py, read 2026-12-31). The
 # deployment's error, which waiting does not mend: redis-py's cluster client does not fail over
 # for them either, "AuthenticationError and AuthorizationError subclass ConnectionError but
 # cannot be repaired by a failover" (redis/asyncio/cluster.py, read 2026-12-26).

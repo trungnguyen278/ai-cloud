@@ -941,6 +941,86 @@ async def test_each_use_is_recorded_at_its_price_and_the_last_as_the_engine_clos
         assert str(name) not in str(vars(said))
 
 
+async def test_an_agent_told_to_stop_twice_still_records_what_its_engine_tells_last(
+    make_settings: Any,
+) -> None:
+    """Told again while its end is still being written, as by a PostgreSQL that hangs: the
+    engine is closed all the same, and the turn that it was in is not lost."""
+    async with held(make_settings, budget=BUDGET) as talk:
+        talk.engine.closes = lambda: talk.used(voiced(2_000))
+        talk.engine.say(SpeechStarted())
+        await talk.room.hear()
+        talk.store.commits.clear()
+        talk.task.cancel()
+        await until(lambda: talk.store.reasons == ["error"])
+        assert talk.store.transactions == 2
+        talk.task.cancel()
+        await until(lambda: talk.store.transactions == 3)
+        assert not talk.task.done()
+        talk.store.commits.set()
+        await asyncio.wait([talk.task], timeout=SOON)
+        assert talk.task.cancelled()
+    assert talk.store.lines == [Line("google", MODEL, Kind.OUTPUT_AUDIO, 2_000, Decimal("0.024"))]
+
+
+async def test_an_agent_told_again_as_its_engine_closes_records_what_it_told(
+    make_settings: Any,
+) -> None:
+    async with held(make_settings, budget=BUDGET) as talk:
+        talk.engine.closes = lambda: talk.used(voiced(2_000))
+        talk.engine.hangs = "aclose"
+        talk.engine.say(SpeechStarted())
+        await talk.room.hear()
+        talk.task.cancel()
+        await until(lambda: talk.engine.closed)
+        talk.task.cancel()
+        await asyncio.wait([talk.task], timeout=SOON)
+        assert talk.task.cancelled()
+    assert talk.store.lines == [Line("google", MODEL, Kind.OUTPUT_AUDIO, 2_000, Decimal("0.024"))]
+
+
+async def test_an_agent_told_again_as_it_records_goes_on_recording(
+    make_settings: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, METER_LOG)
+    async with held(make_settings, budget=BUDGET) as talk:
+
+        def closes() -> None:
+            talk.used(voiced(2_000))
+            talk.store.commits.clear()
+
+        talk.engine.closes = closes
+        talk.engine.say(SpeechStarted())
+        await talk.room.hear()
+        talk.task.cancel()
+        await until(lambda: talk.store.holding)
+        talk.task.cancel()
+        await asyncio.wait([talk.task], timeout=SOON)
+        assert talk.task.cancelled()
+        assert "the day's use of the models" not in caplog.messages
+        talk.store.commits.set()
+        # Told once what it took is kept.
+        await until(lambda: "the day's use of the models" in caplog.messages)
+
+
+async def test_a_store_that_answers_nothing_holds_no_conversation_that_ends(
+    make_settings: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Its process, told to stop, would be killed before the log had what its models took last."""
+    async with held(make_settings, budget=BUDGET, write_timeout=0.05) as talk:
+        talk.engine.closes = lambda: talk.used(voiced(2_000))
+        talk.engine.say(SpeechStarted())
+        await talk.room.hear()
+        talk.store.commits.clear()
+        talk.task.cancel()
+        await asyncio.wait([talk.task], timeout=SOON)
+        assert talk.task.cancelled()
+    unended, lost = [each for each in caplog.records if each.levelno >= logging.WARNING]
+    assert unended.getMessage() == "the agent could not end its conversation"
+    assert lost.getMessage() == "the use of a conversation's models was not recorded"
+    assert lost.lost == f"{MODEL} output_audio_tokens 2000"
+
+
 async def test_what_was_estimated_is_a_line_of_its_own(make_settings: Any) -> None:
     async with held(make_settings, budget=BUDGET) as talk:
         talk.engine.say(SpeechStarted())

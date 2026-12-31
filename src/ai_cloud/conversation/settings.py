@@ -183,6 +183,9 @@ class ConversationSettings(Settings):
     # Seconds that an engine may take to stop its answer, to drop a turn, or to let go of what
     # it holds: it failed past them.
     engine_timeout: Annotated[float, Field(gt=0)]
+    # Seconds that the agent gives the store to keep a conversation's end, and as many again to
+    # keep what its models took last.
+    write_timeout: Annotated[float, Field(gt=0)]
     sweeps: ConversationSweeps
     room: RoomSettings
     gemini: GeminiSettings

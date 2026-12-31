@@ -19,7 +19,7 @@ from drop_in_rows import added, asking, ends_written
 from examples import steps
 from link import Link, linked, served, token
 from outage import Outage
-from redis.exceptions import MaxConnectionsError
+from redis.exceptions import MaxConnectionsError, ResponseError
 from rooms import URL, Rooms
 from sqlalchemy import text
 
@@ -27,11 +27,12 @@ from ai_cloud.accounts.api import MemberRemoved, SessionEnded
 from ai_cloud.devices.adapters.redis import REQUESTS, RedisRelay
 from ai_cloud.devices.api import RELAY_RATE_PREFIX, EndReason, Reply
 from ai_cloud.devices.service.links import Session
+from ai_cloud.drop_ins.adapters.accounts import AccountsPeople
 from ai_cloud.drop_ins.adapters.postgres import PostgresStore, PostgresTransaction
 from ai_cloud.drop_ins.api import DropIns
 from ai_cloud.drop_ins.service import Endings
 from ai_cloud.shared.app_api import PAGE_SIZE_MAX
-from ai_cloud.shared.database import create_engine
+from ai_cloud.shared.database import DatabaseUnreachable, create_engine
 from ai_cloud.shared.events import Event
 from ai_cloud.shared.rates import RatesUnavailable, RedisRateLimiter
 
@@ -567,6 +568,50 @@ async def test_a_request_that_fails_leaves_no_drop_in_waiting(make_cloud) -> Non
         rooms.down = False
         await live(cloud, rooms, link, family, device)
     assert await records(cloud) == 1
+
+
+@pytest.mark.parametrize("failing", ["the person's check", "the rates", "LiveKit"])
+async def test_a_start_that_failed_before_it_asked_its_device_is_made_by_its_retry(
+    make_cloud, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    """Whatever fails once the Drop In is stored: the cloud keeps no 5xx as a change's first
+    answer, so that the same request with the same key opens another, which its device hears
+    first (the app API 1.24, Errors, A cloud that cannot serve)."""
+    rooms = Rooms(down=failing == "LiveKit")
+    cloud, family, device = await ready(make_cloud, rooms=rooms)
+    key = f'"{uuid.uuid7()}"'
+    principal, checks = AccountsPeople.principal, 0
+
+    async def checked(people: AccountsPeople, access_token: str) -> Any:
+        nonlocal checks
+        checks += 1
+        if checks == 2:
+            raise DatabaseUnreachable("PostgreSQL could not serve a statement")
+        return await principal(people, access_token)
+
+    async def refused(*_: Any) -> float:
+        raise ResponseError("NOPERM this user has no permissions to run the 'evalsha' command")
+
+    async with served(cloud) as url, linked(url, await token(cloud, device)) as link:
+        await link.open(**TAKES)
+        with monkeypatch.context() as patched:
+            if failing == "the person's check":
+                patched.setattr(AccountsPeople, "principal", checked)
+                problem(await start(cloud, family.member, family, device.id, key), 503)
+                assert checks == 2
+            else:
+                if failing == "the rates":
+                    patched.setattr(RedisRateLimiter, "wait", refused)
+                with pytest.raises((ResponseError, ConnectionError)):
+                    await start(cloud, family.member, family, device.id, key)
+        rooms.down = False
+        starting = start(cloud, family.member, family, device.id, key)
+        heard = await opened(link)
+        joins(rooms, heard, device)
+        answer = await starting
+        assert answer.status_code == 201, answer.text
+        assert conforms(answer, "drop_in")["id"] == heard["conversation"]
+        assert "media" in answer.json()
 
 
 async def test_a_room_that_livekit_does_not_open_in_time_answers_504(make_cloud) -> None:

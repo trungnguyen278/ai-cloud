@@ -107,9 +107,8 @@ class AgentSettings(Settings):
     # Seconds a conversation's process may take to be ready.
     ready_timeout: Annotated[float, Field(gt=0)]
     # Seconds a conversation's process may take to stop, once it is told to, before it is
-    # killed: past those that LiveKit Agents waits before it cancels the conversation, which
-    # then says in the store that it ended.
-    stop_timeout: Annotated[float, Field(gt=_LIVEKIT_WAITS)]
+    # killed.
+    stop_timeout: Annotated[float, Field(gt=0)]
     # Seconds the process waits, as it stops, for the conversations under way to end, before it
     # ends them.
     drain_timeout: Annotated[int, Field(ge=1)]
@@ -144,6 +143,40 @@ class CloudSettings(Settings):
         # Redis's client would cut a longer read short, as if Redis had failed.
         if self.events.read_wait >= self.redis.timeout:
             raise ValueError("events.read_wait must be less than redis.timeout")
+        return self
+
+    @model_validator(mode="after")
+    def _no_transaction_is_cut_as_it_waits(self) -> Self:
+        # The longest that one of the cloud's own waits, open, for something else: a Drop In's
+        # start, for a second connection and for the device's presence in Redis.
+        waits = (
+            max(self.database.pool_timeout, self.database.connect_timeout)
+            + self.redis.connect_timeout
+            + self.redis.timeout
+        )
+        if self.database.idle_in_transaction_timeout <= waits:
+            raise ValueError(
+                "database.idle_in_transaction_timeout must be longer than a wait for a"
+                " connection and one for Redis together"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _a_conversation_has_the_time_to_end(self) -> Self:
+        # Past stop_timeout its process is killed: what its models took last would go unsaid.
+        # LiveKit Agents waits, then cancels it, and it then keeps its end, lets go of its
+        # engine, and keeps what its models took last, one after the other
+        # (conversation/service/agent.py).
+        talk = self.conversation
+        if (
+            self.agent.stop_timeout
+            <= _LIVEKIT_WAITS + talk.write_timeout + talk.engine_timeout + talk.write_timeout
+        ):
+            raise ValueError(
+                f"agent.stop_timeout must be longer than LiveKit Agents' {_LIVEKIT_WAITS}"
+                " seconds, conversation.engine_timeout and twice conversation.write_timeout"
+                " together"
+            )
         return self
 
     @model_validator(mode="after")

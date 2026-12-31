@@ -9,11 +9,14 @@ import re
 import shutil
 import subprocess
 import tomllib
+from importlib import metadata
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 from ai_cloud.conversation.api import GEMINI_API_KEY_ENV
 from ai_cloud.entry import health
@@ -440,6 +443,28 @@ def test_dependabot_renews_every_pin() -> None:
         if "version-update:semver-major" in ignored["update-types"]
     }
     assert majors == {"postgres", "redis"}
+
+
+def test_dependabot_leaves_alone_only_what_another_package_pins() -> None:
+    """Tried by itself, a package of the cloud's that another pins exactly resolves to nothing,
+    and fails the week's job; it moves with the one that pins it. Each is ignored by the types
+    of version updates, which leaves its security updates."""
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    named = [*project["project"]["dependencies"], *project["dependency-groups"]["dev"]]
+    ours = {canonicalize_name(Requirement(each).name) for each in named}
+    pinned = {
+        canonicalize_name(needed.name)
+        for package in metadata.distributions()
+        if package.name != project["project"]["name"]
+        for needed in map(Requirement, package.requires or [])
+        if needed.marker is None or needed.marker.evaluate({"extra": ""})
+        if any(each.operator in ("==", "===") for each in needed.specifier)
+    }
+    config = yaml.safe_load((ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8"))
+    [uv] = [each for each in config["updates"] if each["package-ecosystem"] == "uv"]
+    every = {f"version-update:semver-{each}" for each in ("major", "minor", "patch")}
+    assert {each["dependency-name"] for each in uv["ignore"]} == ours & pinned
+    assert all(set(each["update-types"]) == every for each in uv["ignore"])
 
 
 def test_the_image_takes_in_only_what_it_runs() -> None:

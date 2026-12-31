@@ -112,11 +112,13 @@ class Meter:
                 )
                 return
 
-    async def settle(self) -> None:
+    async def settle(self, within: float) -> None:
         """Write what is left, once the conversation ended and its engine told its last, and tell
-        the log how the day stands."""
+        the log how the day stands. What the store does not keep ``within`` as many seconds goes
+        to the log, while the conversation's process still runs."""
         try:
-            await self._write()
+            async with asyncio.timeout(within):
+                await self._write()
         except Exception:
             # The operator's to add, in place of the store.
             log.exception(
