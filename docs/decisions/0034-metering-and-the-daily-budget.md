@@ -67,7 +67,7 @@
 - Negative / accepted trade-offs: a price that Google changes is wrong here until someone changes it. [providers.md](../providers.md) is checked every three months.
 - Follow-up: a budget for each home and each device, as the cloud grows ([Growth](../architecture.md#growth)).
 - Follow-up, with the first tools: a turn that calls a tool is charged its context once for each step, and `hold` covers one. In the same recordings of `gemini-3.8-live`, a turn whose call was answered counts twice the sound of its call's own prompt, 5 times of 5. Today only a goodbye that is refused has two steps. The tools need a bound on the steps of a turn, and a `hold` that covers them.
-- Follow-up: **the live test is to show, too:**
+- Follow-up: **the live test ([tools/live_test](../../tools/live_test/README.md)) is to show, too:**
   1. whether Gemini Transcribe Live tells what it takes, and when: its pages say nothing of it. If it does not, its sound is to be counted by its length before the manual mode is chosen;
   2. what the first count of a resumed session holds;
   3. whether an answer in several turns counts each alone;

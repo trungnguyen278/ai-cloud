@@ -24,6 +24,7 @@ ai-cloud/
 ├── config/        base.toml, and a file per environment
 ├── locales/       The texts that people read: a catalog per language, English the source
 ├── tests/         The tests, by package
+├── tools/         What a person runs by hand: the live test of Google's real model
 ├── deploy/        Compose files: PostgreSQL and Redis for development, and production's
 ├── docs/          The architecture, decision records (ADRs) and the dev log
 ├── platform/      ai-platform, pinned: the protocols, and the decisions that span the repositories

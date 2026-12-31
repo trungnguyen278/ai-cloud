@@ -71,7 +71,7 @@
 - Negative / accepted trade-offs: in the manual mode, the model's session hears nothing between the speeches, and Google closes one that hears nothing for 120 seconds. It is resumed like any that is lost, and a line in the log says so.
 - Negative / accepted trade-offs: in the manual mode, a short speech that comes while the one before is judged can be given that one's answer. The model does not say which speech it answers, and counting does not tell (above). This is to be settled before that mode is chosen.
 - Negative / accepted trade-offs: the history has `model` turns, which `gemini-live-1` does not take (ADR-0017): a paid project that chooses it needs another way first.
-- Follow-up: the live test (ADR-0017, decision 9), then the cascade after it (decision 6). The metering and the daily budget are [ADR-0034](0034-metering-and-the-daily-budget.md)'s, which asks eight things more of that test. **The live test is to show:**
+- Follow-up: the live test (ADR-0017, decision 9), by [tools/live_test](../../tools/live_test/README.md), which plays the clips through this engine, then the cascade after it (decision 6). The metering and the daily budget are [ADR-0034](0034-metering-and-the-daily-budget.md)'s, which asks eight things more of that test. **The live test is to show:**
   1. that `voiceActivity` comes unasked;
   2. in which messages, and in which order, `waitingForInput`, its `turnComplete` and the person's next `ACTIVITY_START` come, and how far apart, for `verdict_wait`;
   3. that the empty client content stops the model, in both modes, and what comes after it;

@@ -222,6 +222,13 @@ The linters and the tests the README lists, as CI runs them. A failing check is 
 - A check that the service makes before it relays, such as an update request by the session's version, is tested where nothing after it refuses the same: the session's own `unsupported` answered as the service did while the device was connected, so the test asks once it is gone, where only the service answers `device_unsupported`.
 - A test of a resumed session older than both sides pings once, then reads its pong and the `bye` `newer_version`: a helper that pings until all is handled, such as `handled()`, meets the `bye` and reads a message without `received`.
 - A test of a day that begins in a zone of the configuration, such as the budget's, runs in one where it is another day than in UTC now (`zone_of_another_day`, `tests/conversation_rows.py`): in the zone as shipped, a day taken in UTC passes for most hours.
+- A tool that takes hours, or a person's own work, is tested on what a broken run leaves: a conversation that was refused, one with nothing in it, one broken off halfway, a file that is no recording. The live test's report failed on a conversation that ended before its first clip, once all the others were held.
+- What is checked is what is kept, after the last change to it: a recording was looked over, then trimmed, and the trimmed one was cut apart differently, so that the pause that had passed was no longer long enough.
+- A driver of a real service waits by the time of what it plays, not by the clock of the machine, where the two can part: its double cut a speech by the wall clock, and a slow machine heard two speeches in one.
+- A double does what nobody hopes for too, when a test asks it to: a stop that is ignored, a count that comes late, a handle that never comes, a second model that ends turns of its own. A double that only did as hoped let a report say "stopped 6 of 6" of answers that went on to their end.
+- A report says what the logs show: "asked to stop", never "stopped", where they show the asking alone; and by what happened, not by the name of the step that was to make it happen. Read each of its sentences on a log where the thing failed.
+- A command that deletes takes only a folder that its own tool marked, follows no link out of it, and says so on a mistyped path: one that took any folder with a `clips` in it deleted recordings that were not its own, and answered "Deleted 0 files" to a folder that did not exist.
+- What a command changes of the whole process, a logger's `propagate` for example, is put back however it ends: its tests run in one process with the others, and `tests/shared/test_logs.py` then heard nothing. Run the changed tests before the suites that listen.
 
 ### The deployment (deploy/)
 
