@@ -2,6 +2,7 @@
 
 - **Status:** Proposed. Technical decisions delegated to the assistant by the coordinator's brief on the agent process (2026-12-30), within [ADR-0003](0003-conversation-pipeline.md), [ADR-0004](0004-hosting.md), [ADR-0017](0017-voice-models.md) and [ADR-0031](0031-conversations.md), and ai-platform's [ADR-0026](https://github.com/trungnguyen278/ai-platform/blob/main/docs/decisions/0026-voice-conversations-across-the-sides.md).
 - **Date:** 2026-12-30
+- **Amended by:** [0035](0035-the-assistant-acts-on-its-device.md), 2027-01-01: an agent uses Redis, for the calls to its device's capabilities alone (decision 6).
 
 ## Context
 

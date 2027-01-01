@@ -37,6 +37,7 @@ from ai_cloud.devices.adapters.redis import (
     RedisSessions,
 )
 from ai_cloud.devices.db.tables import MIGRATIONS, OUTBOX
+from ai_cloud.devices.domain.capabilities import Capability
 from ai_cloud.devices.domain.conversations import Opened, Refused, Requested, device_identity
 from ai_cloud.devices.domain.errors import DeviceTimedOut
 from ai_cloud.devices.domain.events import DeviceRemoved
@@ -58,6 +59,8 @@ __all__ = [
     "MAX_MESSAGE",
     "MIGRATIONS",
     "OUTBOX",
+    "Capabilities",
+    "Capability",
     "Code",
     "ConversationStart",
     "Conversations",
@@ -217,6 +220,20 @@ class Registry:
         if the hint could not be sent. One lost on its way, their replica's next check finds
         what it would have said."""
         await self._hints.publish(device_ids)
+
+
+class Capabilities:
+    """What the devices offer, for what acts on them: a conversation's agent, whose process
+    holds no device's control channel."""
+
+    def __init__(self, engine: AsyncEngine) -> None:
+        self._store = PostgresStore(engine)
+
+    async def offered(self, device_id: UUID) -> tuple[Capability, ...]:
+        """What ``device_id`` offers, as it last said, connected or not: none until it said, and
+        none for a device that no home holds."""
+        async with self._store.transaction() as store:
+            return await store.capabilities(device_id)
 
 
 class Registrations:

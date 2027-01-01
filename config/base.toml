@@ -437,6 +437,13 @@ replay = 1000
 # hand it over, as EMQX waits 5 s for its own channel to (T_TAKEOVER): within the device's
 # hello_timeout, 5 s, with room for its token's check, the registry and Redis.
 takeover_timeout = 2
+# How many of the capabilities that a device offers the cloud takes, the first of its
+# catalogue, and how many characters of JSON one may be: another is left out, which the log
+# says. The robot offers 4, of 2,348 characters at most (measured 2027-01-01). Together they
+# bound what a device has the cloud keep, half a MiB. With capabilities = 0, the cloud asks no
+# device what it offers: a deployment's way to stop it.
+capabilities = 64
+capability_text = 8192
 
 [devices.sweeps]
 # Seconds between two of each of the worker's sweeps of the devices: an hour, as the

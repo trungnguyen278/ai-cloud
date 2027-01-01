@@ -45,6 +45,10 @@ requests to the session wherever a replica holds it: the request goes to every r
 one that holds the connection that the presence names sends it, numbered, and sends the
 device's answer back to the replica that asked, which waits ``device_answer_timeout`` for it.
 
+The cloud reads what a device offers, its catalogue of capabilities, once each connection
+opens, and again whenever the device says that it changed (EXT-4), and keeps it for what acts on
+the device (docs/decisions/0035-the-assistant-acts-on-its-device.md).
+
 In a session of 3.15 with conversations, the cloud opens a Drop In as such a request: a
 conversation.start, which the device answers only to refuse it (Drop In). The session then
 holds that conversation, as it holds the one that a hello names and the cloud holds; the
@@ -66,7 +70,8 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from ai_cloud.devices.domain import link
+from ai_cloud.devices.domain import capabilities, link
+from ai_cloud.devices.domain.capabilities import Catalogue, read_catalogue
 from ai_cloud.devices.domain.conversations import Opened, Refused, Requested
 from ai_cloud.devices.domain.errors import (
     DeviceTimedOut,
@@ -484,6 +489,14 @@ class Links:
         not, the next check ends the session."""
         async with self._store.transaction() as store:
             await store.report(session.device_id, session.registered, reported)
+
+    async def keep_capabilities(self, session: Session, catalogue: Catalogue) -> None:
+        """Keep ``catalogue`` as what the device of ``session`` offers, as ``report`` keeps what
+        it reported."""
+        async with self._store.transaction() as store:
+            await store.keep_capabilities(
+                session.device_id, session.registered, catalogue.definitions
+            )
 
     async def _resume(self, session: Session, hello: DeviceHello) -> Record | Claim | None:
         """The session that ``hello`` resumes, if the cloud can resume it, once the connection
@@ -944,6 +957,10 @@ class Session:
         # The update requests sent, by their number, until they are answered or their asker
         # stops waiting.
         self._asked: dict[int, Relayed] = {}
+        # The number of the message that asks for the device's catalogue, until it is answered
+        # or the cloud stops waiting; and whether the catalogue changed since.
+        self._listing: int | None = None
+        self._changed = False
         # Whether the session, resumed, is older than both sides, which ends it once quiet;
         # and the number of the last message taken before the device's first ping on this
         # connection, once it came (_quiet).
@@ -1177,6 +1194,7 @@ class Session:
             self._send(link.conversation_end(*self._after_hello))
         self._open = True
         self.notice()
+        self._follow_capabilities()
         return await self._carry(heard)
 
     @property
@@ -1204,6 +1222,39 @@ class Session:
         self._noticed.append(version)
         del self._noticed[: -link.NOTICED]
         self._send({"type": "update.notice", "channel": update.channel, "version": version})
+
+    def _follow_capabilities(self) -> None:
+        """Ask the device what it offers, and to say when that changes, which comes first so
+        that no change falls between the two (EXT-4). A session that resumes may hold the
+        subscription already, or not, if a cloud that asked for none began it: ending it before
+        asking leaves one."""
+        if self._settings.capabilities == 0 or not self._sending:
+            return
+        if self.resumed:
+            self._send(capabilities.stop_listening())
+        self._send(capabilities.listen())
+        self._ask_catalogue()
+
+    def _ask_catalogue(self) -> None:
+        """Ask for the device's catalogue: one request at a time, so that a device that says it
+        changed, however often, is asked no faster than it answers."""
+        if self._settings.capabilities == 0 or not self._sending:
+            return
+        if self._listing is not None:
+            self._changed = True
+            return
+        self._changed = False
+        seq = self._listing = self.sent + 1
+        self._send(capabilities.ask_catalogue(seq))
+        asyncio.get_running_loop().call_later(self._links.answer_timeout, self._listed, seq)
+
+    def _listed(self, seq: int) -> None:
+        """Stop waiting for the catalogue that the message ``seq`` asked for, answered or not,
+        and ask for it again if it changed since."""
+        if self._listing == seq:
+            self._listing = None
+            if self._changed:
+                self._ask_catalogue()
 
     def ask(self, relayed: Relayed) -> Reply | None:
         """Send the request that ``relayed`` carries, numbered, for the device's answer to go
@@ -1561,13 +1612,14 @@ class Session:
             await self._request(seq, message)
         elif kind == "leave" and self.minor >= link.LEAVE_MINOR:
             await self._leave(seq)
+        elif kind == "mcp":
+            await self._take_mcp(message)
         else:
-            # Calls and events come with the modules that make and take them; a conversation
-            # that the session does not hold ended as its end crossed, or the cloud never held
-            # it, as one whose request it refused; and a type the cloud does not
-            # know comes from a newer minor version (Messages, Unknown content), as leave
-            # does in a session of 3.1. The first type is logged: the device chooses how many
-            # come.
+            # Events come with the modules that take them; a conversation that the session
+            # does not hold ended as its end crossed, or the cloud never held it, as one whose
+            # request it refused; and a type the cloud does not know comes from a newer minor
+            # version (Messages, Unknown content), as leave does in a session of 3.1. The first
+            # type is logged: the device chooses how many come.
             self._note(
                 "type", "a device sent messages of a type the cloud does not take", type=kind
             )
@@ -1634,6 +1686,41 @@ class Session:
             setup = message["setup"]["open"]
         allowed = message.get("allowed_classes")
         return Reported(update, drop_in, None if allowed is None else tuple(allowed), setup)
+
+    async def _take_mcp(self, message: dict[str, Any]) -> None:
+        """Take the device's MCP ``message``: the catalogue that the cloud waits for, or the
+        news that it changed. Any other is a subscription's acknowledgement, or an answer that
+        comes late."""
+        payload = message["payload"]
+        if capabilities.tells_change(payload):
+            self._ask_catalogue()
+        elif self._listing is not None and message.get("reply_to") == self._listing:
+            seq = self._listing
+            await self._take_catalogue(payload)
+            self._listed(seq)
+
+    async def _take_catalogue(self, payload: dict[str, Any]) -> None:
+        """Keep the catalogue that the MCP message ``payload`` carries. What was kept stays when
+        it carries none, or when it cannot be kept: the next session asks again."""
+        catalogue = read_catalogue(
+            payload, self._settings.capabilities, self._settings.capability_text
+        )
+        if catalogue is None:
+            self._note("capabilities", "a device did not say what it offers")
+            return
+        if catalogue.left_out:
+            self._note(
+                "left out",
+                "the cloud leaves out some of what a device offers",
+                left_out=str(catalogue.left_out),
+            )
+        try:
+            await self._links.keep_capabilities(self, catalogue)
+        except Exception:
+            log.exception(
+                "what a device offers could not be kept",
+                extra={"device": str(self.device_id), **self.about()},
+            )
 
     async def _report(self, seq: int, reported: Reported) -> bool:
         """Keep what the device's device.changed ``seq`` ``reported``; whether it was kept. A

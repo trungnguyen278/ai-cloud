@@ -90,6 +90,9 @@ SETTINGS = LinkSettings(
     resume_window=120,
     replay=1000,
     takeover_timeout=2,
+    # None, so that each test hears only what it is about: those of the catalogue take some.
+    capabilities=0,
+    capability_text=8192,
 )
 
 
@@ -138,7 +141,8 @@ class Store:
     open. ``chosen`` has each device's owner's choices of its updates, as the reports give
     them, and ``sessions`` the version of each session kept, with what it carries of the
     reports, which the registry forgets the rest of, and the owner's update choices with
-    them before 3.8 (keep_session)."""
+    them before 3.8 (keep_session). ``catalogues`` has what each catalogue kept offers, and
+    ``listing`` runs as one is kept."""
 
     def __init__(self) -> None:
         self.held: dict[UUID, datetime] = {}
@@ -154,6 +158,8 @@ class Store:
         self.allowed: list[tuple[str, ...] | None] = []
         self.setups: list[bool | None] = []
         self.sessions: list[tuple[tuple[int, int], Carried]] = []
+        self.listing: Callable[[], Awaitable[None]] = nothing
+        self.catalogues: list[Sequence[dict[str, Any]]] = []
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[Store]:
@@ -204,6 +210,13 @@ class Store:
         self.sessions.append((link, carried))
         if not carried.update:
             self.chosen.pop(device_id, None)
+
+    async def keep_capabilities(
+        self, device_id: UUID, registered: datetime, definitions: Sequence[dict[str, Any]]
+    ) -> None:
+        await self.listing()
+        assert self.held[device_id] == registered
+        self.catalogues.append(definitions)
 
     async def registrations(self, device_ids: Collection[UUID]) -> dict[UUID, datetime]:
         return {each: self.held[each] for each in device_ids if each in self.held}
@@ -1614,8 +1627,10 @@ LEFT_OUT = {
         "(docs/decisions/0003-conversation-pipeline.md)."
     ),
     "session.json": (
-        "The cloud makes no MCP calls and takes no events: they come with the modules that "
-        "make and take them (links.py)."
+        "The cloud reads its catalogue as the example does "
+        "(test_the_session_example_s_catalogue_is_kept). It makes no MCP calls and takes no "
+        "events: they come with the modules that make and take them "
+        "(docs/decisions/0035-the-assistant-acts-on-its-device.md, links.py)."
     ),
 }
 
@@ -5035,4 +5050,240 @@ async def test_a_removed_device_s_conversation_that_the_cloud_forgot_ends_error(
         "error",
     )
     assert await channel.hear() == {"type": "bye", "reason": "revoked"}
+    await serving
+
+
+# What a device offers (Capabilities: MCP; docs/decisions/0035-the-assistant-acts-on-its-device.md).
+CHANGED = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+
+
+def mcp(seq: int, payload: dict[str, Any], **changes: Any) -> dict[str, Any]:
+    """The device's MCP message ``seq``."""
+    return {"type": "mcp", "seq": seq, "payload": payload, **changes}
+
+
+def listed(seq: int, asked: dict[str, Any], *names: str) -> dict[str, Any]:
+    """The device's message ``seq``: the catalogue that the cloud ``asked`` for, which offers
+    ``names``."""
+    definitions = [
+        {
+            "name": name,
+            "description": "What it does",
+            "inputSchema": {"type": "object"},
+            "_meta": {"ai-platform/safety": "informational"},
+        }
+        for name in names
+    ]
+    result = {"jsonrpc": "2.0", "id": asked["payload"]["id"], "result": {"tools": definitions}}
+    return mcp(seq, result, reply_to=asked["seq"])
+
+
+def offered(store: Store) -> list[list[str]]:
+    """The names that each catalogue kept offers."""
+    return [[definition["name"] for definition in each] for each in store.catalogues]
+
+
+async def asked_catalogue(channel: Channel) -> dict[str, Any]:
+    """The cloud's next message, which asks for the catalogue."""
+    asked = await channel.hear()
+    assert asked["payload"]["method"] == "tools/list", asked
+    return asked
+
+
+async def followed(channel: Channel) -> dict[str, Any]:
+    """The cloud's request for the catalogue, after the one to hear of its changes."""
+    assert (await channel.hear())["payload"]["method"] == "subscriptions/listen"
+    return await asked_catalogue(channel)
+
+
+async def test_the_session_example_s_catalogue_is_kept() -> None:
+    """The cloud link's example of a session, as far as its catalogue goes: what the cloud asks
+    is the example's but for its identifiers, and what the device says is the example's."""
+    run = Example("session.json")
+    store = Store()
+    replica = links(store, capabilities=64)
+    channel = Channel()
+    serving, _ = await opened(replica, held(store), channel, run.device(0))
+
+    def same(said: dict[str, Any], index: int) -> bool:
+        example = run.cloud(index)["payload"]
+        return said["type"] == "mcp" and said["payload"] | {"id": example["id"]} == example
+
+    listening = await channel.hear()
+    assert same(listening, 4)
+    asked = await channel.hear()
+    assert same(asked, 6)
+    acknowledged, catalogue = run.device(5), run.device(7)
+    channel.say(acknowledged | {"seq": 1, "reply_to": listening["seq"]})
+    channel.say(catalogue | {"seq": 2, "reply_to": asked["seq"]})
+    await until(lambda: len(store.catalogues) == 1)
+    assert list(store.catalogues[0]) == catalogue["payload"]["result"]["tools"]
+    # The device says that its catalogue changed: the cloud reads it again (EXT-4).
+    channel.say(run.device(18) | {"seq": 3})
+    channel.say(listed(4, await asked_catalogue(channel)))
+    await until(lambda: len(store.catalogues) == 2)
+    assert store.catalogues[1] == ()  # and it may offer nothing
+    channel.gone()
+    await serving
+
+
+async def test_changes_told_while_the_cloud_reads_a_catalogue_are_read_once_after_it() -> None:
+    store = Store()
+    replica = links(store, capabilities=64)
+    channel = Channel()
+    serving, _ = await opened(replica, held(store), channel)
+    asked = await followed(channel)
+    channel.say(mcp(1, CHANGED))
+    channel.say(mcp(2, CHANGED))
+    await handled(channel, 2)
+    channel.say(listed(3, asked, "before"))
+    channel.say(listed(4, await asked_catalogue(channel), "after"))
+    await handled(channel, 4)
+    assert offered(store) == [["before"], ["after"]]
+    channel.gone()
+    await serving
+
+
+async def test_a_catalogue_that_does_not_come_is_asked_again_once_it_changed() -> None:
+    """The cloud waits answer_timeout for it, past which its answer is none that it waits for."""
+    store = Store()
+    replica = links(store, capabilities=64, answer_timeout=0.5)
+    channel = Channel()
+    serving, _ = await opened(replica, held(store), channel)
+    first = await followed(channel)
+    channel.say(mcp(1, CHANGED))
+    second = await asked_catalogue(channel)
+    channel.say(listed(2, first, "late"))
+    channel.say(listed(3, second, "in_time"))
+    await handled(channel, 3)
+    assert offered(store) == [["in_time"]]
+    # One that did not change is asked no more, until it does.
+    await asyncio.sleep(0.6)
+    await handled(channel, 3)
+    channel.say(mcp(4, CHANGED))
+    await asked_catalogue(channel)
+    channel.gone()
+    await serving
+
+
+async def test_each_catalogue_is_waited_for_from_when_it_was_asked_for() -> None:
+    """The wait for one that came ends nothing of the wait for the next."""
+    store = Store()
+    replica = links(store, capabilities=64, answer_timeout=1)
+    channel = Channel()
+    serving, _ = await opened(replica, held(store), channel)
+    channel.say(listed(1, await followed(channel), "before"))
+    await until(lambda: len(store.catalogues) == 1)
+    await asyncio.sleep(0.5)
+    channel.say(mcp(2, CHANGED))
+    asked = await asked_catalogue(channel)
+    await asyncio.sleep(0.6)
+    channel.say(listed(3, asked, "after"))
+    await handled(channel, 3)
+    assert offered(store) == [["before"], ["after"]]
+    channel.gone()
+    await serving
+
+
+async def test_a_session_that_pauses_as_it_keeps_a_catalogue_asks_for_no_other() -> None:
+    """Asked for then, it would wait for the session that resumes, which asks for its own."""
+    store = Store()
+    replica = links(store, capabilities=64, records=Records())
+    channel = Channel()
+    serving, _ = await opened(replica, held(store), channel)
+    session = session_of(replica, channel)
+    asked = await followed(channel)
+    keeping, go = asyncio.Event(), asyncio.Event()
+
+    async def slowly() -> None:
+        keeping.set()
+        await go.wait()
+
+    store.listing = slowly
+    channel.say(mcp(1, CHANGED))
+    channel.say(listed(2, asked, "one"))
+    await until(keeping.is_set)
+    channel.gone()
+    await until(lambda: session._halted)
+    go.set()
+    await serving
+    assert offered(store) == [["one"]]
+    assert session.sent == asked["seq"]
+
+
+async def test_a_session_that_resumes_reads_the_catalogue_again_with_one_subscription() -> None:
+    store, records = Store(), Records()
+    replica = links(store, records=records, capabilities=64)
+    opening, channel = held(store), Channel()
+    serving, answer = await opened(replica, opening, channel)
+    listening = await channel.hear()
+    asked = await asked_catalogue(channel)
+    channel.say(listed(1, asked, "one"))
+    await handled(channel, 1)
+    channel.gone()
+    await serving
+    again = Channel()
+    serving, resumed = await opened(
+        replica, opening, again, resuming(answer["session"], asked["seq"])
+    )
+    assert resumed["resumed"] is True
+    ended = await again.hear()
+    assert ended["payload"]["method"] == "notifications/cancelled"
+    assert ended["payload"]["params"] == {"requestId": listening["payload"]["id"]}
+    assert (await again.hear())["payload"] == listening["payload"]
+    once_more = await asked_catalogue(again)
+    assert once_more["payload"]["id"] != asked["payload"]["id"]
+    again.say(listed(2, once_more, "two"))
+    await handled(again, 2)
+    assert offered(store) == [["one"], ["two"]]
+    again.gone()
+    await serving
+
+
+async def test_what_a_device_offers_stays_when_it_cannot_be_read_or_kept(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = Store()
+    replica = links(store, capabilities=1)
+    channel = Channel()
+    serving, _ = await opened(replica, held(store), channel)
+    asked = await followed(channel)
+    refusal = {"jsonrpc": "2.0", "id": asked["seq"], "error": {"code": -32603, "message": "no"}}
+    channel.say(mcp(1, refusal, reply_to=asked["seq"]))
+    channel.say(mcp(2, CHANGED))
+
+    async def failing() -> None:
+        raise OSError("the store is gone")
+
+    store.listing = failing
+    channel.say(listed(3, await asked_catalogue(channel), "one"))
+    await handled(channel, 3)
+    assert store.catalogues == []
+    # The session goes on, and the next change brings it again, without what is too much.
+    store.listing = nothing
+    channel.say(mcp(4, CHANGED))
+    channel.say(listed(5, await asked_catalogue(channel), "one", "two"))
+    await handled(channel, 5)
+    assert offered(store) == [["one"]]
+    assert [
+        (record.getMessage(), getattr(record, "left_out", None))
+        for record in caplog.records
+        if "offers" in record.getMessage()
+    ] == [
+        ("a device did not say what it offers", None),
+        ("what a device offers could not be kept", None),
+        ("the cloud leaves out some of what a device offers", "1"),
+    ]
+    channel.gone()
+    await serving
+
+
+async def test_a_cloud_that_takes_no_capabilities_asks_for_none() -> None:
+    store = Store()
+    replica = links(store, capabilities=0)
+    channel = Channel()
+    serving, _ = await opened(replica, held(store), channel)
+    channel.say(mcp(1, CHANGED))
+    await handled(channel, 1)
+    channel.gone()
     await serving
