@@ -78,6 +78,11 @@ class LinkSettings(Settings):
     # over, past which the device gets a new session: shorter than hello_timeout, which the
     # device waits for the cloud's hello.
     takeover_timeout: Annotated[float, Field(gt=0)]
+    # How many of the capabilities that a device offers the cloud takes, each of at most
+    # capability_text characters (docs/decisions/0035-the-assistant-acts-on-its-device.md): with
+    # 0, the cloud asks no device what it offers.
+    capabilities: Annotated[int, Field(ge=0)]
+    capability_text: Annotated[int, Field(ge=1)]
 
     @model_validator(mode="after")
     def _presence_outlasts_a_check(self) -> Self:

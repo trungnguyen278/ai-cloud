@@ -9,9 +9,10 @@ the requests relayed to it."""
 from collections.abc import AsyncIterator, Collection, Sequence
 from contextlib import AbstractAsyncContextManager
 from datetime import datetime
-from typing import Protocol
+from typing import Any, Protocol
 from uuid import UUID
 
+from ai_cloud.devices.domain.capabilities import Capability
 from ai_cloud.devices.domain.conversations import Opened, Refused, Requested
 from ai_cloud.devices.domain.holds import Bond
 from ai_cloud.devices.domain.link import Claim, Closed, Handing, Keeping, Record
@@ -144,6 +145,18 @@ class Transaction(Protocol):
         registration of ``registered``."""
         ...
 
+    async def keep_capabilities(
+        self, device_id: UUID, registered: datetime, definitions: Sequence[dict[str, Any]]
+    ) -> None:
+        """Keep ``definitions`` as what the device offers, in place of what was kept, if it is
+        still under the registration of ``registered``."""
+        ...
+
+    async def capabilities(self, device_id: UUID) -> tuple[Capability, ...]:
+        """What the device offers, as last kept: none of one whose catalogue the cloud never
+        read."""
+        ...
+
     async def registrations(self, device_ids: Collection[UUID]) -> dict[UUID, datetime]:
         """When each of these devices that the registry holds was registered."""
         ...
@@ -154,16 +167,16 @@ class Transaction(Protocol):
         ...
 
     async def remove_device(self, home_id: UUID, device_id: UUID) -> bool:
-        """Forget the device, if it is in that home, with the first answers that show it and
-        its key, and write its removal's event; whether it was there."""
+        """Forget the device, if it is in that home, with the first answers that show it, its
+        key and what it offers, and write its removal's event; whether it was there."""
         ...
 
     # What goes with a home, a person's place in it, or an account.
 
     async def forget_home(self, home_id: UUID) -> list[UUID]:
         """Forget what the devices keep for the home: its challenges, the first answers to
-        requests about it, then its devices with their keys, each with its removal's event;
-        the devices it had."""
+        requests about it, then its devices with their keys and what they offer, each with its
+        removal's event; the devices it had."""
         ...
 
     async def forget_member(self, home_id: UUID, account_id: UUID) -> None:

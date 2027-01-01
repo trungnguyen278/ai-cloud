@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-28, revised the same day, before its acceptance: a device's tools are called on its control channel, as the cloud link 3.0 has it
+- **Amended by:** [0035](0035-the-assistant-acts-on-its-device.md), 2027-01-01: the cloud speaks MCP to a device with a few messages of its own, not through MCP's Python SDK (decision 3).
 
 ## Context
 

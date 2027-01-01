@@ -13,9 +13,11 @@ from sqlalchemy import (
     ColumnElement,
     Row,
     Table,
+    Text,
     Uuid,
     any_,
     bindparam,
+    cast,
     delete,
     func,
     insert,
@@ -28,7 +30,15 @@ from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from ai_cloud.devices.db.tables import OUTBOX, challenges, devices, idempotency_keys, keys
+from ai_cloud.devices.db.tables import (
+    OUTBOX,
+    capabilities,
+    challenges,
+    devices,
+    idempotency_keys,
+    keys,
+)
+from ai_cloud.devices.domain.capabilities import Capability
 from ai_cloud.devices.domain.events import DeviceRemoved
 from ai_cloud.devices.domain.holds import Bond
 from ai_cloud.devices.domain.model import (
@@ -210,6 +220,40 @@ class PostgresTransaction:
             .where(devices.c.id == device_id, devices.c.create_time == registered)
             .values(kept)
         )
+
+    async def keep_capabilities(
+        self, device_id: UUID, registered: datetime, definitions: Sequence[dict[str, Any]]
+    ) -> None:
+        # The device first, held against its deletion, which would otherwise come between this
+        # read and the row that names it: a removal waits for this, then takes the row too.
+        held = await self._db.execute(
+            select(devices.c.id)
+            .where(devices.c.id == device_id, devices.c.create_time == registered)
+            .with_for_update(read=True, key_share=True)
+        )
+        if held.first() is None:
+            return
+        said = upsert(capabilities).values(
+            device_id=device_id, definitions=list(definitions), update_time=func.now()
+        )
+        await self._db.execute(
+            said.on_conflict_do_update(
+                index_elements=[capabilities.c.device_id],
+                set_={
+                    "definitions": said.excluded.definitions,
+                    "update_time": said.excluded.update_time,
+                },
+                # Every session reads the catalogue, which seldom changed: the same writes no row.
+                where=cast(capabilities.c.definitions, Text)
+                != cast(said.excluded.definitions, Text),
+            )
+        )
+
+    async def capabilities(self, device_id: UUID) -> tuple[Capability, ...]:
+        found = await self._db.execute(
+            select(capabilities.c.definitions).where(capabilities.c.device_id == device_id)
+        )
+        return tuple(Capability(definition) for definition in found.scalar_one_or_none() or ())
 
     async def registrations(self, device_ids: Collection[UUID]) -> dict[UUID, datetime]:
         # One array, however many devices a replica holds: IN would take a parameter for each,

@@ -63,8 +63,14 @@ def anyio_backend() -> str:
     return "asyncio"
 
 
+# The cloud asks no device what it offers, so that the tests of the control channel hear only
+# what they are about; those of the capabilities turn it on.
+QUIET = {"devices": {"link": {"capabilities": 0}}}
+
+
 def _settings(**changes: Any) -> CloudSettings:
-    return CloudSettings.from_config(deep_merge(load_config("development"), changes))
+    config = deep_merge(load_config("development"), QUIET)
+    return CloudSettings.from_config(deep_merge(config, changes))
 
 
 @pytest.fixture

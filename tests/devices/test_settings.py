@@ -44,6 +44,8 @@ from ai_cloud.shared.config import ConfigError
         ({"link": {"takeover_timeout": 0}}, "devices.link.takeover_timeout"),
         ({"link": {"takeover_timeout": 5}}, "takeover_timeout must be shorter than hello_timeout"),
         ({"link": {"presence_ttl": 20}}, "presence_ttl must be longer than check_interval"),
+        ({"link": {"capabilities": -1}}, "devices.link.capabilities"),
+        ({"link": {"capability_text": 0}}, "devices.link.capability_text"),
     ],
 )
 def test_the_devices_settings_are_checked(

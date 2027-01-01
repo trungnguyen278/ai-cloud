@@ -120,6 +120,20 @@ keys = Table(
     Column("create_time", DateTime(timezone=True), nullable=False),
 )
 
+# What each device offers, as its latest catalogue that the cloud could read said
+# (docs/decisions/0035-the-assistant-acts-on-its-device.md): none until its first. It goes with
+# the device, and its registration.
+capabilities = Table(
+    "capabilities",
+    tables,
+    Column("device_id", Uuid, ForeignKey(devices.c.id, ondelete="CASCADE"), primary_key=True),
+    # The definitions that the cloud took of it, in its order, each as the device gave it: JSON
+    # keeps the order of their keys, which JSONB does not.
+    Column("definitions", JSON, nullable=False),
+    # When the cloud kept it: a catalogue that says the same again changes nothing.
+    Column("update_time", DateTime(timezone=True), nullable=False),
+)
+
 # The challenges to register a device, until they are used. One that expired unused stays
 # until the worker sweeps it, with the home or the account it was issued for.
 challenges = Table(
